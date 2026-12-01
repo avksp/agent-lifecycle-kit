@@ -22,7 +22,7 @@ from agent_lifecycle.workflow.next_action import build_local_next_action, build_
 from agent_lifecycle.workflow.plan_adoption import start_execution
 from agent_lifecycle.workflow.review_mesh_gate import review_mesh_required
 from agent_lifecycle.workflow.run import run_workflow_step
-from agent_lifecycle.workflow.state import load_state, state_identity
+from agent_lifecycle.workflow.state import effective_deadline, load_state, state_identity
 from agent_lifecycle.workflow.task_outcomes import apply_task_review_outcome
 from agent_lifecycle.workflow.task_transitions import commit_task_result, start_task
 from agent_lifecycle.workflow.transition_contract import ACTION_TYPES
@@ -132,6 +132,7 @@ def continue_workflow(
         return _blocked_from_preflight(preflight, operation_id, apply=apply, exc=exc)
     if not apply:
         receipt = _projection_receipt(preflight, operation_id, route, action, required)
+        receipt["deadline"] = effective_deadline(state, task=_task(state, route["taskId"]))
         receipt["nextAction"] = build_local_next_action(
             preflight["nextAction"],
             action,

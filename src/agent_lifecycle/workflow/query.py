@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,7 @@ from agent_lifecycle.workflow.selectors import active_tasks, ready_tasks, rework
 from agent_lifecycle.workflow.state import (
     EXECUTION_PHASES,
     TERMINAL_PHASES,
+    effective_deadline,
     load_state,
     summarize_state,
 )
@@ -26,15 +28,26 @@ def status(state_path: Path, *, full: bool = False) -> dict[str, Any]:
         "enforcement": "NOT_ENFORCED_FOR_EXTERNAL_COMMANDS",
         "stateCounterSemantics": "UNVERIFIED_LEGACY_COUNTER",
     }
+    now = datetime.now(UTC)
+    deadlines = {
+        "deadline": effective_deadline(state, observed_at=now),
+        "taskDeadlines": {
+            task["id"]: effective_deadline(state, task=task, observed_at=now)
+            for task in state["tasks"]
+            if task.get("status") in {"RUNNING", "VERIFYING"}
+        },
+    }
     if full:
         return {
             "schemaVersion": "agent-workflow-status-full.v1",
             "state": state,
+            **deadlines,
             "nextAction": next_action(state),
             "validationAccounting": validation_accounting,
         }
     return {
         **summarize_state(state_path, state),
+        **deadlines,
         "nextAction": next_action(state),
         "validationAccounting": validation_accounting,
     }

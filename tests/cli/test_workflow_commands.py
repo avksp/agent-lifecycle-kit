@@ -142,7 +142,26 @@ class CliWorkflowCommandTests(unittest.TestCase):
                         self.assertEqual(payload["schemaVersion"], "agent-workflow-status-full.v1")
                         self.assertEqual(payload["state"], state)
                         self.assertEqual(
-                            set(payload), {"schemaVersion", "state", "nextAction", "validationAccounting"}
+                            set(payload),
+                            {
+                                "schemaVersion", "state", "nextAction", "validationAccounting",
+                                "deadline", "taskDeadlines",
+                            },
+                        )
+                        self.assertEqual(
+                            set(payload["deadline"]),
+                            {
+                                "effectiveDeadlineAt",
+                                "effectiveDeadlineSource",
+                                "authorizationRefusalCode",
+                                "technicalDeadlineExpired",
+                            },
+                        )
+                        self.assertTrue(
+                            all(
+                                set(entry) == set(payload["deadline"])
+                                for entry in payload["taskDeadlines"].values()
+                            )
                         )
                     else:
                         self.assertEqual(payload["schemaVersion"], "agent-workflow-status.v1")
@@ -151,8 +170,23 @@ class CliWorkflowCommandTests(unittest.TestCase):
                             {
                                 "schemaVersion", "identity", "runId", "packageId", "planRevision",
                                 "planDigest", "sourceRevision", "phase", "blocker", "authorization",
-                                "tasks", "nextAction", "validationAccounting",
+                                "tasks", "nextAction", "validationAccounting", "deadline", "taskDeadlines",
                             },
+                        )
+                        self.assertEqual(
+                            set(payload["deadline"]),
+                            {
+                                "effectiveDeadlineAt",
+                                "effectiveDeadlineSource",
+                                "authorizationRefusalCode",
+                                "technicalDeadlineExpired",
+                            },
+                        )
+                        self.assertTrue(
+                            all(
+                                set(entry) == set(payload["deadline"])
+                                for entry in payload["taskDeadlines"].values()
+                            )
                         )
                         for key in (
                             "runId", "packageId", "planRevision", "planDigest", "sourceRevision",
