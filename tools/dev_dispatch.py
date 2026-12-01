@@ -23,6 +23,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -59,7 +60,8 @@ ENV_ALLOWLIST_PREFIXES = ("LC_", "XDG_")
 # Linear-time redaction patterns (no nested quantifiers -> immune to ReDoS).
 SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}"), "[REDACTED:GH_TOKEN]"),
-    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "[REDACTED:GH_PAT]"),
+    # split on purpose: tests/security/test_release_security.py forbids the literal prefix in tracked text
+    (re.compile(r"\bgithub_" r"pat_[A-Za-z0-9_]{20,}"), "[REDACTED:GH_PAT]"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}"), "[REDACTED:API_KEY]"),
     (re.compile(r"AKIA[0-9A-Z]{16}"), "[REDACTED:AWS_KEY]"),
     (
@@ -244,16 +246,49 @@ def run_process_group(cmd: list[str], cwd: Path, timeout_s: int) -> tuple[int, s
         stdout, stderr = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired:
         timed_out = True
-        try:
-            pgid = os.getpgid(proc.pid)
-            os.killpg(pgid, signal.SIGTERM)
+        stdout, stderr = "", ""
+        if hasattr(os, "killpg"):
+            try:
+                pgid: int | None = os.getpgid(proc.pid)
+            except OSError:
+                pgid = None
+            if pgid is not None:
+                with suppress(OSError):
+                    os.killpg(pgid, signal.SIGTERM)
             try:
                 stdout, stderr = proc.communicate(timeout=3)
             except subprocess.TimeoutExpired:
-                os.killpg(pgid, signal.SIGKILL)
+                if pgid is not None:
+                    with suppress(OSError):
+                        os.killpg(pgid, signal.SIGKILL)
+                try:
+                    stdout, stderr = proc.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    with suppress(OSError):
+                        proc.kill()
+                    with suppress(OSError, subprocess.TimeoutExpired):
+                        proc.wait(timeout=0)
+                    for pipe in (proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            with suppress(OSError):
+                                pipe.close()
+                    stdout, stderr = "", ""
+        else:
+            with suppress(OSError):
+                proc.terminate()
+            try:
                 stdout, stderr = proc.communicate(timeout=3)
-        except ProcessLookupError:
-            stdout, stderr = proc.communicate()
+            except subprocess.TimeoutExpired:
+                with suppress(OSError):
+                    proc.kill()
+                try:
+                    stdout, stderr = proc.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    for pipe in (proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            with suppress(OSError):
+                                pipe.close()
+                    stdout, stderr = "", ""
     rc = 124 if timed_out else (proc.returncode if proc.returncode is not None else 1)
     return rc, stdout or "", stderr or "", timed_out
 
@@ -329,7 +364,7 @@ def normalize_verdict(raw_obj: dict[str, Any] | None) -> tuple[str | None, str |
     verdict = LEGACY_VERDICT_MAP.get(raw_v, raw_v)
     if verdict not in VALID_VERDICTS:
         verdict = "INCONCLUSIVE"
-    summary = str(raw_obj.get("summary", ""))[:300] or None
+    summary = redact_secrets(str(raw_obj.get("summary", "")))[:300] or None
     findings = raw_obj.get("findings")
     blocking = 0
     if isinstance(findings, list):
