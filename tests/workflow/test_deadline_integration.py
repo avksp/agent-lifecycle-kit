@@ -6,10 +6,15 @@ import json
 import tempfile
 import unittest
 from copy import deepcopy
+from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import patch
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, write_json_create
-from agent_lifecycle.workflow import accept_task, commit_task_result, start_task
+from agent_lifecycle.workflow import accept_task, commit_task_result, start_task, status
+from agent_lifecycle.workflow.continuation import continue_workflow
+from agent_lifecycle.workflow.source_usage_prepare import prepare_source_receipt
+from agent_lifecycle.workflow.state import require_current_authorization
 from agent_lifecycle.workflow.task_outcomes import apply_task_review_outcome
 
 from .helpers import _fresh_result, _initialize_managed_git_state, _review, _write_plan_bundle, _write_state
@@ -203,3 +208,140 @@ class IncompleteAttemptRecoveryTests(unittest.TestCase):
                 self.commit(root, path, revision, result)
             self.assertEqual(raised.exception.code, "task-result-not-acceptable")
             self.assertEqual(path.read_bytes(), before)
+
+    def test_project_effective_native_deadline_with_same_authorization_refusal(self):
+        midnight = datetime(2030, 1, 1, tzinfo=UTC)
+        grant = "2030-01-01T03:00:00Z"
+        attempt = "2030-01-01T08:00:00Z"
+        run = "2030-01-02T00:00:00Z"
+        earlier_attempt = "2030-01-01T02:00:00Z"
+        cases = (
+            ("early-grant", midnight, True, grant, attempt, "authorization", grant, None),
+            ("early-attempt", midnight, True, grant, earlier_attempt, "attempt", earlier_attempt, None),
+            ("exact-expiry", datetime.fromisoformat(grant), True, grant, attempt, "authorization", grant,
+             "authorization-expired"),
+            ("missing-grant", midnight, False, None, attempt, "attempt", attempt, "authorization-required"),
+            ("legacy-grant", midnight, True, None, None, "run", run, None),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path, revision, _ = self.prepare(root)
+            initial = json.loads(path.read_bytes())
+            events = root / initial["eventLog"]
+            for name, now, granted, expiry, attempt_expiry, source, deadline, refusal in cases:
+                with self.subTest(case=name):
+                    state = deepcopy(initial)
+                    state["runStartedAt"] = "2030-01-01T00:00:00Z"
+                    state["runDeadlineAt"] = run
+                    state["authorization"] = {"required": not granted, "granted": granted}
+                    if expiry is not None:
+                        state["authorization"]["expiresAt"] = expiry
+                    task = state["tasks"][0]
+                    task["attemptStartedAt"] = "2030-01-01T00:00:00Z"
+                    if attempt_expiry is None:
+                        del task["attemptDeadlineAt"]
+                    else:
+                        task["attemptDeadlineAt"] = attempt_expiry
+                    path.write_text(json.dumps(state))
+                    before = path.read_bytes()
+                    journal = events.read_bytes() if events.exists() else None
+                    with (
+                        patch("agent_lifecycle.workflow.state.datetime", wraps=datetime) as guard_clock,
+                        patch("agent_lifecycle.workflow.query.datetime", wraps=datetime) as query_clock,
+                    ):
+                        guard_clock.now.return_value = now
+                        query_clock.now.return_value = now
+                        task_deadline = status(path)["taskDeadlines"]["WS-01"]
+                        self.assertEqual(status(path, full=True)["taskDeadlines"]["WS-01"], task_deadline)
+                        continuation = continue_workflow(
+                            state_path=path,
+                            manifest_path=root / state["manifestPath"],
+                            lock_path=root / "plans/package/.agent-plan/package/plan.lock.json",
+                            operation_id="inspect-effective-deadline",
+                            expected_revision=1,
+                            source_revision=revision,
+                            reason="Read-only deadline inspection",
+                        )
+                        self.assertEqual(continuation["deadline"], task_deadline)
+                        self.assertEqual(task_deadline["effectiveDeadlineAt"], deadline)
+                        self.assertEqual(task_deadline["effectiveDeadlineSource"], source)
+                        self.assertEqual(task_deadline["authorizationRefusalCode"], refusal)
+                        if refusal is None:
+                            require_current_authorization(state)
+                        else:
+                            with self.assertRaises(LifecycleError) as rejected:
+                                require_current_authorization(state)
+                            self.assertEqual(rejected.exception.code, refusal)
+                    after = path.read_bytes()
+                    journal_after = events.read_bytes() if events.exists() else None
+                    self.assertEqual(after, before)
+                    self.assertEqual(journal_after, journal)
+                    print("R5406_CASE=" + json.dumps({
+                        "case": name,
+                        "statusDeadline": task_deadline,
+                        "continuationDeadline": continuation["deadline"],
+                        "nativeGuard": refusal or "ALLOW",
+                        "before": {
+                            "state": hashlib.sha256(before).hexdigest(),
+                            "events": None if journal is None else hashlib.sha256(journal).hexdigest(),
+                        },
+                        "after": {
+                            "state": hashlib.sha256(after).hexdigest(),
+                            "events": None if journal_after is None else hashlib.sha256(journal_after).hexdigest(),
+                        },
+                    }, sort_keys=True))
+
+    def test_source_usage_at_technical_deadline_retains_native_guard_precedence(self):
+        expiry = "2030-01-01T03:00:00Z"
+        future = "2030-01-01T04:00:00Z"
+        cases = (
+            ("run", expiry, future, future, "declared-source-invalid"),
+            ("attempt", future, expiry, future, "declared-source-invalid"),
+            ("authorization", future, expiry, expiry, "authorization-expired"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path, revision, _ = self.prepare(root)
+            baseline = json.loads(path.read_bytes())
+            for source, run, attempt, grant, refusal in cases:
+                with self.subTest(source=source):
+                    state = deepcopy(baseline)
+                    state["runStartedAt"] = "2030-01-01T00:00:00Z"
+                    state["runDeadlineAt"] = run
+                    state["authorization"]["expiresAt"] = grant
+                    state["tasks"][0]["attemptStartedAt"] = "2030-01-01T00:00:00Z"
+                    state["tasks"][0]["attemptDeadlineAt"] = attempt
+                    path.write_text(json.dumps(state))
+                    before = path.read_bytes()
+                    manifest = root / state["manifestPath"]
+                    now = datetime.fromisoformat(expiry)
+                    with (
+                        patch("agent_lifecycle.workflow.state.datetime", wraps=datetime) as auth_clock,
+                        patch("agent_lifecycle.workflow.query.datetime", wraps=datetime) as query_clock,
+                        patch("agent_lifecycle.workflow.source_usage_prepare.datetime", wraps=datetime) as source_clock,
+                    ):
+                        for clock in (auth_clock, query_clock, source_clock):
+                            clock.now.return_value = now
+                        diagnostic = status(path)["taskDeadlines"]["WS-01"]
+                        self.assertEqual(diagnostic["effectiveDeadlineAt"], expiry)
+                        self.assertEqual(diagnostic["effectiveDeadlineSource"], source)
+                        self.assertTrue(diagnostic["technicalDeadlineExpired"])
+                        with self.assertRaises(LifecycleError) as rejected:
+                            prepare_source_receipt(
+                                state_path=path,
+                                manifest_path=manifest,
+                                lock_path=manifest.with_name("plan.lock.json"),
+                                task_id="WS-01",
+                                operation_id="inspect-at-expiry",
+                                expected_revision=1,
+                                source_revision=revision,
+                                actor_id="worker",
+                                window="work/unused-window.json",
+                                out="work/unused-evidence.json",
+                            )
+                        self.assertEqual(rejected.exception.code, refusal)
+                        if refusal == "declared-source-invalid":
+                            self.assertIn("original admission window expired", str(rejected.exception))
+                    self.assertEqual(path.read_bytes(), before)
+                    self.assertFalse((root / state["eventLog"]).exists())
+                    self.assertFalse((root / "work/unused-evidence.json").exists())

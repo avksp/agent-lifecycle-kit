@@ -34,22 +34,69 @@ def now_iso() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def require_current_authorization(state: dict[str, Any]) -> None:
-    """Honor revocation and a consumed receipt's expiry on every mutation."""
+_AUTHORIZATION_REFUSALS = {
+    "authorization-required": "workflow mutation requires execution authorization",
+    "authorization-invalid": "workflow authorization expiry is invalid",
+    "authorization-expired": "workflow execution authorization has expired",
+}
+_ACTIVE_ATTEMPT_STATUSES = {"RUNNING", "VERIFYING"}
+
+
+def _absolute_deadline(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        deadline = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return deadline if deadline.utcoffset() is not None else None
+
+
+def _authorization_window(state: dict[str, Any], observed_at: datetime) -> tuple[datetime | None, str | None]:
     authorization = state.get("authorization")
     if not isinstance(authorization, dict) or authorization.get("granted") is not True:
-        raise LifecycleError("authorization-required", "workflow mutation requires execution authorization")
+        return None, "authorization-required"
     expires = authorization.get("expiresAt")
     if expires is None:
-        return  # Existing immediate/legacy grants retain their original contract.
-    try:
-        deadline = datetime.fromisoformat(expires.replace("Z", "+00:00"))
-        if deadline.tzinfo is None or deadline.utcoffset() is None:
-            raise ValueError
-    except (AttributeError, TypeError, ValueError):
-        raise LifecycleError("authorization-invalid", "workflow authorization expiry is invalid") from None
-    if datetime.now(UTC) >= deadline:
-        raise LifecycleError("authorization-expired", "workflow execution authorization has expired")
+        return None, None
+    deadline = _absolute_deadline(expires)
+    if deadline is None:
+        return None, "authorization-invalid"
+    return deadline, "authorization-expired" if observed_at >= deadline else None
+
+
+def require_current_authorization(state: dict[str, Any]) -> None:
+    """Honor revocation and a consumed receipt's expiry on every mutation."""
+    _, refusal = _authorization_window(state, datetime.now(UTC))
+    if refusal is not None:
+        raise LifecycleError(refusal, _AUTHORIZATION_REFUSALS[refusal])
+
+
+def effective_deadline(
+    state: dict[str, Any],
+    *,
+    task: dict[str, Any] | None = None,
+    observed_at: datetime | None = None,
+) -> dict[str, Any]:
+    """Describe native clocks without converting technical limits into permission guards."""
+    now = datetime.now(UTC) if observed_at is None else observed_at
+    authorization, refusal = _authorization_window(state, now)
+    run = _absolute_deadline(state.get("runDeadlineAt"))
+    attempt = None
+    if task is not None and task.get("status") in _ACTIVE_ATTEMPT_STATUSES:
+        attempt = _absolute_deadline(task.get("attemptDeadlineAt"))
+    candidates = [
+        (instant, source)
+        for instant, source in ((authorization, "authorization"), (run, "run"), (attempt, "attempt"))
+        if instant is not None
+    ]
+    deadline, source = min(candidates, key=lambda candidate: candidate[0]) if candidates else (None, None)
+    return {
+        "effectiveDeadlineAt": deadline.astimezone(UTC).isoformat().replace("+00:00", "Z") if deadline else None,
+        "effectiveDeadlineSource": source,
+        "authorizationRefusalCode": refusal,
+        "technicalDeadlineExpired": any(instant is not None and now >= instant for instant in (run, attempt)),
+    }
 
 
 def load_state(path: Path) -> dict[str, Any]:
