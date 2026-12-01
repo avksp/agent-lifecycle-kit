@@ -1,0 +1,100 @@
+# Declarative model-routing matrix for tools/dev_dispatch.py.
+# Contains ZERO secrets or API keys — only host/model names and timeouts.
+# Edit freely if subscriptions, models, or pricing change; no Python edits needed.
+
+[profiles.bulk.worker]
+host = "devin"
+model = "swe-2-1-max"
+timeout = 600
+
+[profiles.bulk.review]
+host = "opencode"
+model = "zai-coding-plan/glm-5.4#high"
+timeout = 240
+
+[profiles.bulk.security]
+host = "opencode"
+model = "zai-coding-plan/glm-5.4#max"
+timeout = 300
+
+[profiles.sec-patch.worker]
+host = "opencode"
+model = "zai-coding-plan/glm-5.4#high"
+timeout = 600
+
+[profiles.sec-patch.review]
+host = "devin"
+model = "gpt-6-2-sol-high"
+timeout = 240
+
+[profiles.sec-patch.security]
+host = "devin"
+model = "gemini-4-argon-high"
+timeout = 300
+
+[profiles.skills.worker]
+host = "devin"
+model = "fusion-claude-sonnet-5-5-high-sidekick-claude-haiku-5-5-medium"
+timeout = 600
+
+[profiles.skills.review]
+host = "opencode"
+model = "zai-coding-plan/glm-5.4#max"
+timeout = 300
+
+[profiles.skills.security]
+host = "opencode"
+model = "zai-coding-plan/glm-5.4#max"
+timeout = 300
+
+[profiles.fsm.worker]
+host = "devin"
+model = "fusion-gpt-6-2-sol-high-sidekick-claude-haiku-5-5-medium"
+timeout = 600
+
+[profiles.fsm.review]
+host = "opencode"
+model = "zai-coding-plan/glm-5.4#max"
+timeout = 300
+
+[profiles.fsm.security]
+host = "opencode"
+model = "zai-coding-plan/glm-5.4#max"
+timeout = 300
+
+[profiles.security-kernel.worker]
+host = "devin"
+model = "claude-opus-5-5-high"
+timeout = 600
+
+[profiles.security-kernel.review]
+host = "opencode"
+model = "zai-coding-plan/glm-5.4#max"
+timeout = 300
+
+[profiles.security-kernel.security]
+host = "devin"
+model = "gemini-4-argon-high"
+timeout = 300
+allow_same_host_different_family = true
+
+# Defaults when only --author-host is provided without --profile
+[cross_review.devin.review]
+host = "opencode"
+model = "zai-coding-plan/glm-5.4#high"
+timeout = 240
+
+[cross_review.devin.security]
+host = "opencode"
+model = "zai-coding-plan/glm-5.4#max"
+timeout = 300
+
+[cross_review.opencode.review]
+host = "devin"
+model = "gpt-6-2-sol-high"
+timeout = 240
+
+[cross_review.opencode.security]
+host = "devin"
+model = "gemini-4-argon-high"
+timeout = 300
