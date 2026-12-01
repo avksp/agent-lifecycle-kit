@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from copy import deepcopy
@@ -21,6 +22,22 @@ from .helpers import _fresh_result, _initialize_managed_git_state, _review, _wri
 
 
 class IncompleteAttemptRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        original_tempdir = tempfile.tempdir
+        isolated = tempfile.TemporaryDirectory()
+        self.addCleanup(isolated.cleanup)
+        git_templates = Path(isolated.name) / "git-templates"
+        git_templates.mkdir()
+        patcher = patch.dict(os.environ, {
+            "HOME": isolated.name,
+            "TMPDIR": isolated.name,
+            "GIT_TEMPLATE_DIR": str(git_templates),
+        })
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        tempfile.tempdir = None
+        self.addCleanup(setattr, tempfile, "tempdir", original_tempdir)
+
     def prepare(self, root: Path):
         _write_plan_bundle(root)
         state_path = _write_state(root, phase="RUNNING", max_attempts=3)
