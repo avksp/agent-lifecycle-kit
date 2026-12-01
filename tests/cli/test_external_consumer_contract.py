@@ -180,7 +180,7 @@ class PublicCliConsumer:
         fingerprint = self._fingerprint()
         env = {
             key: os.environ[key]
-            for key in ("PATH", "SYSTEMROOT", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH")
+            for key in ("PATH", "SYSTEMROOT", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "HOME")
             if key in os.environ
         }
         env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1")
@@ -423,7 +423,8 @@ class ConsumerEnvironmentTests(unittest.TestCase):
                     code, payload = PublicCliConsumer(sys.executable, root).call(
                         [
                             "-c",
-                            "import json; print(json.dumps({'schemaVersion':'agent-lifecycle-version.v1','version':'2.35.0'}))",
+                            "import json; print(json.dumps({'schemaVersion':'agent-lifecycle-version.v1',"
+                            "'version':'2.35.0'}))",
                         ]
                     )
                 self.assertEqual(code, 0)
