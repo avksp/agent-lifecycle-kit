@@ -49,7 +49,7 @@ jobs:
           version: "0.13.1"
       - name: Prepare sealed cell environment
         run: |
-          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project
+          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project --only-binary=:all:
           CELL_VENV_PYTHON="$PWD/.venv/bin/python"
           CELL_VENV_SCRIPTS="$PWD/.venv/bin"
           if [ -d .venv/Scripts ]; then
@@ -210,7 +210,7 @@ jobs:
           version: "0.13.1"
       - name: Prepare sealed cell environment
         run: |
-          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project
+          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project --only-binary=:all:
           CELL_VENV_PYTHON="$PWD/.venv/bin/python"
           CELL_VENV_SCRIPTS="$PWD/.venv/bin"
           if [ -d .venv/Scripts ]; then
@@ -257,7 +257,7 @@ jobs:
           version: "0.13.1"
       - name: Prepare sealed cell environment
         run: |
-          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project
+          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project --only-binary=:all:
           CELL_VENV_PYTHON="$PWD/.venv/bin/python"
           CELL_VENV_SCRIPTS="$PWD/.venv/bin"
           if [ -d .venv/Scripts ]; then
@@ -349,7 +349,7 @@ jobs:
           version: "0.13.1"
       - name: Prepare sealed cell environment
         run: |
-          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project
+          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project --only-binary=:all:
           CELL_VENV_PYTHON="$PWD/.venv/bin/python"
           CELL_VENV_SCRIPTS="$PWD/.venv/bin"
           if [ -d .venv/Scripts ]; then
