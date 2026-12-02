@@ -99,7 +99,10 @@ def run_quality(
     base_sha: str,
     work_root: Path,
     qualified: ci_proof.QualityInputs | None = None,
+    static_only: bool = False,
 ) -> dict[str, Any]:
+    if static_only and qualified is not None:
+        raise ci_proof.ProofError("--static-only cannot be combined with qualified coverage inputs")
     proof = ci_proof.qualification_binding(repository_root, policy_path, qualified) if qualified else None
     if proof and proof[1]["main"]["sha"] != base_sha:
         raise ci_proof.ProofError("qualified quality base SHA differs from current main")
@@ -155,18 +158,19 @@ def run_quality(
         )
 
     coverage_json = work_root / "coverage.json"
-    if proof is None:
-        commands.extend(
-            _fresh_coverage(repository_root, tests_root, test_top_level, work_root, timeout, output_limit, blockers)
-        )
-    else:
-        ci_proof.write_bytes(coverage_json, proof[0])
-        if __package__:
-            from .validate_python_quality import _validate_coverage
+    if not static_only:
+        if proof is None:
+            commands.extend(
+                _fresh_coverage(repository_root, tests_root, test_top_level, work_root, timeout, output_limit, blockers)
+            )
         else:
-            from validate_python_quality import _validate_coverage
+            ci_proof.write_bytes(coverage_json, proof[0])
+            if __package__:
+                from .validate_python_quality import _validate_coverage
+            else:
+                from validate_python_quality import _validate_coverage
 
-        blockers.extend(_validate_coverage(policy, coverage_json))
+            blockers.extend(_validate_coverage(policy, coverage_json))
 
     for record in selected:
         commands.append(record)
@@ -178,6 +182,7 @@ def run_quality(
         "schemaVersion": SCHEMA,
         "status": "PASS" if not blockers else "FAIL",
         "sourceRevision": base_sha,
+        "staticOnly": static_only,
         "packageRoot": _relative(repository_root, package_root),
         "sourceInventory": inventory,
         "workRoot": _relative(repository_root, requested_work_root),
@@ -196,17 +201,17 @@ def run_quality(
             "ruffFormat": _relative(repository_root, work_root / "ruff-format.stdout.json"),
             "ruffLineLength": _relative(repository_root, work_root / "ruff-line-length.stdout.json"),
             "mypy": _relative(repository_root, work_root / "mypy.stdout.txt"),
-            "coverage": _relative(repository_root, coverage_json),
+            "coverage": None if static_only else _relative(repository_root, coverage_json),
         },
         "blockers": blockers,
         "modelCallsStarted": False,
         "hostLaunchStarted": False,
         "productionPromotionClaimed": False,
     }
-    if proof is None:
-        body["artifacts"]["coverageData"] = _relative(repository_root, work_root / "coverage.data")
-    else:
+    if proof is not None:
         body["qualifiedCoverage"] = proof[1]
+    elif not static_only:
+        body["artifacts"]["coverageData"] = _relative(repository_root, work_root / "coverage.data")
     return {**body, "runDigest": digest_value(body)}
 
 
@@ -459,6 +464,11 @@ def main() -> int:
     parser.add_argument("--base-sha", required=True)
     parser.add_argument("--work-root", type=Path, required=True)
     parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument(
+        "--static-only",
+        action="store_true",
+        help="run only the static tools and record no coverage (PR gate); nightly and release runs keep full coverage",
+    )
     ci_proof.add_quality_arguments(parser)
     args = parser.parse_args()
     try:
@@ -471,6 +481,7 @@ def main() -> int:
             base_sha=args.base_sha,
             work_root=args.work_root,
             qualified=ci_proof.quality_arguments(args),
+            static_only=args.static_only,
         )
     except ci_proof.EnvironmentMismatch as exc:
         print(str(exc), file=sys.stderr)

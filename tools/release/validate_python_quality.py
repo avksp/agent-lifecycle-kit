@@ -46,6 +46,8 @@ def validate_quality(
         return {**body, "validationDigest": digest_value(body)}
 
     binding = None
+    static_only = run.get("staticOnly") is True
+    blockers.extend(_static_only_blockers(run, static_only=static_only, qualified=qualified is not None))
     if qualified is None:
         if "qualifiedCoverage" in run:
             blockers.append({"code": "quality-qualified-inputs-required"})
@@ -87,7 +89,11 @@ def validate_quality(
     format_path = _artifact_path(repository_root, run, "ruffFormat")
     format_current = _format_counts(format_path, repository_root, blockers)
     blockers.extend(_format_command_blockers(run, format_current))
-    blockers.extend(_run_directory_blockers(repository_root, work_root, run, qualified=qualified is not None))
+    blockers.extend(
+        _run_directory_blockers(
+            repository_root, work_root, run, qualified=qualified is not None, static_only=static_only
+        )
+    )
     format_items = ruff.get("formatBaseline", [])
     format_baseline = _baseline_counts(format_items, repository_root, blockers, "format")
     blockers.extend(_source_digest_blockers(format_items, format_current, repository_root, changed_paths, "format"))
@@ -106,9 +112,10 @@ def validate_quality(
         if path in strict_clean and count
     )
 
-    coverage_path = _artifact_path(repository_root, run, "coverage")
     coverage_metrics: dict[str, Any] = {}
-    blockers.extend(_validate_coverage(policy, coverage_path, metrics=coverage_metrics))
+    if not static_only:
+        coverage_path = _artifact_path(repository_root, run, "coverage")
+        blockers.extend(_validate_coverage(policy, coverage_path, metrics=coverage_metrics))
     blockers.extend(_validate_intentional_findings(policy, ruff, repository_root))
     body = _body(blockers)
     body.update(
@@ -125,6 +132,8 @@ def validate_quality(
     )
     if binding is not None:
         body["qualifiedCoverage"] = binding
+    if static_only:
+        body["staticOnly"] = True
     return {**body, "validationDigest": digest_value(body)}
 
 
@@ -141,6 +150,26 @@ def _qualified_run_blockers(root: Path, run: dict[str, Any], binding: dict[str, 
     if path is None or ci_proof.sha256(ci_proof.read_bytes(path)) != binding["coverageSha256"]:
         return [{"code": "quality-qualified-coverage-bytes-differ"}]
     return []
+
+
+def _static_only_blockers(run: dict[str, Any], *, static_only: bool, qualified: bool) -> list[dict[str, Any]]:
+    """A static-only receipt proves the static gate only; it must claim no coverage or proof."""
+    if "staticOnly" in run and type(run["staticOnly"]) is not bool:
+        return [{"code": "quality-static-only-invalid"}]
+    if not static_only:
+        return []
+    blockers: list[dict[str, Any]] = []
+    if qualified or "qualifiedCoverage" in run:
+        blockers.append({"code": "quality-static-only-qualified-conflict"})
+    if any(isinstance(row, dict) and row.get("id") in {"coverage", "coverage-json"} for row in run.get("commands", [])):
+        blockers.append({"code": "quality-static-only-coverage-present", "id": "coverage"})
+    artifacts = run.get("artifacts", {})
+    blockers.extend(
+        {"code": "quality-static-only-coverage-present", "artifact": key}
+        for key in ("coverage", "coverageData")
+        if artifacts.get(key) is not None
+    )
+    return blockers
 
 
 def _validate_policy(policy: dict[str, Any]) -> list[dict[str, Any]]:
@@ -450,10 +479,14 @@ def _format_command_blockers(run: dict[str, Any], counts: Counter[tuple[str, str
 
 
 def _run_directory_blockers(
-    root: Path, work_root: Path, run: dict[str, Any], *, qualified: bool = False
+    root: Path, work_root: Path, run: dict[str, Any], *, qualified: bool = False, static_only: bool = False
 ) -> list[dict[str, Any]]:
     # Known historical v1 receipts have no run-directory metadata. Current
     # runner receipts must keep every artifact in their unique invocation.
+    # A static-only receipt is current by definition: no coverage artifact exists
+    # to expose output borrowed from another invocation, so its directory is mandatory.
+    if static_only and not run.get("runDirectory"):
+        return [{"code": "quality-run-directory-invalid"}]
     if "runDirectory" not in run:
         return [{"code": "quality-run-directory-invalid"}] if qualified else []
     value = run["runDirectory"]
@@ -467,15 +500,21 @@ def _run_directory_blockers(
         or directory.resolve().parent != work_root.resolve()
     ):
         return [{"code": "quality-run-directory-invalid"}]
-    for key in run.get("artifacts", {}):
+    artifacts = run.get("artifacts", {})
+    for key in artifacts:
+        if static_only and key == "coverage" and artifacts[key] is None:
+            continue  # Absent by design: the static gate records no coverage artifact.
         path = _artifact_path(root, run, key)
         if path is None or path.parent != directory.resolve():
             return [{"code": "quality-artifact-outside-current-run", "artifact": key}]
     if qualified:
-        if "coverageData" in run.get("artifacts", {}) or any(directory.glob("coverage.data*")):
+        if "coverageData" in artifacts or any(directory.glob("coverage.data*")):
             return [{"code": "quality-qualified-coverage-database-present"}]
         if _artifact_path(root, run, "coverage") != directory.resolve() / "coverage.json":
             return [{"code": "quality-qualified-coverage-path-invalid"}]
+    elif static_only:
+        if any(directory.glob("coverage.*")):
+            return [{"code": "quality-static-only-coverage-present", "artifact": "coverageData"}]
     elif _artifact_path(root, run, "coverageData") != directory.resolve() / "coverage.data":
         return [{"code": "quality-coverage-database-identity-invalid"}]
     return []

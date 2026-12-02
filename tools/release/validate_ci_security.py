@@ -21,6 +21,76 @@ REQUIRED_TEST_PACKAGES = (
     "tests",
     "tests/security",
 )
+QUALIFICATION_SCRIPT = "qualify_pr_evidence"
+FAST_CI_RUNNER_MARKER = "tools/ci/run_unittest.py --start tests --top . --pattern 'test*.py'"
+SECURITY_SUITE_MARKER = "-m unittest discover -s tests/security -t . -v"
+STATIC_QUALITY_MARKER = (
+    "tools/release/run_python_quality.py --policy policy/python-quality.json "
+    "--package-root src/agent_lifecycle --tests-root tests --test-top-level ."
+)
+PACKAGING_SMOKE_MARKER = "tests/package/run_packaging_smoke.py"
+FAST_CI_JOBS = ("lint-and-types", "unit-and-security-fast", "wheel-build-smoke", "macos-smoke")
+# Structural model of a fast job. Only a plain allow-listed key may sit at the job (4 spaces), list item (6 spaces,
+# ``- ``) or step (8 spaces) indent; lines at ten or more spaces are block scalar content and never keys.
+FAST_JOB_KEYS = frozenset(
+    {
+        "name",
+        "runs-on",
+        "timeout-minutes",
+        "needs",
+        "steps",
+        "env",
+        "defaults",
+        "strategy",
+        "concurrency",
+        "permissions",
+        "container",
+        "services",
+        "uses",
+        "outputs",
+    }
+)
+FAST_STEP_KEYS = frozenset(
+    {
+        "name",
+        "uses",
+        "run",
+        "env",
+        "with",
+        "if",
+        "shell",
+        "id",
+        "working-directory",
+        "timeout-minutes",
+        "continue-on-error",
+    }
+)
+FAST_KEY_RES = {
+    4: re.compile(r"^ {4}([A-Za-z][A-Za-z0-9_-]*):"),
+    6: re.compile(r"^ {6}- ([A-Za-z][A-Za-z0-9_-]*):"),
+    8: re.compile(r"^ {8}([A-Za-z][A-Za-z0-9_-]*):"),
+}
+# A job-level ``if``, quoted or not, keeps its historical blocker code beside the structural one.
+JOB_IF_RE = re.compile(r"""^(?:if|"if"|'if')\s*:""")
+# A YAML comment runs from a ``#`` that opens a line or follows whitespace to the end of that line.
+YAML_COMMENT_RE = re.compile(r"(?m)(?:^|[ \t])#.*$")
+# Block scalar introducers such as ``|``, ``>-`` or ``|2-`` carry no command text themselves.
+BLOCK_SCALAR_RE = re.compile(r"^[|>][1-9+-]*$")
+# A step condition depends on run state only through a function call or a context property; anything else
+# (``false``, ``0``, ``null``, ``~``, ``!true``, ``1 == 2``, ...) is a constant that may pin the step off.
+RUN_STATE_RE = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_]*\s*\(|\b(?:github|env|steps|needs|vars|job|runner|inputs|matrix)\s*\."
+)
+QUOTED_LITERAL_RE = re.compile("'[^']*'|\"[^\"]*\"")
+BOOLEAN_CONSTANT_RE = re.compile(r"\b(?:true|false|null)\b", re.IGNORECASE)
+# A step whose run block carries one of these commands must actually run.
+FAST_STEP_MARKERS = (
+    FAST_CI_RUNNER_MARKER,
+    SECURITY_SUITE_MARKER,
+    STATIC_QUALITY_MARKER,
+    "validate_python_quality.py",
+    PACKAGING_SMOKE_MARKER,
+)
 
 
 def validate_ci_security(
@@ -62,18 +132,27 @@ def validate_ci_security(
     return {**body, "validationDigest": digest_value(body)}
 
 
+def _job_source(text: str, job: str) -> str:
+    """Return the raw body of one top-level workflow job."""
+
+    block = re.search(rf"(?ms)^  {re.escape(job)}:\n(.*?)(?=^  [\w-]+:\n|\Z)", text)
+    return block.group(1) if block else ""
+
+
+def _job_block(text: str, job: str) -> str:
+    """Return the whitespace-normalized body of one top-level workflow job."""
+
+    return " ".join(_job_source(text, job).split())
+
+
 def _ci_discovery_blockers(text: str, relative: str) -> list[dict[str, str]]:
-    jobs = {}
-    for role in ("test", "foundation", "quality"):
-        block = re.search(rf"(?ms)^  {role}:\n(.*?)(?=^  [\w-]+:\n|\Z)", text)
-        jobs[role] = " ".join(block.group(1).split()) if block else ""
+    """Validate the full-matrix workflow: every family keeps its own discovery and no reuse proof."""
+
+    jobs = {role: _job_block(text, role) for role in ("test", "foundation", "quality")}
     markers = {
-        "test": "tools/ci/run_unittest.py --start tests --top . --pattern 'test*.py'",
+        "test": FAST_CI_RUNNER_MARKER,
         "foundation": "tools/ci/run_unittest.py --start tests --top . --pattern 'test_*.py'",
-        "quality": (
-            "tools/release/run_python_quality.py --policy policy/python-quality.json "
-            "--package-root src/agent_lifecycle --tests-root tests --test-top-level ."
-        ),
+        "quality": STATIC_QUALITY_MARKER,
     }
     blockers = [
         {"code": "canonical-test-top-level-missing", "path": relative, "job": role}
@@ -82,8 +161,163 @@ def _ci_discovery_blockers(text: str, relative: str) -> list[dict[str, str]]:
     ]
     if "--qualified-coverage" in jobs["quality"]:
         blockers.append({"code": "full-quality-uses-reuse-proof", "path": relative, "job": "quality"})
-    if "-m unittest discover -s tests/security -t . -v" not in jobs["test"]:
+    if SECURITY_SUITE_MARKER not in jobs["test"]:
         blockers.append({"code": "security-suite-not-directly-run", "path": relative, "job": "test"})
+    if QUALIFICATION_SCRIPT in text:
+        blockers.append({"code": "matrix-workflow-uses-qualification-script", "path": relative})
+    return blockers
+
+
+def _expression(value: str) -> str:
+    """Strip YAML quotes and an ``${{ }}`` wrapper from a scalar value."""
+
+    text = value.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        text = text[1:-1].strip()
+    if text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2].strip()
+    return text
+
+
+def _reads_run_state(condition: str) -> bool:
+    """Return whether a step condition depends on run state instead of on a constant.
+
+    ``always() && ...``, ``failure()`` and ``steps.x.outcome ...`` qualify. A condition without any function call
+    or context property is a constant, and a boolean constant mixed into one pins it the same way.
+    """
+
+    expression = QUOTED_LITERAL_RE.sub("''", _expression(condition))
+    return bool(RUN_STATE_RE.search(expression)) and not BOOLEAN_CONSTANT_RE.search(expression)
+
+
+def _fast_job_steps(text: str, job: str) -> tuple[list[dict[str, Any]], list[tuple[int, int, str]]]:
+    """Parse one fast job into steps and collect every key line that is not a plain allow-listed key.
+
+    Each step records its ``name`` or ``uses`` text, the 1-based ``line`` of its first key, its ``if`` and
+    ``continue-on-error`` values and its ``runs``: whitespace-normalized ``run`` content, comments removed. Lines
+    at ten or more spaces are block scalar content of the run block above them and never keys. The second result
+    lists unexpected keys as ``(line, indent, text)``; quoted, escaped, anchored, duplicated and unknown keys
+    all fail the same plain-key test.
+    """
+
+    header = re.search(rf"(?m)^  {re.escape(job)}:\n", text)
+    source = _job_source(text, job)
+    if header is None or not source:
+        return [], []
+    first_line = text.count("\n", 0, header.end()) + 1
+    steps: list[dict[str, Any]] = []
+    unexpected: list[tuple[int, int, str]] = []
+    job_keys: set[str] = set()
+    step: dict[str, Any] | None = None
+    step_keys: set[str] = set()
+    in_run = False
+    for offset, raw in enumerate(source.splitlines()):
+        line = YAML_COMMENT_RE.sub("", raw)
+        content = line.strip()
+        if not content:
+            # Blank lines and YAML comments are never keys; inside a run block they are empty content.
+            continue
+        number = first_line + offset
+        indent = len(line) - len(line.lstrip(" "))
+        if indent >= 10:
+            if in_run and step is not None:
+                step["runs"][-1].append(content)
+            continue
+        in_run = False
+        pattern = FAST_KEY_RES.get(indent)
+        if pattern is None:
+            continue
+        found = pattern.match(line)
+        key = found.group(1) if found else None
+        value = line[found.end() :].strip() if found else ""
+        if indent == 4:
+            allowed, seen = FAST_JOB_KEYS, job_keys
+        else:
+            if indent == 6 or step is None:
+                # A list item opens a step; an orphan step key still gets one so its run content is kept.
+                step = {"name": "", "line": number, "keys": {}, "runs": []}
+                step_keys = set()
+                steps.append(step)
+            allowed, seen = FAST_STEP_KEYS, step_keys
+        if key is None or key not in allowed or key in seen:
+            if ":" in line:
+                unexpected.append((number, indent, content))
+            continue
+        seen.add(key)
+        if indent != 4:
+            if key in ("name", "uses") and not step["name"]:
+                step["name"] = _expression(value)
+            elif key == "run":
+                in_run = True
+                step["runs"].append([] if not value or BLOCK_SCALAR_RE.fullmatch(value) else [value])
+            elif key in ("if", "continue-on-error"):
+                step["keys"][key] = value
+    for step in steps:
+        # Each run block becomes one whitespace-normalized command text, whatever its scalar style.
+        step["runs"] = [" ".join(" ".join(parts).split()) for parts in step["runs"]]
+    return steps, unexpected
+
+
+def _runs(runs: list[str], marker: str) -> bool:
+    """Return whether one run block of a job carries the marker."""
+
+    return any(marker in run for run in runs)
+
+
+def _ineffective(step: dict[str, Any]) -> bool:
+    """Return whether a marker-bearing step can be skipped or have its failure ignored."""
+
+    condition = step["keys"].get("if")
+    if condition is not None and not _reads_run_state(condition):
+        return True
+    return _expression(step["keys"].get("continue-on-error", "false")).lower() != "false"
+
+
+def _fast_ci_blockers(text: str, relative: str) -> list[dict[str, Any]]:
+    """Validate the fast PR workflow structurally: plain allow-listed keys, markers only inside run blocks."""
+
+    blockers: list[dict[str, Any]] = []
+    parsed = {job: _fast_job_steps(text, job) for job in FAST_CI_JOBS}
+    for job, (_, unexpected) in parsed.items():
+        for number, indent, content in unexpected:
+            blocker = {"code": "fast-ci-unexpected-key", "path": relative, "job": job, "line": number, "text": content}
+            blockers.append(blocker)
+            if indent == 4 and JOB_IF_RE.match(content):
+                blockers.append({**blocker, "code": "fast-ci-job-conditional"})
+    # Required markers must be run content: a step name, env or with value, or a comment never satisfies one.
+    runs = {job: [run for step in steps for run in step["runs"]] for job, (steps, _) in parsed.items()}
+    unit = runs["unit-and-security-fast"]
+    if not _runs(unit, FAST_CI_RUNNER_MARKER):
+        blockers.append({"code": "canonical-test-top-level-missing", "path": relative, "job": "unit-and-security-fast"})
+    if not _runs(unit, SECURITY_SUITE_MARKER):
+        blockers.append({"code": "security-suite-not-directly-run", "path": relative, "job": "unit-and-security-fast"})
+    lint = runs["lint-and-types"]
+    if not _runs(lint, STATIC_QUALITY_MARKER):
+        blockers.append({"code": "canonical-test-top-level-missing", "path": relative, "job": "lint-and-types"})
+    if not _runs([run for run in lint if STATIC_QUALITY_MARKER in run], "--static-only"):
+        blockers.append({"code": "fast-ci-static-only-missing", "path": relative, "job": "lint-and-types"})
+    if not _runs(lint, "validate_python_quality.py"):
+        blockers.append({"code": "quality-evidence-not-validated", "path": relative, "job": "lint-and-types"})
+    if not _runs(runs["wheel-build-smoke"], PACKAGING_SMOKE_MARKER):
+        blockers.append({"code": "packaging-smoke-missing", "path": relative, "job": "wheel-build-smoke"})
+    # Forbidden markers keep the raw text, which is a superset, so a comment cannot hide one either.
+    if "--qualified-coverage" in _job_block(text, "lint-and-types"):
+        blockers.append({"code": "fast-quality-uses-reuse-proof", "path": relative, "job": "lint-and-types"})
+    # A step that carries a required command must actually run: no continue-on-error and no constant condition.
+    for job, (steps, _) in parsed.items():
+        for step in steps:
+            if _ineffective(step) and any(_runs(step["runs"], marker) for marker in FAST_STEP_MARKERS):
+                blockers.append(
+                    {
+                        "code": "fast-ci-step-ineffective",
+                        "path": relative,
+                        "job": job,
+                        "step": step["name"],
+                        "line": step["line"],
+                    }
+                )
+    if QUALIFICATION_SCRIPT in text:
+        blockers.append({"code": "pr-workflow-uses-qualification-script", "path": relative})
     return blockers
 
 
@@ -144,8 +378,10 @@ def _validate_workflows(workflow_root: Path, repository_root: Path) -> dict[str,
             "python -m unittest discover" not in text or "-t ." not in text
         ):
             workflow_blockers.append({"code": "canonical-test-top-level-missing", "path": relative})
-        if path.name == "ci.yml":
+        if path.name == "matrix.yml":
             workflow_blockers.extend(_ci_discovery_blockers(text, relative))
+        if path.name == "ci.yml":
+            workflow_blockers.extend(_fast_ci_blockers(text, relative))
         if path.name == "codeql.yml":
             codeql_actions = ("github/codeql-action/init", "github/codeql-action/analyze")
             for action in codeql_actions:

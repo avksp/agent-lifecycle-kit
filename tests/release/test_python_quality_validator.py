@@ -65,6 +65,28 @@ def _run_receipt() -> dict:
     }
 
 
+def _static_only_fixture(root: Path) -> tuple[Path, Path, dict]:
+    """Clean static-only evidence inside one invocation; no coverage artifact anywhere."""
+    source = root / "src/example.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("value = 1\n", encoding="utf-8")
+    invocation = root / "work/run-static"
+    invocation.mkdir(parents=True)
+    policy_path = root / "policy.json"
+    policy_path.write_text(json.dumps(_policy(_digest(source))), encoding="utf-8")
+    run = _run_receipt()
+    run["runDirectory"] = "work/run-static"
+    run["staticOnly"] = True
+    for key, original in run["artifacts"].items():
+        if key == "coverage":
+            run["artifacts"][key] = None
+            continue
+        path = invocation / Path(original).name
+        run["artifacts"][key] = path.relative_to(root).as_posix()
+        path.write_text("Success: no issues found\n" if key == "mypy" else "[]", encoding="utf-8")
+    return policy_path, root / "run.json", run
+
+
 class PythonQualityValidatorTests(unittest.TestCase):
     def test_qualified_validation_requires_raw_binding_and_existing_coverage_floor(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -677,6 +699,161 @@ class PythonQualityValidatorTests(unittest.TestCase):
             )
 
             self.assertEqual(result["status"], "PASS", result["blockers"])
+
+    def test_static_only_receipt_passes_without_coverage_and_keeps_every_static_check(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            policy_path, run_path, run = _static_only_fixture(root)
+
+            def validate(value: dict) -> dict:
+                run_path.write_text(json.dumps(value), encoding="utf-8")
+                return validate_quality(
+                    repository_root=root, policy_path=policy_path, run_receipt_path=run_path, work_root=root / "work"
+                )
+
+            checked = validate(run)
+            self.assertEqual(checked["status"], "PASS", checked["blockers"])
+            self.assertIs(True, checked["staticOnly"])
+            self.assertEqual({}, checked["summary"]["coverage"])
+
+            # Only the explicit boolean flag waives coverage; anything else keeps the existing blocker.
+            for label, mutate, extra in (
+                ("removed", lambda value: value.pop("staticOnly"), None),
+                ("false", lambda value: value.update(staticOnly=False), None),
+                ("string", lambda value: value.update(staticOnly="true"), "quality-static-only-invalid"),
+                ("integer", lambda value: value.update(staticOnly=1), "quality-static-only-invalid"),
+            ):
+                with self.subTest(flag=label):
+                    unflagged = copy.deepcopy(run)
+                    mutate(unflagged)
+                    checked = validate(unflagged)
+                    self.assertEqual(checked["status"], "FAIL")
+                    codes = {row["code"] for row in checked["blockers"]}
+                    self.assertIn("coverage-artifact-missing", codes)
+                    if extra:
+                        self.assertIn(extra, codes)
+                    self.assertNotIn("staticOnly", checked)
+
+            # Static-only evidence still answers to the toolchain and every finding baseline.
+            broken = copy.deepcopy(run)
+            broken["toolchain"]["ruff"] = "0.0.0"
+            self.assertIn("quality-toolchain-policy-mismatch", {row["code"] for row in validate(broken)["blockers"]})
+            broken = copy.deepcopy(run)
+            broken["commands"][0]["status"] = "FAIL"
+            self.assertIn("quality-command-not-passing", {row["code"] for row in validate(broken)["blockers"]})
+            finding = root / run["artifacts"]["ruffCorrectness"]
+            finding.write_text(json.dumps([{"filename": "src/example.py", "code": "F821"}]), encoding="utf-8")
+            self.assertIn("new-quality-finding", {row["code"] for row in validate(run)["blockers"]})
+            finding.write_text("[]", encoding="utf-8")
+            mypy = root / run["artifacts"]["mypy"]
+            mypy.write_text("src/example.py:1: error: Incompatible types [assignment]\n", encoding="utf-8")
+            self.assertIn("new-quality-finding", {row["code"] for row in validate(run)["blockers"]})
+            mypy.write_text("Success: no issues found\n", encoding="utf-8")
+            self.assertEqual(validate(run)["status"], "PASS")
+
+            # Source inventory and command scope bind a static-only receipt like any other.
+            scoped = json.loads(policy_path.read_text(encoding="utf-8"))
+            scoped["tooling"] = {"paths": []}
+            policy_path.write_text(json.dumps(scoped), encoding="utf-8")
+            for relative in (
+                "tools/release/run_python_quality.py",
+                "tools/release/validate_python_quality.py",
+                "tools/release/release_common.py",
+                "pyproject.toml",
+            ):
+                (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                (root / relative).write_text("", encoding="utf-8")
+            scoped_run = copy.deepcopy(run)
+            scoped_run["packageRoot"] = "src"
+            codes = {row["code"] for row in validate(scoped_run)["blockers"]}
+            self.assertIn("quality-source-inventory-drift", codes)
+            self.assertIn("quality-command-scope-mismatch", codes)
+            self.assertFalse({"coverage-artifact-missing", "coverage-artifact-invalid"} & codes)
+
+    def test_static_only_receipt_without_run_directory_is_blocked(self) -> None:
+        # A static-only receipt is current by definition: with no coverage artifact to expose
+        # borrowed output, a missing run directory must never fall through the legacy path.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            policy_path, run_path, run = _static_only_fixture(root)
+
+            def validate(value: dict) -> dict:
+                run_path.write_text(json.dumps(value), encoding="utf-8")
+                return validate_quality(
+                    repository_root=root, policy_path=policy_path, run_receipt_path=run_path, work_root=root / "work"
+                )
+
+            checked = validate(run)
+            self.assertEqual(checked["status"], "PASS", checked["blockers"])
+            for label, mutate in (
+                ("removed", lambda value: value.pop("runDirectory")),
+                ("empty", lambda value: value.update(runDirectory="")),
+                ("null", lambda value: value.update(runDirectory=None)),
+            ):
+                with self.subTest(run_directory=label):
+                    unbound = copy.deepcopy(run)
+                    mutate(unbound)
+                    checked = validate(unbound)
+                    self.assertEqual(checked["status"], "FAIL")
+                    self.assertEqual(checked["blockers"], [{"code": "quality-run-directory-invalid"}])
+
+    def test_static_only_receipt_refuses_any_coverage_or_proof_claim(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            policy_path, run_path, run = _static_only_fixture(root)
+
+            def validate(value: dict, qualified=None) -> dict:
+                run_path.write_text(json.dumps(value), encoding="utf-8")
+                return validate_quality(
+                    repository_root=root,
+                    policy_path=policy_path,
+                    run_receipt_path=run_path,
+                    work_root=root / "work",
+                    qualified=qualified,
+                )
+
+            for label, mutate, expected in (
+                (
+                    "coverage-command",
+                    lambda value: value["commands"].append({"id": "coverage", "status": "PASS", "returncode": 0}),
+                    "quality-static-only-coverage-present",
+                ),
+                (
+                    "coverage-artifact",
+                    lambda value: value["artifacts"].update(coverage="work/run-static/coverage.json"),
+                    "quality-static-only-coverage-present",
+                ),
+                (
+                    "coverage-database-artifact",
+                    lambda value: value["artifacts"].update(coverageData="work/run-static/coverage.data"),
+                    "quality-static-only-coverage-present",
+                ),
+                (
+                    "qualified-proof",
+                    lambda value: value.update(qualifiedCoverage={"main": {"sha": "b" * 40}}),
+                    "quality-static-only-qualified-conflict",
+                ),
+            ):
+                with self.subTest(claim=label):
+                    claimed = copy.deepcopy(run)
+                    mutate(claimed)
+                    checked = validate(claimed)
+                    self.assertEqual(checked["status"], "FAIL")
+                    self.assertIn(expected, {row["code"] for row in checked["blockers"]})
+
+            # Leftover coverage bytes inside the invocation refuse the same way.
+            invocation = root / run["runDirectory"]
+            for name in ("coverage.data.host.1", "coverage.json"):
+                with self.subTest(leftover=name):
+                    (invocation / name).touch()
+                    codes = {row["code"] for row in validate(run)["blockers"]}
+                    self.assertIn("quality-static-only-coverage-present", codes)
+                    (invocation / name).unlink()
+            self.assertEqual(validate(run)["status"], "PASS")
+            args = ci.QualityInputs(root / "index.json", "a" * 64, "cell", root / "raw.json")
+            with mock.patch.object(ci, "qualification_binding", return_value=(b"{}", {"main": {"sha": "b" * 40}})):
+                codes = {row["code"] for row in validate(run, args)["blockers"]}
+            self.assertIn("quality-static-only-qualified-conflict", codes)
 
     def test_validator_rejects_new_finding(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -204,6 +204,134 @@ class PythonQualityRunnerTests(unittest.TestCase):
             self.assertFalse(list((root / run["runDirectory"]).glob("coverage.data*")))
             self.assertFalse((root / run["runDirectory"] / "test-timings.json").exists())
 
+    def test_static_only_runner_skips_coverage_and_records_static_receipt(self) -> None:
+        policy = json.loads((Path(__file__).resolve().parents[2] / "policy/python-quality.json").read_bytes())
+        policy.pop("tooling")
+        policy.pop("tests")
+        policy["revision"] = 6
+        policy["mypy"]["strictClean"] = []
+        policy["coverage"] = {"minimumStatementLinePercent": 76, "baseline": {}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            package = root / "src/agent_lifecycle"
+            package.mkdir(parents=True)
+            (package / "__init__.py").write_text("value = 1\n", encoding="utf-8")
+            tests = root / "tests"
+            tests.mkdir()
+            (tests / "__init__.py").write_text("", encoding="utf-8")
+            (tests / "test_refuse_run.py").write_text("raise RuntimeError('suite started')\n", encoding="utf-8")
+            policy_file = root / "policy.json"
+            policy_file.write_text(json.dumps(policy), encoding="utf-8")
+            arguments = dict(
+                repository_root=root,
+                policy_path=policy_file,
+                package_root=package,
+                tests_root=tests,
+                test_top_level=root,
+                base_sha="",
+                work_root=root / "work",
+            )
+            with (
+                patch("tools.release.run_python_quality._fresh_coverage") as fresh_coverage,
+                patch("tools.release.validate_python_quality._validate_coverage") as validate_coverage,
+            ):
+                run = run_quality(**arguments, static_only=True)
+
+            self.assertEqual(run["status"], "PASS", run["blockers"])
+            self.assertIs(True, run["staticOnly"])
+            self.assertIsNone(run["artifacts"]["coverage"])
+            self.assertNotIn("coverageData", run["artifacts"])
+            self.assertNotIn("qualifiedCoverage", run)
+            fresh_coverage.assert_not_called()
+            validate_coverage.assert_not_called()
+            actual = {row["id"] for row in run["commands"]}
+            self.assertTrue(
+                {
+                    "ruff-version",
+                    "ruff-correctness",
+                    "ruff-migration",
+                    "ruff-format",
+                    "ruff-line-length",
+                    "mypy-version",
+                    "mypy",
+                }
+                <= actual
+            )
+            self.assertTrue({"coverage", "coverage-json"}.isdisjoint(actual))
+            self.assertTrue(all(row["status"] == "PASS" for row in run["commands"]), run["commands"])
+            invocation = root / run["runDirectory"]
+            self.assertFalse((invocation / "coverage.json").exists())
+            self.assertFalse(list(invocation.glob("coverage.data*")))
+            self.assertFalse((invocation / "test-timings.json").exists())
+            # The receipt is accepted as static-only evidence with no coverage metrics.
+            run_path = root / "run.json"
+            run_path.write_text(json.dumps(run), encoding="utf-8")
+            checked = validate_quality(
+                repository_root=root, policy_path=policy_file, run_receipt_path=run_path, work_root=root / "work"
+            )
+            self.assertEqual(checked["status"], "PASS", checked["blockers"])
+            self.assertIs(True, checked["staticOnly"])
+            self.assertEqual({}, checked["summary"]["coverage"])
+
+    def test_static_only_refuses_qualified_coverage_inputs_before_any_tool_runs(self) -> None:
+        repository = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            work_root = root / "work"
+            qualified = ci.QualityInputs(root / "index.json", "b" * 64, "cell", root / "coverage.json")
+            with self.assertRaises(ci.ProofError):
+                run_quality(
+                    repository_root=root,
+                    policy_path=root / "policy.json",
+                    package_root=root / "src",
+                    tests_root=root / "tests",
+                    test_top_level=root,
+                    base_sha="",
+                    work_root=work_root,
+                    qualified=qualified,
+                    static_only=True,
+                )
+            self.assertFalse(work_root.exists())
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(repository / "tools/release/run_python_quality.py"),
+                    "--policy",
+                    str(repository / "policy/python-quality.json"),
+                    "--package-root",
+                    "src/agent_lifecycle",
+                    "--tests-root",
+                    "tests",
+                    "--test-top-level",
+                    ".",
+                    "--base-sha",
+                    "",
+                    "--work-root",
+                    str(work_root),
+                    "--evidence",
+                    str(root / "run.json"),
+                    "--static-only",
+                    "--qualified-proof-index",
+                    str(qualified.index),
+                    "--qualified-proof-sha256",
+                    qualified.digest,
+                    "--qualified-proof-cell",
+                    qualified.cell,
+                    "--qualified-coverage",
+                    str(qualified.coverage),
+                ],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 1, completed.stderr)
+            self.assertIn("--static-only cannot be combined with qualified coverage inputs", completed.stderr)
+            self.assertEqual(completed.stdout.strip(), "")
+            self.assertFalse(work_root.exists(), "the refusal must precede any tool or work directory")
+            self.assertFalse((root / "run.json").exists())
+
     def test_selected_tool_gate_rejects_real_lint_type_format_and_source_drift(self) -> None:
         repository = Path(__file__).resolve().parents[2]
         policy = json.loads((repository / "policy/python-quality.json").read_text(encoding="utf-8"))

@@ -149,12 +149,14 @@ class ArchitecturePolicyIntegrationTests(unittest.TestCase):
         self.assertIn("--policy policy/architecture-dependencies.json", ci)
         self.assertIn("--require-acyclic-modules", ci)
         self.assertIn("--require-acyclic-packages", ci)
-        versions = re.search(r"python: \[(.*?)\]", ci)
+        # PR-0.2a moved the platform/python matrices from ci.yml to the full matrix, verbatim.
+        matrix = (ROOT / ".github/workflows/matrix.yml").read_text(encoding="utf-8")
+        versions = re.search(r"python: \[(.*?)\]", matrix)
         self.assertIsNotNone(versions)
         supported = json.loads("[" + versions.group(1) + "]")
         for version in ("3.11", "3.12", "3.13", "3.14"):
             self.assertIn(version, supported)
-        self.assertIn("os: [ubuntu-latest, macos-latest, windows-latest]", ci)
+        self.assertIn("os: [ubuntu-latest, macos-latest, windows-latest]", matrix)
 
     def test_empty_mypy_baseline_keeps_normal_source_wide_configuration(self) -> None:
         import tomllib

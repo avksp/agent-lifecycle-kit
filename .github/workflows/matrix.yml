@@ -1,14 +1,424 @@
 name: release-matrix-contract
 
 on:
+  schedule:
+    - cron: "0 3 * * *"
+  push:
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONNOUSERSITE: "1"
+  PYTHONPATH: src
+
 jobs:
+  test:
+    name: ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os == 'macos-latest' && 'macos-26-intel' || matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    env:
+      CI_ROLE: ci
+      CI_CELL: ${{ matrix.os }}-py${{ matrix.python }}
+      CI_FULL_ARTIFACT: ${{ github.event_name == 'pull_request' && 'pr-ci' || (github.event_name == 'push' && 'main-full' || 'control-full') }}
+    steps:
+      - name: Set git line ending policy
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install pinned quality runner
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.1"
+      - name: Prepare sealed cell environment
+        run: |
+          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project
+          CELL_VENV_PYTHON="$PWD/.venv/bin/python"
+          CELL_VENV_SCRIPTS="$PWD/.venv/bin"
+          if [ -d .venv/Scripts ]; then
+            CELL_VENV_PYTHON="$(cygpath -w "$PWD/.venv/Scripts/python.exe")"
+            CELL_VENV_SCRIPTS="$(cygpath -w "$PWD/.venv/Scripts")"
+          fi
+          uv pip install --python "$CELL_VENV_PYTHON" --require-hashes --only-binary=:all: --no-deps -r tools/ci/build-requirements.txt
+          uv pip install --python "$CELL_VENV_PYTHON" --no-deps --no-build-isolation -e .
+          echo "CELL_VENV_PYTHON=$CELL_VENV_PYTHON" >> "$GITHUB_ENV"
+          echo "$CELL_VENV_SCRIPTS" >> "$GITHUB_PATH"
+      - name: Restore versioned release test fixture
+        run: '"$CELL_VENV_PYTHON" -m zipfile -e fixtures/release-2-16-tests.zip tasks/release-2-16'
+      - name: Validate repository hygiene
+        run: >-
+          "$CELL_VENV_PYTHON" tools/release/validate_repository_hygiene.py
+          --root .
+          --policy policy/repository-hygiene.json
+          --ref HEAD
+          --require-history
+          --evidence work/ci/repository-hygiene.json
+      - name: Select verified accounting Git backend for Windows 3.15
+        id: accounting-git
+        if: matrix.os == 'windows-latest' && matrix.python == '3.15'
+        shell: pwsh
+        run:  |
+          $code = @'
+          import hashlib, json, os, shutil, stat, subprocess
+          from pathlib import Path
+          wrapper = Path(shutil.which("git") or "")
+          assert wrapper.is_absolute() and not wrapper.is_symlink() and stat.S_ISREG(wrapper.lstat().st_mode)
+          def git_output(executable, *args):
+              return subprocess.check_output([str(executable), *args], timeout=15).decode("utf-8").strip()
+          exec_path = Path(git_output(wrapper, "--exec-path"))
+          assert exec_path.is_absolute() and exec_path.name == "git-core" and exec_path.parent.name == "libexec"
+          prefix = exec_path.resolve(strict=True).parents[1]
+          backend = prefix / "bin" / "git.exe"
+          assert not backend.is_symlink() and stat.S_ISREG(backend.lstat().st_mode)
+          assert backend.resolve(strict=True).is_relative_to(prefix) and backend.is_absolute()
+          wrapper_version, backend_version = git_output(wrapper, "--version"), git_output(backend, "--version")
+          assert wrapper_version == backend_version
+          metadata = {"schemaVersion": "alk-accounting-git-backend.v1", "sourceHead": os.environ["GITHUB_SHA"],
+                      "execPath": str(exec_path), "wrapperVersion": wrapper_version, "backendVersion": backend_version,
+                      "pathSha256": hashlib.sha256(os.environ["PATH"].encode()).hexdigest(),
+                      "wrapper": {"path": str(wrapper), "sha256": hashlib.sha256(wrapper.read_bytes()).hexdigest()},
+                      "backend": {"path": str(backend), "sha256": hashlib.sha256(backend.read_bytes()).hexdigest()}}
+          Path("work/ci").mkdir(parents=True, exist_ok=True)
+          with Path("work/ci/accounting-git-backend.json").open("x", encoding="utf-8") as stream:
+              json.dump(metadata, stream, sort_keys=True)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+              stream.write("executable=" + str(backend) + "\n")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as stream:
+              stream.write("ALK_ACCOUNTING_GIT_EXECUTABLE=" + str(backend) + "\n")
+          print(json.dumps(metadata, sort_keys=True))
+          '@
+          & $env:CELL_VENV_PYTHON -c $code
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Require Node projection syntax and export smoke
+        env:
+          ALK_REQUIRE_NODE: "1"
+        run:  >-
+          "$CELL_VENV_PYTHON" -m unittest tests.adapters.test_opencode_projection_runtime -v
+      - name: Run stdlib tests
+        id: stdlib-tests
+        timeout-minutes: ${{ runner.os == 'Windows' && 60 || 360 }}
+        run: >-
+          "$CELL_VENV_PYTHON" tools/ci/run_unittest.py
+          --start tests --top . --pattern 'test*.py'
+          --out work/ci/test-timings.json
+      - name: Run security tests directly
+        run:  >-
+          "$CELL_VENV_PYTHON" -m unittest discover -s tests/security -t . -v
+      - name: Validate model routing profile
+        run:  >-
+          "$CELL_VENV_PYTHON" -m agent_lifecycle model profile-check --profile profiles/model-routing-profile.v1.json
+      - name: Run neutrality scan
+        run:  >-
+          "$CELL_VENV_PYTHON" -m agent_lifecycle.neutrality scan --scope tracked-release --policy policy/neutrality.policy.json --require-zero-findings
+      - name: Validate module and package architecture
+        run:  >-
+          "$CELL_VENV_PYTHON" tools/release/validate_module_dependencies.py
+          --package-root src/agent_lifecycle
+          --policy policy/architecture-dependencies.json
+          --require-acyclic-modules
+          --require-acyclic-packages
+          --evidence work/ci/module-dependencies.json
+      - name: Validate workflow transition contract
+        run:  >-
+          "$CELL_VENV_PYTHON" tools/release/validate_workflow_transition_contract.py
+          --package-root src/agent_lifecycle
+          --evidence work/ci/workflow-transition-contract.json
+      - name: Validate standard-library runtime boundary
+        run:  >-
+          "$CELL_VENV_PYTHON" tools/release/validate_stdlib_runtime_boundary.py
+          --package-root src/agent_lifecycle
+          --evidence work/ci/stdlib-runtime-boundary.json
+      - name: Validate architecture complexity
+        run:  >-
+          "$CELL_VENV_PYTHON" tools/release/validate_architecture_complexity.py
+          --package-root src/agent_lifecycle
+          --policy policy/architecture-limits.json
+          --evidence work/ci/architecture-complexity.json
+      - name: Verify accounting Git backend and PATH after tests
+        if: always() && steps.accounting-git.outcome == 'success'
+        shell: pwsh
+        run:  |
+          $code = @'
+          import hashlib, json, os
+          from pathlib import Path
+          metadata = json.loads(Path("work/ci/accounting-git-backend.json").read_bytes())
+          for role in ("wrapper", "backend"):
+              expected = metadata[role]
+              assert hashlib.sha256(Path(expected["path"]).read_bytes()).hexdigest() == expected["sha256"]
+          assert hashlib.sha256(os.environ["PATH"].encode()).hexdigest() == metadata["pathSha256"]
+          with Path("work/ci/accounting-git-backend-after.json").open("x", encoding="utf-8") as stream:
+              json.dump({"schemaVersion": "alk-accounting-git-backend-after.v1",
+                         "sourceHead": os.environ["GITHUB_SHA"], "unchanged": True,
+                         "before": metadata}, stream, sort_keys=True)
+          '@
+          & $env:CELL_VENV_PYTHON -c $code
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Retain test timing evidence
+        if: always() && steps.stdlib-tests.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-timings-${{ github.run_attempt }}-${{ matrix.os }}-py${{ matrix.python }}
+          path: |
+            work/ci/test-timings.json
+            work/ci/test-timings/
+            work/ci/accounting-git-backend*.json
+          if-no-files-found: error
+          retention-days: 14
+
+  foundation:
+    name: foundation / py${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    env:
+      CI_ROLE: foundation
+      CI_CELL: ubuntu-latest-py${{ matrix.python-version }}
+      CI_FULL_ARTIFACT: ${{ github.event_name == 'pull_request' && 'pr-ci' || (github.event_name == 'push' && 'main-full' || 'control-full') }}
+    steps:
+      - name: Set git line ending policy
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install pinned quality runner
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.1"
+      - name: Prepare sealed cell environment
+        run: |
+          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project
+          CELL_VENV_PYTHON="$PWD/.venv/bin/python"
+          CELL_VENV_SCRIPTS="$PWD/.venv/bin"
+          if [ -d .venv/Scripts ]; then
+            CELL_VENV_PYTHON="$(cygpath -w "$PWD/.venv/Scripts/python.exe")"
+            CELL_VENV_SCRIPTS="$(cygpath -w "$PWD/.venv/Scripts")"
+          fi
+          uv pip install --python "$CELL_VENV_PYTHON" --require-hashes --only-binary=:all: --no-deps -r tools/ci/build-requirements.txt
+          uv pip install --python "$CELL_VENV_PYTHON" --no-deps --no-build-isolation -e .
+          echo "CELL_VENV_PYTHON=$CELL_VENV_PYTHON" >> "$GITHUB_ENV"
+          echo "$CELL_VENV_SCRIPTS" >> "$GITHUB_PATH"
+      - name: Restore versioned release test fixture
+        run: '"$CELL_VENV_PYTHON" -m zipfile -e fixtures/release-2-16-tests.zip tasks/release-2-16'
+      - name: Run foundation and neutrality negative tests
+        run: >-
+          "$CELL_VENV_PYTHON" tools/ci/run_unittest.py
+          --start tests --top . --pattern 'test_*.py'
+          --out work/ci/foundation-test-timings.json
+
+  quality:
+    name: Python quality / ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    env:
+      CI_ROLE: quality
+      CI_CELL: ubuntu-latest-py${{ matrix.python }}
+      CI_FULL_ARTIFACT: ${{ github.event_name == 'pull_request' && 'pr-ci' || (github.event_name == 'push' && 'main-full' || 'control-full') }}
+    steps:
+      - name: Set git line ending policy
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install pinned quality runner
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.1"
+      - name: Prepare sealed cell environment
+        run: |
+          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project
+          CELL_VENV_PYTHON="$PWD/.venv/bin/python"
+          CELL_VENV_SCRIPTS="$PWD/.venv/bin"
+          if [ -d .venv/Scripts ]; then
+            CELL_VENV_PYTHON="$(cygpath -w "$PWD/.venv/Scripts/python.exe")"
+            CELL_VENV_SCRIPTS="$(cygpath -w "$PWD/.venv/Scripts")"
+          fi
+          uv pip install --python "$CELL_VENV_PYTHON" --require-hashes --only-binary=:all: --no-deps -r tools/ci/build-requirements.txt
+          uv pip install --python "$CELL_VENV_PYTHON" --no-deps --no-build-isolation -e .
+          echo "CELL_VENV_PYTHON=$CELL_VENV_PYTHON" >> "$GITHUB_ENV"
+          echo "$CELL_VENV_SCRIPTS" >> "$GITHUB_PATH"
+      - name: Restore versioned release test fixture
+        run: '"$CELL_VENV_PYTHON" -m zipfile -e fixtures/release-2-16-tests.zip tasks/release-2-16'
+      - name: Run bounded runtime and selected tooling quality evidence
+        env:
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: >-
+          "$CELL_VENV_PYTHON" tools/release/run_python_quality.py
+          --policy policy/python-quality.json
+          --package-root src/agent_lifecycle
+          --tests-root tests
+          --test-top-level .
+          --base-sha "$CI_BASE_SHA"
+          --work-root work/python-quality/raw
+          --evidence work/python-quality/run.json
+      - name: Show failed quality command diagnostics
+        if: failure()
+        run:  |
+          "$CELL_VENV_PYTHON" - <<'PY_DIAGNOSTICS'
+          import hashlib
+          import json
+          import sys
+          from pathlib import Path
+
+          root = Path.cwd().resolve()
+          evidence_root = (root / "work/python-quality").resolve()
+          receipt_path = evidence_root / "run.json"
+          if not receipt_path.is_file():
+              print("Quality receipt unavailable; preceding failure is retained.")
+          else:
+              receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+              for command in receipt.get("commands", []):
+                  if command.get("status") == "PASS":
+                      continue
+                  for key in ("stdoutPath", "stderrPath"):
+                      name = command.get(key)
+                      if not isinstance(name, str):
+                          continue
+                      path = (root / name).resolve()
+                      if not path.is_relative_to(evidence_root) or not path.is_file():
+                          print(f"Diagnostic unavailable: {command.get('id')} {key}")
+                          continue
+                      raw = path.read_bytes()
+                      digest = hashlib.sha256(raw).hexdigest()
+                      print(f"BEGIN quality diagnostic {command.get('id')} {key} bytes={len(raw)} sha256={digest}")
+                      sys.stdout.flush()
+                      sys.stdout.buffer.write(raw)
+                      sys.stdout.buffer.flush()
+                      print(f"\nEND quality diagnostic {command.get('id')} {key}")
+          PY_DIAGNOSTICS
+      - name: Check strict types in reduced contract modules
+        run: >-
+          "$CELL_VENV_PYTHON" -m mypy --strict
+          src/agent_lifecycle/contracts/preparation_policy.py
+          src/agent_lifecycle/contracts/agent_plugin_qualification_schemas.py
+      - name: Validate quality evidence
+        run: >-
+          "$CELL_VENV_PYTHON" tools/release/validate_python_quality.py
+          --policy policy/python-quality.json
+          --run-receipt work/python-quality/run.json
+          --work-root work/python-quality/raw
+          --evidence work/python-quality/validation.json
+
+  full-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set git line ending policy
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: "3.14"
+      - name: Install pinned quality runner
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.1"
+      - name: Prepare sealed cell environment
+        run: |
+          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project
+          CELL_VENV_PYTHON="$PWD/.venv/bin/python"
+          CELL_VENV_SCRIPTS="$PWD/.venv/bin"
+          if [ -d .venv/Scripts ]; then
+            CELL_VENV_PYTHON="$(cygpath -w "$PWD/.venv/Scripts/python.exe")"
+            CELL_VENV_SCRIPTS="$(cygpath -w "$PWD/.venv/Scripts")"
+          fi
+          uv pip install --python "$CELL_VENV_PYTHON" --require-hashes --only-binary=:all: --no-deps -r tools/ci/build-requirements.txt
+          uv pip install --python "$CELL_VENV_PYTHON" --no-deps --no-build-isolation -e .
+          echo "CELL_VENV_PYTHON=$CELL_VENV_PYTHON" >> "$GITHUB_ENV"
+          echo "$CELL_VENV_SCRIPTS" >> "$GITHUB_PATH"
+      - name: Restore versioned release test fixture
+        run: '"$CELL_VENV_PYTHON" -m zipfile -e fixtures/release-2-16-tests.zip tasks/release-2-16'
+      - name: Validate repository hygiene
+        run: >-
+          "$CELL_VENV_PYTHON" tools/release/validate_repository_hygiene.py --root .
+          --policy policy/repository-hygiene.json --ref HEAD --require-history
+          --evidence work/ci/main-repository-hygiene.json
+      - name: Require Node projection syntax and export smoke
+        env:
+          ALK_REQUIRE_NODE: "1"
+        run: >-
+          "$CELL_VENV_PYTHON" -m unittest tests.adapters.test_opencode_projection_runtime -v
+      - name: Run security tests directly
+        run: >-
+          "$CELL_VENV_PYTHON" -m unittest discover -s tests/security -t . -v
+      - name: Validate model routing profile
+        run: >-
+          "$CELL_VENV_PYTHON" -m agent_lifecycle model profile-check --profile profiles/model-routing-profile.v1.json
+      - name: Run neutrality scan
+        run: >-
+          "$CELL_VENV_PYTHON" -m agent_lifecycle.neutrality scan --scope tracked-release --policy policy/neutrality.policy.json --require-zero-findings
+      - name: Validate module and package architecture
+        run: >-
+          "$CELL_VENV_PYTHON" tools/release/validate_module_dependencies.py
+          --package-root src/agent_lifecycle
+          --policy policy/architecture-dependencies.json
+          --require-acyclic-modules
+          --require-acyclic-packages
+          --evidence work/ci/module-dependencies.json
+      - name: Validate workflow transition contract
+        run: >-
+          "$CELL_VENV_PYTHON" tools/release/validate_workflow_transition_contract.py
+          --package-root src/agent_lifecycle
+          --evidence work/ci/workflow-transition-contract.json
+      - name: Validate standard-library runtime boundary
+        run: >-
+          "$CELL_VENV_PYTHON" tools/release/validate_stdlib_runtime_boundary.py
+          --package-root src/agent_lifecycle
+          --evidence work/ci/stdlib-runtime-boundary.json
+      - name: Validate architecture complexity
+        run: >-
+          "$CELL_VENV_PYTHON" tools/release/validate_architecture_complexity.py
+          --package-root src/agent_lifecycle
+          --policy policy/architecture-limits.json
+          --evidence work/ci/architecture-complexity.json
+      - name: Validate CI security and test discovery
+        run: >-
+          "$CELL_VENV_PYTHON" tools/release/validate_ci_security.py --workflow-root .github/workflows
+          --tests-root tests --evidence work/ci/main-ci-security.json
+      - name: Validate skill parity
+        run: '"$CELL_VENV_PYTHON" tools/release/validate_skill_parity.py --root . --evidence work/ci/main-skill-parity.json'
+      - name: Smoke-test built distributions
+        run: >-
+          "$CELL_VENV_PYTHON" tests/package/run_packaging_smoke.py --dist-dir work/ci/main-dist
+          --python "$CELL_VENV_PYTHON" --evidence work/ci/main-packaging-smoke.json
+
   contract:
     name: ${{ matrix.os }} / py${{ matrix.python }}
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -26,7 +436,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Set up pinned uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.13.1"
       - name: Restore versioned release test fixture

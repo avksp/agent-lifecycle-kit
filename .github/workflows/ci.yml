@@ -5,11 +5,6 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      source_sha:
-        description: Exact main commit for a full timing control
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -18,29 +13,19 @@ defaults:
   run:
     shell: bash
 
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   PYTHONDONTWRITEBYTECODE: "1"
   PYTHONNOUSERSITE: "1"
   PYTHONPATH: src
 
 jobs:
-  test:
-    name: ${{ matrix.os }} / py${{ matrix.python }}
-    needs: [decide, control]
-    if: >-
-      ${{ !cancelled() && (github.event_name == 'pull_request' ||
-        (github.event_name == 'push' && needs.decide.result == 'success' &&
-        (needs.decide.outputs.mode == 'FULL' || needs.decide.outputs.mode == 'PARTIAL_REUSE') &&
-        needs.decide.outputs.ci_has_fresh == 'true') ||
-        (github.event_name == 'workflow_dispatch' && needs.control.result == 'success')) }}
-    runs-on: ${{ matrix.os == 'macos-latest' && 'macos-26-intel' || matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(github.event_name == 'push' && needs.decide.outputs.ci_matrix || '{"os":["ubuntu-latest","macos-latest","windows-latest"],"python":["3.11","3.12","3.13","3.14","3.15"]}') }}
-    env:
-      CI_ROLE: ci
-      CI_CELL: ${{ matrix.os }}-py${{ matrix.python }}
-      CI_FULL_ARTIFACT: ${{ github.event_name == 'pull_request' && 'pr-ci' || (github.event_name == 'push' && 'main-full' || 'control-full') }}
+  lint-and-types:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Set git line ending policy
         run: git config --global core.autocrlf false
@@ -51,15 +36,18 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: python
         with:
-          python-version: ${{ matrix.python }}
+          python-version: "3.14"
       - name: Install pinned quality runner
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.13.1"
       - name: Prepare sealed cell environment
-        env:
-          SETUP_PYTHON: ${{ steps.python.outputs.python-path }}
-        run: python tools/ci/qualify_pr_evidence.py prepare --setup-python "$SETUP_PYTHON" --role ci
+        run: |
+          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project
+          uv pip install --python .venv/bin/python --require-hashes --only-binary=:all: --no-deps -r tools/ci/build-requirements.txt
+          uv pip install --python .venv/bin/python --no-deps --no-build-isolation -e .
+          echo "CELL_VENV_PYTHON=$PWD/.venv/bin/python" >> "$GITHUB_ENV"
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - name: Restore versioned release test fixture
         run: '"$CELL_VENV_PYTHON" -m zipfile -e fixtures/release-2-16-tests.zip tasks/release-2-16'
       - name: Validate repository hygiene
@@ -70,241 +58,27 @@ jobs:
           --ref HEAD
           --require-history
           --evidence work/ci/repository-hygiene.json
-      - name: Select verified accounting Git backend for Windows 3.15
-        id: accounting-git
-        if: matrix.os == 'windows-latest' && matrix.python == '3.15'
-        shell: pwsh
-        run: &accounting_backend |
-          $code = @'
-          import hashlib, json, os, shutil, stat, subprocess
-          from pathlib import Path
-          wrapper = Path(shutil.which("git") or "")
-          assert wrapper.is_absolute() and not wrapper.is_symlink() and stat.S_ISREG(wrapper.lstat().st_mode)
-          def git_output(executable, *args):
-              return subprocess.check_output([str(executable), *args], timeout=15).decode("utf-8").strip()
-          exec_path = Path(git_output(wrapper, "--exec-path"))
-          assert exec_path.is_absolute() and exec_path.name == "git-core" and exec_path.parent.name == "libexec"
-          prefix = exec_path.resolve(strict=True).parents[1]
-          backend = prefix / "bin" / "git.exe"
-          assert not backend.is_symlink() and stat.S_ISREG(backend.lstat().st_mode)
-          assert backend.resolve(strict=True).is_relative_to(prefix) and backend.is_absolute()
-          wrapper_version, backend_version = git_output(wrapper, "--version"), git_output(backend, "--version")
-          assert wrapper_version == backend_version
-          metadata = {"schemaVersion": "alk-accounting-git-backend.v1", "sourceHead": os.environ["GITHUB_SHA"],
-                      "execPath": str(exec_path), "wrapperVersion": wrapper_version, "backendVersion": backend_version,
-                      "pathSha256": hashlib.sha256(os.environ["PATH"].encode()).hexdigest(),
-                      "wrapper": {"path": str(wrapper), "sha256": hashlib.sha256(wrapper.read_bytes()).hexdigest()},
-                      "backend": {"path": str(backend), "sha256": hashlib.sha256(backend.read_bytes()).hexdigest()}}
-          Path("work/ci").mkdir(parents=True, exist_ok=True)
-          with Path("work/ci/accounting-git-backend.json").open("x", encoding="utf-8") as stream:
-              json.dump(metadata, stream, sort_keys=True)
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
-              stream.write("executable=" + str(backend) + "\n")
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as stream:
-              stream.write("ALK_ACCOUNTING_GIT_EXECUTABLE=" + str(backend) + "\n")
-          print(json.dumps(metadata, sort_keys=True))
-          '@
-          & $env:CELL_VENV_PYTHON -c $code
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Require Node projection syntax and export smoke
-        env:
-          ALK_REQUIRE_NODE: "1"
-        run: &main_gate_1 >-
-          "$CELL_VENV_PYTHON" -m unittest tests.adapters.test_opencode_projection_runtime -v
-      - name: Run stdlib tests
-        id: stdlib-tests
-        timeout-minutes: ${{ runner.os == 'Windows' && 60 || 360 }}
-        run: >-
-          "$CELL_VENV_PYTHON" tools/ci/run_unittest.py
-          --start tests --top . --pattern 'test*.py'
-          --out work/ci/test-timings.json
-      - name: Run security tests directly
-        run: &main_gate_2 >-
-          "$CELL_VENV_PYTHON" -m unittest discover -s tests/security -t . -v
-      - name: Validate model routing profile
-        run: &main_gate_3 >-
-          "$CELL_VENV_PYTHON" -m agent_lifecycle model profile-check --profile profiles/model-routing-profile.v1.json
-      - name: Run neutrality scan
-        run: &main_gate_4 >-
-          "$CELL_VENV_PYTHON" -m agent_lifecycle.neutrality scan --scope tracked-release --policy policy/neutrality.policy.json --require-zero-findings
-      - name: Validate module and package architecture
-        run: &main_gate_5 >-
-          "$CELL_VENV_PYTHON" tools/release/validate_module_dependencies.py
-          --package-root src/agent_lifecycle
-          --policy policy/architecture-dependencies.json
-          --require-acyclic-modules
-          --require-acyclic-packages
-          --evidence work/ci/module-dependencies.json
-      - name: Validate workflow transition contract
-        run: &main_gate_6 >-
-          "$CELL_VENV_PYTHON" tools/release/validate_workflow_transition_contract.py
-          --package-root src/agent_lifecycle
-          --evidence work/ci/workflow-transition-contract.json
-      - name: Validate standard-library runtime boundary
-        run: &main_gate_7 >-
-          "$CELL_VENV_PYTHON" tools/release/validate_stdlib_runtime_boundary.py
-          --package-root src/agent_lifecycle
-          --evidence work/ci/stdlib-runtime-boundary.json
-      - name: Validate architecture complexity
-        run: &main_gate_8 >-
-          "$CELL_VENV_PYTHON" tools/release/validate_architecture_complexity.py
-          --package-root src/agent_lifecycle
-          --policy policy/architecture-limits.json
-          --evidence work/ci/architecture-complexity.json
-      - name: Verify accounting Git backend and PATH after tests
-        if: always() && steps.accounting-git.outcome == 'success'
-        shell: pwsh
-        run: &accounting_backend_after |
-          $code = @'
-          import hashlib, json, os
-          from pathlib import Path
-          metadata = json.loads(Path("work/ci/accounting-git-backend.json").read_bytes())
-          for role in ("wrapper", "backend"):
-              expected = metadata[role]
-              assert hashlib.sha256(Path(expected["path"]).read_bytes()).hexdigest() == expected["sha256"]
-          assert hashlib.sha256(os.environ["PATH"].encode()).hexdigest() == metadata["pathSha256"]
-          with Path("work/ci/accounting-git-backend-after.json").open("x", encoding="utf-8") as stream:
-              json.dump({"schemaVersion": "alk-accounting-git-backend-after.v1",
-                         "sourceHead": os.environ["GITHUB_SHA"], "unchanged": True,
-                         "before": metadata}, stream, sort_keys=True)
-          '@
-          & $env:CELL_VENV_PYTHON -c $code
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Retain test timing evidence
-        if: always() && steps.stdlib-tests.outcome != 'skipped'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: test-timings-${{ github.run_attempt }}-${{ matrix.os }}-py${{ matrix.python }}
-          path: |
-            work/ci/test-timings.json
-            work/ci/test-timings/
-            work/ci/accounting-git-backend*.json
-          if-no-files-found: error
-          retention-days: 14
-      - name: Record complete suite evidence
-        run: >-
-          "$CELL_VENV_PYTHON" tools/ci/qualify_pr_evidence.py record --role ci --cell "$CI_CELL"
-          --test-receipt work/ci/test-timings.json
-          --out work/ci/cell-evidence/cell-evidence.json
-      - name: Upload complete suite evidence
-        id: suite-evidence-upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: alk-${{ env.CI_FULL_ARTIFACT }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.CI_ROLE }}-${{ env.CI_CELL }}
-          path: work/ci/cell-evidence/
-          if-no-files-found: error
-          retention-days: 2
-      - name: Record artifact origin ${{ steps.suite-evidence-upload.outputs.artifact-id }} ${{ steps.suite-evidence-upload.outputs.artifact-digest }}
-        run: 'true'
-
-  foundation:
-    name: foundation / py${{ matrix.python-version }}
-    needs: [decide, control]
-    if: >-
-      ${{ !cancelled() && (github.event_name == 'pull_request' ||
-        (github.event_name == 'push' && needs.decide.result == 'success' &&
-        (needs.decide.outputs.mode == 'FULL' || needs.decide.outputs.mode == 'PARTIAL_REUSE') &&
-        needs.decide.outputs.foundation_has_fresh == 'true') ||
-        (github.event_name == 'workflow_dispatch' && needs.control.result == 'success')) }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(github.event_name == 'push' && needs.decide.outputs.foundation_matrix || '{"python-version":["3.11","3.12","3.13","3.14","3.15"]}') }}
-    env:
-      CI_ROLE: foundation
-      CI_CELL: ubuntu-latest-py${{ matrix.python-version }}
-      CI_FULL_ARTIFACT: ${{ github.event_name == 'pull_request' && 'pr-ci' || (github.event_name == 'push' && 'main-full' || 'control-full') }}
-    steps:
-      - name: Set git line ending policy
-        run: git config --global core.autocrlf false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        id: python
-        with:
-          python-version: ${{ matrix.python-version }}
-      - name: Install pinned quality runner
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: "0.13.1"
-      - name: Prepare sealed cell environment
-        env:
-          SETUP_PYTHON: ${{ steps.python.outputs.python-path }}
-        run: python tools/ci/qualify_pr_evidence.py prepare --setup-python "$SETUP_PYTHON" --role foundation
-      - name: Restore versioned release test fixture
-        run: '"$CELL_VENV_PYTHON" -m zipfile -e fixtures/release-2-16-tests.zip tasks/release-2-16'
-      - name: Run foundation and neutrality negative tests
-        run: >-
-          "$CELL_VENV_PYTHON" tools/ci/run_unittest.py
-          --start tests --top . --pattern 'test_*.py'
-          --out work/ci/foundation-test-timings.json
-      - name: Record complete suite evidence
-        run: >-
-          "$CELL_VENV_PYTHON" tools/ci/qualify_pr_evidence.py record --role foundation --cell "$CI_CELL"
-          --test-receipt work/ci/foundation-test-timings.json
-          --out work/ci/cell-evidence/cell-evidence.json
-      - name: Upload complete suite evidence
-        id: suite-evidence-upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: alk-${{ env.CI_FULL_ARTIFACT }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.CI_ROLE }}-${{ env.CI_CELL }}
-          path: work/ci/cell-evidence/
-          if-no-files-found: error
-          retention-days: 2
-      - name: Record artifact origin ${{ steps.suite-evidence-upload.outputs.artifact-id }} ${{ steps.suite-evidence-upload.outputs.artifact-digest }}
-        run: 'true'
-
-  quality:
-    name: Python quality / ${{ matrix.python }}
-    needs: [decide, control]
-    if: >-
-      ${{ !cancelled() && (github.event_name == 'pull_request' ||
-        (github.event_name == 'push' && needs.decide.result == 'success' &&
-        (needs.decide.outputs.mode == 'FULL' || needs.decide.outputs.mode == 'PARTIAL_REUSE') &&
-        needs.decide.outputs.quality_has_fresh == 'true') ||
-        (github.event_name == 'workflow_dispatch' && needs.control.result == 'success')) }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(github.event_name == 'push' && needs.decide.outputs.quality_matrix || '{"python":["3.11","3.12","3.13","3.14","3.15"]}') }}
-    env:
-      CI_ROLE: quality
-      CI_CELL: ubuntu-latest-py${{ matrix.python }}
-      CI_FULL_ARTIFACT: ${{ github.event_name == 'pull_request' && 'pr-ci' || (github.event_name == 'push' && 'main-full' || 'control-full') }}
-    steps:
-      - name: Set git line ending policy
-        run: git config --global core.autocrlf false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        id: python
-        with:
-          python-version: ${{ matrix.python }}
-      - name: Prepare sealed cell environment
-        env:
-          SETUP_PYTHON: ${{ steps.python.outputs.python-path }}
-        run: python tools/ci/qualify_pr_evidence.py prepare --setup-python "$SETUP_PYTHON" --role quality
-      - name: Restore versioned release test fixture
-        run: '"$CELL_VENV_PYTHON" -m zipfile -e fixtures/release-2-16-tests.zip tasks/release-2-16'
-      - name: Run bounded runtime and selected tooling quality evidence
-        env:
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+      - name: Resolve static quality base revision
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            echo "BASE_SHA=$(git merge-base origin/main HEAD)" >> "$GITHUB_ENV"
+          else
+            echo "BASE_SHA=$GITHUB_SHA" >> "$GITHUB_ENV"
+          fi
+      - name: Run static quality evidence
         run: >-
           "$CELL_VENV_PYTHON" tools/release/run_python_quality.py
           --policy policy/python-quality.json
           --package-root src/agent_lifecycle
           --tests-root tests
           --test-top-level .
-          --base-sha "$CI_BASE_SHA"
-          --work-root work/python-quality/raw
-          --evidence work/python-quality/run.json
+          --base-sha "$BASE_SHA"
+          --work-root work/ci/python-quality
+          --evidence work/ci/python-quality/run.json
+          --static-only
       - name: Show failed quality command diagnostics
         if: failure()
-        run: &quality_diagnostics |
+        run: |
           "$CELL_VENV_PYTHON" - <<'PY_DIAGNOSTICS'
           import hashlib
           import json
@@ -312,7 +86,7 @@ jobs:
           from pathlib import Path
 
           root = Path.cwd().resolve()
-          evidence_root = (root / "work/python-quality").resolve()
+          evidence_root = (root / "work/ci/python-quality").resolve()
           receipt_path = evidence_root / "run.json"
           if not receipt_path.is_file():
               print("Quality receipt unavailable; preceding failure is retained.")
@@ -337,422 +111,58 @@ jobs:
                       sys.stdout.buffer.flush()
                       print(f"\nEND quality diagnostic {command.get('id')} {key}")
           PY_DIAGNOSTICS
+      - name: Validate quality evidence
+        run: >-
+          "$CELL_VENV_PYTHON" tools/release/validate_python_quality.py
+          --policy policy/python-quality.json
+          --run-receipt work/ci/python-quality/run.json
+          --work-root work/ci/python-quality
+          --evidence work/ci/python-quality/validation.json
       - name: Check strict types in reduced contract modules
         run: >-
           "$CELL_VENV_PYTHON" -m mypy --strict
           src/agent_lifecycle/contracts/preparation_policy.py
           src/agent_lifecycle/contracts/agent_plugin_qualification_schemas.py
-      - name: Validate quality evidence
-        run: >-
-          "$CELL_VENV_PYTHON" tools/release/validate_python_quality.py
-          --policy policy/python-quality.json
-          --run-receipt work/python-quality/run.json
-          --work-root work/python-quality/raw
-          --evidence work/python-quality/validation.json
-      - name: Record complete suite evidence
-        run: >-
-          "$CELL_VENV_PYTHON" tools/ci/qualify_pr_evidence.py record --role quality --cell "$CI_CELL"
-          --out work/ci/cell-evidence/cell-evidence.json
-      - name: Upload complete suite evidence
-        id: suite-evidence-upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: alk-${{ env.CI_FULL_ARTIFACT }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.CI_ROLE }}-${{ env.CI_CELL }}
-          path: work/ci/cell-evidence/
-          if-no-files-found: error
-          retention-days: 2
-      - name: Record artifact origin ${{ steps.suite-evidence-upload.outputs.artifact-id }} ${{ steps.suite-evidence-upload.outputs.artifact-digest }}
-        run: 'true'
-
-  candidate:
-    name: Main PR evidence candidate
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 6
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: read
-    outputs:
-      status: ${{ steps.candidate.outputs.status }}
-      sha256: ${{ steps.candidate.outputs.sha256 }}
-      generation_outcome: ${{ steps.candidate.outcome }}
-    steps:
-      - name: Set git line ending policy
-        run: git config --global core.autocrlf false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.14"
-      - name: Qualify exact PR run attempt
-        id: candidate
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: >-
-          python tools/ci/qualify_pr_evidence.py candidate --repository "$GITHUB_REPOSITORY"
-          --main-sha "$GITHUB_SHA" --out work/ci/reuse-candidate.json
-      - name: Upload qualified candidate inputs
-        id: evidence-upload
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: alk-main-candidate-${{ github.run_id }}-${{ github.run_attempt }}
-          path: work/ci/reuse-candidate.json
-          if-no-files-found: error
-          retention-days: 2
-      - name: Record artifact origin ${{ steps.evidence-upload.outputs.artifact-id }} ${{ steps.evidence-upload.outputs.artifact-digest }}
-        if: steps.evidence-upload.outcome == 'success'
-        run: 'true'
-
-      - name: Record optional upload ${{ steps.evidence-upload.outcome }}
-        if: always()
-        env:
-          EVIDENCE_UPLOAD_OUTCOME: ${{ steps.evidence-upload.outcome }}
-        run: >-
-          python -c "import json, os; print(json.dumps({'optionalEvidenceUploadOutcome': os.environ['EVIDENCE_UPLOAD_OUTCOME']}))"
-
-  probe-ci:
-    name: probe / ci/${{ matrix.os }}-py${{ matrix.python }}
-    needs: candidate
-    if: github.event_name == 'push' && needs.candidate.outputs.status == 'CANDIDATE'
-    runs-on: ${{ matrix.os == 'macos-latest' && 'macos-26-intel' || matrix.os }}
-    timeout-minutes: 45
-    permissions:
-      contents: read
-      actions: read
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-    env:
-      CI_CELL: ${{ matrix.os }}-py${{ matrix.python }}
-      QUALIFIED_INDEX_SHA256: ${{ needs.candidate.outputs.sha256 }}
-      CANDIDATE_STATUS: ${{ needs.candidate.outputs.status }}
-      CANDIDATE_GENERATION_OUTCOME: ${{ needs.candidate.outputs.generation_outcome }}
-    steps:
-      - name: Set git line ending policy
-        run: git config --global core.autocrlf false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        id: python
-        with:
-          python-version: ${{ matrix.python }}
-      - name: Install pinned quality runner
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: "0.13.1"
-      - name: Prepare sealed cell environment
-        env:
-          SETUP_PYTHON: ${{ steps.python.outputs.python-path }}
-        run: python tools/ci/qualify_pr_evidence.py prepare --setup-python "$SETUP_PYTHON" --role ci
-      - name: Restore versioned release test fixture
-        run: '"$CELL_VENV_PYTHON" -m zipfile -e fixtures/release-2-16-tests.zip tasks/release-2-16'
-      - name: Select verified accounting Git backend for Windows 3.15
-        id: accounting-git
-        if: matrix.os == 'windows-latest' && matrix.python == '3.15'
-        shell: pwsh
-        run: *accounting_backend
-      - name: Check compatibility and current quality
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: >-
-          "$CELL_VENV_PYTHON" tools/ci/qualify_pr_evidence.py probe --role ci --cell "$CI_CELL"
-          --candidate work/ci/reuse-candidate.json --out work/ci/probe/probe.json
-      - name: Verify accounting Git backend and PATH after tests
-        if: always() && steps.accounting-git.outcome == 'success'
-        shell: pwsh
-        run: *accounting_backend_after
-      - name: Upload compatibility observation
-        id: evidence-upload
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: alk-main-probe-${{ github.run_id }}-${{ github.run_attempt }}-ci-${{ env.CI_CELL }}
-          path: work/ci/probe/
-          if-no-files-found: error
-          retention-days: 2
-      - name: Record artifact origin ${{ steps.evidence-upload.outputs.artifact-id }} ${{ steps.evidence-upload.outputs.artifact-digest }}
-        if: steps.evidence-upload.outcome == 'success'
-        run: 'true'
-
-      - name: Record optional upload ${{ steps.evidence-upload.outcome }}
-        if: always()
-        env:
-          EVIDENCE_UPLOAD_OUTCOME: ${{ steps.evidence-upload.outcome }}
-        run: >-
-          python -c "import json, os; print(json.dumps({'optionalEvidenceUploadOutcome': os.environ['EVIDENCE_UPLOAD_OUTCOME']}))"
-
-  probe-foundation:
-    name: probe / foundation/ubuntu-latest-py${{ matrix.python-version }}
-    needs: candidate
-    if: github.event_name == 'push' && needs.candidate.outputs.status == 'CANDIDATE'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-      actions: read
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-    env:
-      CI_CELL: ubuntu-latest-py${{ matrix.python-version }}
-      QUALIFIED_INDEX_SHA256: ${{ needs.candidate.outputs.sha256 }}
-      CANDIDATE_STATUS: ${{ needs.candidate.outputs.status }}
-      CANDIDATE_GENERATION_OUTCOME: ${{ needs.candidate.outputs.generation_outcome }}
-    steps:
-      - name: Set git line ending policy
-        run: git config --global core.autocrlf false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        id: python
-        with:
-          python-version: ${{ matrix.python-version }}
-      - name: Install pinned quality runner
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: "0.13.1"
-      - name: Prepare sealed cell environment
-        env:
-          SETUP_PYTHON: ${{ steps.python.outputs.python-path }}
-        run: python tools/ci/qualify_pr_evidence.py prepare --setup-python "$SETUP_PYTHON" --role foundation
-      - name: Restore versioned release test fixture
-        run: '"$CELL_VENV_PYTHON" -m zipfile -e fixtures/release-2-16-tests.zip tasks/release-2-16'
-      - name: Check compatibility and current quality
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: >-
-          "$CELL_VENV_PYTHON" tools/ci/qualify_pr_evidence.py probe --role foundation --cell "$CI_CELL"
-          --candidate work/ci/reuse-candidate.json --out work/ci/probe/probe.json
-      - name: Upload compatibility observation
-        id: evidence-upload
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: alk-main-probe-${{ github.run_id }}-${{ github.run_attempt }}-foundation-${{ env.CI_CELL }}
-          path: work/ci/probe/
-          if-no-files-found: error
-          retention-days: 2
-      - name: Record artifact origin ${{ steps.evidence-upload.outputs.artifact-id }} ${{ steps.evidence-upload.outputs.artifact-digest }}
-        if: steps.evidence-upload.outcome == 'success'
-        run: 'true'
-
-      - name: Record optional upload ${{ steps.evidence-upload.outcome }}
-        if: always()
-        env:
-          EVIDENCE_UPLOAD_OUTCOME: ${{ steps.evidence-upload.outcome }}
-        run: >-
-          python -c "import json, os; print(json.dumps({'optionalEvidenceUploadOutcome': os.environ['EVIDENCE_UPLOAD_OUTCOME']}))"
-
-  probe-quality:
-    name: probe / quality/ubuntu-latest-py${{ matrix.python }}
-    needs: candidate
-    if: github.event_name == 'push' && needs.candidate.outputs.status == 'CANDIDATE'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-      actions: read
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-    env:
-      CI_CELL: ubuntu-latest-py${{ matrix.python }}
-      QUALIFIED_INDEX_SHA256: ${{ needs.candidate.outputs.sha256 }}
-      CANDIDATE_STATUS: ${{ needs.candidate.outputs.status }}
-      CANDIDATE_GENERATION_OUTCOME: ${{ needs.candidate.outputs.generation_outcome }}
-    steps:
-      - name: Set git line ending policy
-        run: git config --global core.autocrlf false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        id: python
-        with:
-          python-version: ${{ matrix.python }}
-      - name: Prepare sealed cell environment
-        env:
-          SETUP_PYTHON: ${{ steps.python.outputs.python-path }}
-        run: python tools/ci/qualify_pr_evidence.py prepare --setup-python "$SETUP_PYTHON" --role quality
-      - name: Restore versioned release test fixture
-        run: '"$CELL_VENV_PYTHON" -m zipfile -e fixtures/release-2-16-tests.zip tasks/release-2-16'
-      - name: Check compatibility and current quality
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: >-
-          "$CELL_VENV_PYTHON" tools/ci/qualify_pr_evidence.py probe --role quality --cell "$CI_CELL"
-          --candidate work/ci/reuse-candidate.json --out work/ci/probe/probe.json
-      - name: Show failed quality command diagnostics
-        if: failure() && env.CELL_VENV_PYTHON != ''
-        run: *quality_diagnostics
-      - name: Upload compatibility observation
-        id: evidence-upload
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: alk-main-probe-${{ github.run_id }}-${{ github.run_attempt }}-quality-${{ env.CI_CELL }}
-          path: work/ci/probe/
-          if-no-files-found: error
-          retention-days: 2
-      - name: Record artifact origin ${{ steps.evidence-upload.outputs.artifact-id }} ${{ steps.evidence-upload.outputs.artifact-digest }}
-        if: steps.evidence-upload.outcome == 'success'
-        run: 'true'
-
-      - name: Record optional upload ${{ steps.evidence-upload.outcome }}
-        if: always()
-        env:
-          EVIDENCE_UPLOAD_OUTCOME: ${{ steps.evidence-upload.outcome }}
-        run: >-
-          python -c "import json, os; print(json.dumps({'optionalEvidenceUploadOutcome': os.environ['EVIDENCE_UPLOAD_OUTCOME']}))"
-
-  decide:
-    name: Main CI mode
-    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [candidate, probe-ci, probe-foundation, probe-quality]
-    runs-on: ubuntu-latest
-    timeout-minutes: 6
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      mode: ${{ steps.decision.outputs.mode }}
-      sha256: ${{ steps.decision.outputs.sha256 }}
-      ci_matrix: ${{ steps.decision.outputs.ci_matrix }}
-      ci_has_fresh: ${{ steps.decision.outputs.ci_has_fresh }}
-      foundation_matrix: ${{ steps.decision.outputs.foundation_matrix }}
-      foundation_has_fresh: ${{ steps.decision.outputs.foundation_has_fresh }}
-      quality_matrix: ${{ steps.decision.outputs.quality_matrix }}
-      quality_has_fresh: ${{ steps.decision.outputs.quality_has_fresh }}
-    steps:
-      - name: Set git line ending policy
-        run: git config --global core.autocrlf false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.14"
-      - name: Decide one main CI mode
-        id: decision
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CI_NEEDS_JSON: ${{ toJSON(needs) }}
-          QUALIFIED_INDEX_SHA256: ${{ needs.candidate.outputs.sha256 }}
-          CANDIDATE_STATUS: ${{ needs.candidate.outputs.status }}
-          CANDIDATE_GENERATION_OUTCOME: ${{ needs.candidate.outputs.generation_outcome }}
-        run: >-
-          python tools/ci/qualify_pr_evidence.py decide --candidate work/ci/reuse-candidate.json
-          --probes work/ci/probes --out work/ci/reuse-decision.json
-      - name: Upload immutable main decision
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: alk-main-decision-${{ github.run_id }}-${{ github.run_attempt }}
-          path: work/ci/reuse-decision.json
-          if-no-files-found: error
-          retention-days: 2
-
-  main-checks:
-    name: Main integration and packaging
-    needs: control
-    if: >-
-      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
-        (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && needs.control.result == 'success')) }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Set git line ending policy
-        run: git config --global core.autocrlf false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        id: python
-        with:
-          python-version: "3.14"
-      - name: Install pinned quality runner
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: "0.13.1"
-      - name: Prepare sealed cell environment
-        env:
-          SETUP_PYTHON: ${{ steps.python.outputs.python-path }}
-        run: python tools/ci/qualify_pr_evidence.py prepare --setup-python "$SETUP_PYTHON" --role main
-      - name: Restore versioned release test fixture
-        run: '"$CELL_VENV_PYTHON" -m zipfile -e fixtures/release-2-16-tests.zip tasks/release-2-16'
-      - name: Validate repository hygiene
-        run: >-
-          "$CELL_VENV_PYTHON" tools/release/validate_repository_hygiene.py --root .
-          --policy policy/repository-hygiene.json --ref HEAD --require-history
-          --evidence work/ci/main-repository-hygiene.json
-      - name: Require Node projection syntax and export smoke
-        env:
-          ALK_REQUIRE_NODE: "1"
-        run: *main_gate_1
-      - name: Run security tests directly
-        run: *main_gate_2
-      - name: Validate model routing profile
-        run: *main_gate_3
-      - name: Run neutrality scan
-        run: *main_gate_4
-      - name: Validate module and package architecture
-        run: *main_gate_5
-      - name: Validate workflow transition contract
-        run: *main_gate_6
-      - name: Validate standard-library runtime boundary
-        run: *main_gate_7
-      - name: Validate architecture complexity
-        run: *main_gate_8
       - name: Validate CI security and test discovery
         run: >-
           "$CELL_VENV_PYTHON" tools/release/validate_ci_security.py --workflow-root .github/workflows
-          --tests-root tests --evidence work/ci/main-ci-security.json
+          --tests-root tests --evidence work/ci/ci-security.json
       - name: Validate skill parity
-        run: '"$CELL_VENV_PYTHON" tools/release/validate_skill_parity.py --root . --evidence work/ci/main-skill-parity.json'
-      - name: Build exact main distributions
+        run: '"$CELL_VENV_PYTHON" tools/release/validate_skill_parity.py --root . --evidence work/ci/skill-parity.json'
+      - name: Validate model routing profile
         run: >-
-          "$CELL_VENV_PYTHON" tools/ci/qualify_pr_evidence.py build-package
-          --out work/ci/main-package-build.json
-      - name: Smoke-test those distributions
+          "$CELL_VENV_PYTHON" -m agent_lifecycle model profile-check --profile profiles/model-routing-profile.v1.json
+      - name: Run neutrality scan
         run: >-
-          "$CELL_VENV_PYTHON" tests/package/run_packaging_smoke.py --dist-dir work/ci/main-dist
-          --python "$CELL_VENV_PYTHON" --evidence work/ci/main-packaging-smoke.json
-          --prebuilt-receipt work/ci/main-package-build.json --source-sha "$GITHUB_SHA"
-      - name: Upload main checks evidence
-        id: main-checks-upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: alk-main-checks-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            work/ci/main-package-build.json
-            work/ci/main-packaging-smoke.json
-          if-no-files-found: error
-          retention-days: 2
-      - name: Record artifact origin ${{ steps.main-checks-upload.outputs.artifact-id }} ${{ steps.main-checks-upload.outputs.artifact-digest }}
-        run: 'true'
+          "$CELL_VENV_PYTHON" -m agent_lifecycle.neutrality scan --scope tracked-release --policy policy/neutrality.policy.json --require-zero-findings
+      - name: Validate module and package architecture
+        run: >-
+          "$CELL_VENV_PYTHON" tools/release/validate_module_dependencies.py
+          --package-root src/agent_lifecycle
+          --policy policy/architecture-dependencies.json
+          --require-acyclic-modules
+          --require-acyclic-packages
+          --evidence work/ci/module-dependencies.json
+      - name: Validate workflow transition contract
+        run: >-
+          "$CELL_VENV_PYTHON" tools/release/validate_workflow_transition_contract.py
+          --package-root src/agent_lifecycle
+          --evidence work/ci/workflow-transition-contract.json
+      - name: Validate standard-library runtime boundary
+        run: >-
+          "$CELL_VENV_PYTHON" tools/release/validate_stdlib_runtime_boundary.py
+          --package-root src/agent_lifecycle
+          --evidence work/ci/stdlib-runtime-boundary.json
+      - name: Validate architecture complexity
+        run: >-
+          "$CELL_VENV_PYTHON" tools/release/validate_architecture_complexity.py
+          --package-root src/agent_lifecycle
+          --policy policy/architecture-limits.json
+          --evidence work/ci/architecture-complexity.json
 
-  main-qualification:
-    name: Main CI qualification
-    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [candidate, decide, main-checks, test, foundation, quality]
+  unit-and-security-fast:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
-    permissions:
-      contents: read
-      actions: read
+    timeout-minutes: 45
     steps:
       - name: Set git line ending policy
         run: git config --global core.autocrlf false
@@ -761,47 +171,50 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
         with:
           python-version: "3.14"
-      - name: Download exact main decision
-        if: needs.decide.result == 'success'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Install pinned quality runner
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          name: alk-main-decision-${{ github.run_id }}-${{ github.run_attempt }}
-          path: work/ci
-      - name: Download fresh package producer and smoke receipts
-        if: needs.main-checks.result == 'success'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: alk-main-checks-${{ github.run_id }}-${{ github.run_attempt }}
-          path: work/ci/main-checks
-      - name: Validate main CI outcome
+          version: "0.13.1"
+      - name: Prepare sealed cell environment
+        run: |
+          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project
+          uv pip install --python .venv/bin/python --require-hashes --only-binary=:all: --no-deps -r tools/ci/build-requirements.txt
+          uv pip install --python .venv/bin/python --no-deps --no-build-isolation -e .
+          echo "CELL_VENV_PYTHON=$PWD/.venv/bin/python" >> "$GITHUB_ENV"
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Restore versioned release test fixture
+        run: '"$CELL_VENV_PYTHON" -m zipfile -e fixtures/release-2-16-tests.zip tasks/release-2-16'
+      - name: Require Node projection syntax and export smoke
         env:
-          GH_TOKEN: ${{ github.token }}
-          CI_NEEDS_JSON: ${{ toJSON(needs) }}
-          MAIN_MODE: ${{ needs.decide.outputs.mode }}
-          MAIN_DECISION_SHA256: ${{ needs.decide.outputs.sha256 }}
-          QUALIFIED_INDEX_SHA256: ${{ needs.candidate.outputs.sha256 }}
-          CANDIDATE_STATUS: ${{ needs.candidate.outputs.status }}
-          CANDIDATE_GENERATION_OUTCOME: ${{ needs.candidate.outputs.generation_outcome }}
+          ALK_REQUIRE_NODE: "1"
         run: >-
-          python tools/ci/qualify_pr_evidence.py terminal --decision work/ci/reuse-decision.json
-          --checks work/ci/main-checks --out work/ci/qualification.json
-      - name: Upload main CI qualification
-        id: main-qualification-upload
+          "$CELL_VENV_PYTHON" -m unittest tests.adapters.test_opencode_projection_runtime -v
+      - name: Run stdlib tests
+        id: stdlib-tests
+        run: >-
+          "$CELL_VENV_PYTHON" tools/ci/run_unittest.py
+          --start tests --top . --pattern 'test*.py'
+          --out work/ci/test-timings.json
+      - name: Run security tests directly
+        run: >-
+          "$CELL_VENV_PYTHON" -m unittest discover -s tests/security -t . -v
+      - name: Retain test timing evidence
+        if: always() && steps.stdlib-tests.outcome != 'skipped'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: alk-main-qualification-${{ github.run_id }}-${{ github.run_attempt }}
-          path: work/ci/qualification.json
+          name: test-timings-${{ github.run_attempt }}-fast-py3.14
+          path: |
+            work/ci/test-timings.json
+            work/ci/test-timings/
           if-no-files-found: error
-          retention-days: 2
-      - name: Record artifact origin ${{ steps.main-qualification-upload.outputs.artifact-id }} ${{ steps.main-qualification-upload.outputs.artifact-digest }}
-        run: 'true'
+          retention-days: 14
 
-  control:
-    name: Validate full timing control input
-    if: github.event_name == 'workflow_dispatch'
+  wheel-build-smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Set git line ending policy
         run: git config --global core.autocrlf false
@@ -810,7 +223,53 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
         with:
           python-version: "3.14"
-      - name: Require exact main control commit
-        run: python tools/ci/qualify_pr_evidence.py verify-control
+      - name: Install pinned quality runner
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.1"
+      - name: Prepare sealed cell environment
+        run: |
+          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project
+          uv pip install --python .venv/bin/python --require-hashes --only-binary=:all: --no-deps -r tools/ci/build-requirements.txt
+          uv pip install --python .venv/bin/python --no-deps --no-build-isolation -e .
+          echo "CELL_VENV_PYTHON=$PWD/.venv/bin/python" >> "$GITHUB_ENV"
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Smoke-test built distributions
+        run: >-
+          "$CELL_VENV_PYTHON" tests/package/run_packaging_smoke.py --dist-dir work/ci/dist
+          --python "$CELL_VENV_PYTHON" --evidence work/ci/packaging-smoke.json
+
+  macos-smoke:
+    name: macos-latest / smoke
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Set git line ending policy
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: "3.14"
+      - name: Install pinned quality runner
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.1"
+      - name: Prepare sealed cell environment
+        run: |
+          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project
+          uv pip install --python .venv/bin/python --require-hashes --only-binary=:all: --no-deps -r tools/ci/build-requirements.txt
+          uv pip install --python .venv/bin/python --no-deps --no-build-isolation -e .
+          echo "CELL_VENV_PYTHON=$PWD/.venv/bin/python" >> "$GITHUB_ENV"
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Run macOS smoke tests
+        run: >-
+          "$CELL_VENV_PYTHON" -m unittest
+          tests.workflow.test_deadline_integration tests.cli.test_workflow_commands
+          tests.package.test_foundation tests.security.test_release_security -v

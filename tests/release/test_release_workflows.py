@@ -10,130 +10,133 @@ from unittest.mock import patch
 from tools.ci.qualify_pr_evidence import PLATFORMS, PYTHONS
 
 ROOT = Path(__file__).resolve().parents[2]
+CI = ".github/workflows/ci.yml"
+MATRIX = ".github/workflows/matrix.yml"
 ACTION_USE_RE = re.compile(r"^\s*(?:-\s+)?uses:\s+[^@\s]+@([0-9a-f]{40})\s+#.*\bv\d")
+# The same markers tools/release/validate_ci_security.py enforces, pinned here independently.
+FAST_CI_RUNNER_MARKER = "tools/ci/run_unittest.py --start tests --top . --pattern 'test*.py'"
+FOUNDATION_RUNNER_MARKER = "tools/ci/run_unittest.py --start tests --top . --pattern 'test_*.py'"
+SECURITY_SUITE_MARKER = "-m unittest discover -s tests/security -t . -v"
+STATIC_QUALITY_MARKER = (
+    "tools/release/run_python_quality.py --policy policy/python-quality.json "
+    "--package-root src/agent_lifecycle --tests-root tests --test-top-level ."
+)
+PACKAGING_SMOKE_MARKER = "tests/package/run_packaging_smoke.py"
+QUALIFICATION_SCRIPT = "qualify_pr_evidence"
 
 
 class ReleaseWorkflowTests(unittest.TestCase):
     def test_test_matrices_include_python_3_14(self) -> None:
-        for relative_path in [".github/workflows/ci.yml", ".github/workflows/matrix.yml"]:
+        for relative_path in [CI, MATRIX]:
             workflow = (ROOT / relative_path).read_text(encoding="utf-8")
             self.assertIn('"3.14"', workflow, relative_path)
-        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertIn('"3.14"', _job_block(ci, "foundation"))
+        matrix = (ROOT / MATRIX).read_text(encoding="utf-8")
+        for job in ("test", "foundation", "quality"):
+            self.assertIn('"3.14"', _job_block(matrix, job), job)
 
     def test_complete_supported_runtime_and_quality_matrices(self) -> None:
-        versions = ["3.11", "3.12", "3.13", "3.14", "3.15"]
-        platforms = ["ubuntu-latest", "macos-latest", "windows-latest"]
-        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        matrix = (ROOT / ".github/workflows/matrix.yml").read_text(encoding="utf-8")
-        for name, workflow in {
-            "platform": _job_block(ci, "test"),
-            "manual": matrix,
-            "quality": _job_block(ci, "quality"),
-            "foundation": _job_block(ci, "foundation"),
+        versions = list(PYTHONS)
+        platforms = list(PLATFORMS)
+        matrix = (ROOT / MATRIX).read_text(encoding="utf-8")
+        ci = (ROOT / CI).read_text(encoding="utf-8")
+        for name, block in {
+            "platform": _job_block(matrix, "test"),
+            "manual": _job_block(matrix, "contract"),
+            "quality": _job_block(matrix, "quality"),
+            "foundation": _job_block(matrix, "foundation"),
         }.items():
-            if name == "manual":
-                found = re.search(r"python(?:-version)?: \[(.*?)\]", workflow)
-                self.assertIsNotNone(found, name)
-                actual = json.loads("[" + found.group(1) + "]")
-                operating_systems = re.search(r"os: \[(.*?)\]", workflow)
-                self.assertIsNotNone(operating_systems, name)
-                actual_platforms = [value.strip() for value in operating_systems.group(1).split(",")]
-            else:
-                role = "ci" if name == "platform" else name
-                found = re.search(r"fromJSON\(github\.event_name == 'push' && needs\.decide\.outputs\."
-                                  + role + r"_matrix \|\| '(\{[^']+\})'\)", workflow)
-                self.assertIsNotNone(found, name)
-                matrix_keys = json.loads(found.group(1))
-                expected_axes = {"python-version" if name == "foundation" else "python"}
-                if name == "platform":
-                    expected_axes.add("os")
-                self.assertEqual(set(matrix_keys), expected_axes)
-                actual = matrix_keys["python-version" if name == "foundation" else "python"]
-                actual_platforms = matrix_keys.get("os")
-                condition = re.search(r"^    if: >-\n((?:^      .+\n)+)", workflow, re.MULTILINE)
-                self.assertIsNotNone(condition, name)
-                self.assertEqual(
-                    " ".join(condition.group(1).split()),
-                    "${{ !cancelled() && (github.event_name == 'pull_request' || "
-                    "(github.event_name == 'push' && needs.decide.result == 'success' && "
-                    "(needs.decide.outputs.mode == 'FULL' || needs.decide.outputs.mode == 'PARTIAL_REUSE') && "
-                    f"needs.decide.outputs.{role}_has_fresh == 'true') || "
-                    "(github.event_name == 'workflow_dispatch' && needs.control.result == 'success')) }}",
-                )
-                probe = _job_block(ci, f"probe-{role}")
-                axes = {}
-                for line in _probe_matrix_rows(probe):
-                    axis_match = re.fullmatch(r"        (os|python(?:-version)?): (\[.*\])", line)
-                    self.assertIsNotNone(axis_match, line)
-                    axis, values = axis_match.groups()
-                    self.assertNotIn(axis, axes)
-                    axes[axis] = (
-                        [value.strip() for value in values[1:-1].split(",")]
-                        if axis == "os"
-                        else json.loads(values)
-                    )
-                canonical = {"python-version" if role == "foundation" else "python": list(PYTHONS)}
-                if role == "ci":
-                    canonical["os"] = list(PLATFORMS)
-                self.assertEqual(axes, canonical)
-                self.assertEqual(matrix_keys, canonical)
-            self.assertEqual(actual, versions, name)
-            self.assertNotIn("continue-on-error", workflow, name)
+            key = "python-version" if name == "foundation" else "python"
+            axes = _matrix_axes(block)
+            self.assertEqual(set(axes), {key} | ({"os"} if name in ("platform", "manual") else set()), name)
+            self.assertEqual(axes[key], versions, name)
+            self.assertNotIn("continue-on-error", block, name)
+            self.assertNotIn("exclude:", block, name)
+            self.assertNotIn("include:", block, name)
             if name in ("platform", "manual"):
-                self.assertEqual(actual_platforms, platforms, name)
+                self.assertEqual(axes["os"], platforms, name)
                 self.assertEqual(
-                    set(itertools.product(actual_platforms, actual)), set(itertools.product(platforms, versions)), name
+                    set(itertools.product(axes["os"], axes[key])), set(itertools.product(platforms, versions)), name
                 )
-                self.assertNotIn("exclude:", workflow, name)
-                self.assertNotIn("include:", workflow, name)
+        for forbidden in ("continue-on-error", "exclude:", "include:"):
+            self.assertNotIn(forbidden, matrix)
+        # PR-0.2a replaced the decide/probe/control gating: the full matrix runs nightly, on release
+        # tags and on dispatch, and neither workflow consults the PR qualification script any more.
+        self.assertEqual(_trigger_names(matrix), ["schedule", "push", "workflow_dispatch"])
+        self.assertRegex(_triggers(matrix), r'(?m)^    - cron: "[^"]+"\n')
+        self.assertRegex(_triggers(matrix), r"(?m)^    tags: \[[^\]]+\]\n")
+        for relative_path, workflow in ((MATRIX, matrix), (CI, ci)):
+            self.assertNotIn(QUALIFICATION_SCRIPT, workflow, relative_path)
 
-    def test_probe_matrix_checks_continue_after_blank_lines_and_comments(self) -> None:
-        path = ROOT / ".github/workflows/ci.yml"
-        source = path.read_text(encoding="utf-8")
-        manual = (ROOT / ".github/workflows/matrix.yml").read_text(encoding="utf-8")
-        for role, separator in itertools.product(
-            ("ci", "foundation", "quality"), ("\n", "        # matrix annotation\n", "\n# annotation\n"),
+    def test_matrix_checks_continue_after_blank_lines_and_comments(self) -> None:
+        matrix = (ROOT / MATRIX).read_text(encoding="utf-8")
+        ci = (ROOT / CI).read_text(encoding="utf-8")
+        for job, separator in itertools.product(
+            ("test", "foundation", "quality"),
+            ("\n", "        # matrix annotation\n", "\n# annotation\n"),
         ):
-            block = _job_block(source, f"probe-{role}")
-            key = "python-version" if role == "foundation" else "python"
+            block = _job_block(matrix, job)
+            key = "python-version" if job == "foundation" else "python"
             axis = f"        {key}: " + json.dumps(list(PYTHONS)) + "\n"
             self.assertIn(axis, block)
-            with self.subTest(role=role, separator=separator):
+            with self.subTest(job=job, separator=separator):
                 annotated = block.replace(axis, axis + separator, 1)
-                with patch.object(Path, "read_text", side_effect=[source.replace(block, annotated, 1), manual]):
+                with patch.object(Path, "read_text", side_effect=[matrix.replace(block, annotated, 1), ci]):
                     self.test_complete_supported_runtime_and_quality_matrices()
                 exclusion = f'        exclude:\n          - {key}: "3.11"\n'
                 changed = block.replace(axis, axis + separator + exclusion, 1)
                 with (
-                    patch.object(Path, "read_text", side_effect=[source.replace(block, changed, 1), manual]),
+                    patch.object(Path, "read_text", side_effect=[matrix.replace(block, changed, 1), ci]),
                     self.assertRaisesRegex(AssertionError, "exclude"),
                 ):
                     self.test_complete_supported_runtime_and_quality_matrices()
 
+    def test_fast_ci_jobs_and_triggers_replace_the_qualification_graph(self) -> None:
+        ci = (ROOT / CI).read_text(encoding="utf-8")
+        self.assertEqual(_trigger_names(ci), ["pull_request", "push", "workflow_dispatch"])
+        self.assertIn("  push:\n    branches: [main]\n", _triggers(ci))
+        self.assertEqual(
+            re.findall(r"(?m)^  ([a-z][a-z-]*):$", ci.split("\njobs:\n", 1)[1]),
+            ["lint-and-types", "unit-and-security-fast", "wheel-build-smoke", "macos-smoke"],
+        )
+        unit = " ".join(_job_block(ci, "unit-and-security-fast").split())
+        self.assertIn(FAST_CI_RUNNER_MARKER, unit)
+        self.assertIn(SECURITY_SUITE_MARKER, unit)
+        lint = " ".join(_job_block(ci, "lint-and-types").split())
+        self.assertIn(STATIC_QUALITY_MARKER, lint)
+        self.assertIn("--static-only", lint)
+        self.assertIn("tools/release/validate_python_quality.py", lint)
+        self.assertNotIn("--qualified-coverage", lint)
+        self.assertIn(PACKAGING_SMOKE_MARKER, " ".join(_job_block(ci, "wheel-build-smoke").split()))
+        self.assertIn("    name: macos-latest / smoke\n", _job_block(ci, "macos-smoke"))
+        self.assertNotIn("continue-on-error", ci)
+        self.assertNotIn(QUALIFICATION_SCRIPT, ci)
+
     def test_each_full_family_keeps_its_own_discovery(self) -> None:
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        workflow = (ROOT / MATRIX).read_text(encoding="utf-8")
         platform = " ".join(_job_block(workflow, "test").split())
         foundation = " ".join(_job_block(workflow, "foundation").split())
         quality = " ".join(_job_block(workflow, "quality").split())
-        self.assertIn("tools/ci/run_unittest.py --start tests --top . --pattern 'test*.py'", platform)
-        self.assertIn("-m unittest discover -s tests/security -t . -v", platform)
-        self.assertIn("tools/ci/run_unittest.py --start tests --top . --pattern 'test_*.py'", foundation)
+        self.assertIn(FAST_CI_RUNNER_MARKER, platform)
+        self.assertIn(SECURITY_SUITE_MARKER, platform)
+        self.assertIn(FOUNDATION_RUNNER_MARKER, foundation)
         self.assertIn("tools/release/run_python_quality.py", quality)
         self.assertIn("--tests-root tests --test-top-level .", quality)
         self.assertNotIn("--qualified-coverage", quality)
 
     def test_reduced_contract_modules_keep_strict_type_guard(self) -> None:
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        step = (
-            _job_block(workflow, "quality")
-            .split("- name: Check strict types in reduced contract modules\n", 1)[1]
-            .split("\n      - name:", 1)[0]
-        )
-        self.assertIn('"$CELL_VENV_PYTHON" -m mypy --strict', step)
-        for module in ("preparation_policy", "agent_plugin_qualification_schemas"):
-            self.assertIn("src/agent_lifecycle/contracts/" + module + ".py", step)
-        self.assertNotIn("ignore", step)
+        ci = (ROOT / CI).read_text(encoding="utf-8")
+        matrix = (ROOT / MATRIX).read_text(encoding="utf-8")
+        # PR-0.2a moved the step verbatim from the PR quality job to lint-and-types; the matrix keeps it.
+        for workflow, job in ((ci, "lint-and-types"), (matrix, "quality")):
+            step = (
+                _job_block(workflow, job)
+                .split("- name: Check strict types in reduced contract modules\n", 1)[1]
+                .split("\n      - name:", 1)[0]
+            )
+            self.assertIn('"$CELL_VENV_PYTHON" -m mypy --strict', step)
+            for module in ("preparation_policy", "agent_plugin_qualification_schemas"):
+                self.assertIn("src/agent_lifecycle/contracts/" + module + ".py", step)
+            self.assertNotIn("ignore", step)
 
     def test_release_and_publication_use_python_3_14_packaging_smoke(self) -> None:
         for relative_path in [
@@ -193,18 +196,39 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("package-ecosystem: pip", dependabot)
 
 
-def _probe_matrix_rows(probe: str) -> list[str]:
-    header = re.search(r"^      matrix:$", probe, re.MULTILINE)
+def _matrix_axes(block: str) -> dict[str, list[str]]:
+    """Parse the strategy matrix axes of one job, continuing past blank lines and comments."""
+
+    header = re.search(r"^      matrix:$", block, re.MULTILINE)
     if header is None:
-        raise AssertionError("probe matrix not found")
-    rows = []
-    for line in probe[header.end():].splitlines():
+        raise AssertionError("job matrix not found")
+    axes = {}
+    for line in block[header.end() :].splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         if not line.startswith("        "):
             break
-        rows.append(line)
-    return rows
+        axis_match = re.fullmatch(r"        (os|python(?:-version)?): (\[.*\])", line)
+        if axis_match is None:
+            raise AssertionError(f"unexpected matrix row: {line.strip()}")
+        axis, values = axis_match.groups()
+        if axis in axes:
+            raise AssertionError(f"duplicate matrix axis: {axis}")
+        axes[axis] = [value.strip() for value in values[1:-1].split(",")] if axis == "os" else json.loads(values)
+    return axes
+
+
+def _triggers(workflow: str) -> str:
+    """Return the top-level ``on:`` block of one workflow."""
+
+    match = re.search(r"(?ms)^on:\n(.*?)(?=^\S|\Z)", workflow)
+    if match is None:
+        raise AssertionError("workflow triggers not found")
+    return match.group(1)
+
+
+def _trigger_names(workflow: str) -> list[str]:
+    return re.findall(r"(?m)^  ([a-z_]+):$", _triggers(workflow))
 
 
 def _job_block(workflow: str, job_id: str) -> str:
