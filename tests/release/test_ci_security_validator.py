@@ -14,7 +14,7 @@ import sys
 
 sys.path.insert(0, str(TOOLS_RELEASE))
 
-from validate_ci_security import validate_ci_security  # noqa: E402
+from validate_ci_security import FAST_CI_JOBS, validate_ci_security  # noqa: E402
 
 SECURITY_STEP = '"$CELL_VENV_PYTHON" -m unittest discover -s tests/security -t . -v'
 TIMING_UPLOAD_STEP = "      - name: Retain test timing evidence\n"
@@ -93,18 +93,139 @@ class CiSecurityValidatorTests(unittest.TestCase):
         self.assert_blocked(result, "quality-evidence-not-validated", job="lint-and-types")
 
     def test_fast_ci_with_conditional_fast_job_is_blocked(self) -> None:
-        # Commands stay intact; only the job-level condition disables the job.
-        disabled = "    if: ${{ false }}\n"
+        # Commands stay intact; only the job-level condition disables the job. YAML accepts a quoted key as if.
+        disabled = ("    if: ${{ false }}\n", '    "if": ${{ false }}\n', "    'if': ${{ false }}\n")
         for job in ("lint-and-types", "unit-and-security-fast", "wheel-build-smoke", "macos-smoke"):
-            with self.subTest(job=job):
-                result = self._validate_mutated("ci.yml", f"  {job}:\n", f"  {job}:\n" + disabled, job=job)
+            for condition in disabled:
+                with self.subTest(job=job, condition=condition):
+                    result = self._validate_mutated("ci.yml", f"  {job}:\n", f"  {job}:\n" + condition, job=job)
 
-                self.assert_blocked(result, "fast-ci-job-conditional", job=job)
+                    self.assert_blocked(result, "fast-ci-job-conditional", job=job)
+
+    def test_fast_ci_with_conditional_step_is_allowed(self) -> None:
+        # A step-level ``if:`` at eight spaces only guards one command; the job itself still runs.
+        result = self._validate_mutated(
+            "ci.yml",
+            "      - name: Run stdlib tests\n",
+            "      - name: Run stdlib tests\n        if: always()\n",
+            job="unit-and-security-fast",
+        )
+
+        self.assertNotIn("fast-ci-job-conditional", {item["code"] for item in result["blockers"]})
+
+    def test_fast_ci_with_escaped_job_key_is_blocked(self) -> None:
+        # A double-quoted escape spells ``if`` without the two letters meeting anywhere in the source text.
+        escaped = '    "i\\u0066": ${{ false }}\n'
+        for job in FAST_CI_JOBS:
+            with self.subTest(job=job):
+                result = self._validate_mutated("ci.yml", f"  {job}:\n", f"  {job}:\n" + escaped, job=job)
+
+                matches = self.assert_blocked(result, "fast-ci-unexpected-key", job=job)
+                self.assertTrue(all(isinstance(item["line"], int) for item in matches), matches)
+
+    def test_fast_ci_with_quoted_job_key_is_blocked(self) -> None:
+        for quoted in ('    "if": ${{ false }}\n', "    'if': ${{ false }}\n"):
+            with self.subTest(key=quoted):
+                result = self._validate_mutated(
+                    "ci.yml", "  wheel-build-smoke:\n", "  wheel-build-smoke:\n" + quoted, job="wheel-build-smoke"
+                )
+
+                matches = self.assert_blocked(result, "fast-ci-unexpected-key", job="wheel-build-smoke")
+                self.assertIn("if", {item["text"].partition(":")[0].strip("\"'") for item in matches}, matches)
+
+    def test_fast_ci_with_unknown_plain_key_is_blocked(self) -> None:
+        # Unknown plain keys fail the same allow-list at job and step level.
+        for job, old, new in (
+            ("lint-and-types", "    timeout-minutes: 20\n", "    timeout-minutes: 20\n    retries: 3\n"),
+            (
+                "unit-and-security-fast",
+                "      - name: Run security tests directly\n",
+                "      - name: Run security tests directly\n        result: always\n",
+            ),
+        ):
+            with self.subTest(job=job):
+                result = self._validate_mutated("ci.yml", old, new, job=job)
+
+                self.assert_blocked(result, "fast-ci-unexpected-key", job=job)
+
+    def test_fast_ci_where_only_a_step_name_mentions_static_only_is_blocked(self) -> None:
+        # The flag left the runner command for the next step's name: no run block passes it on any more.
+        result = self._validate_mutated(
+            "ci.yml",
+            "          --static-only\n      - name: Show failed quality command diagnostics\n",
+            "      - name: Show failed quality command diagnostics --static-only\n",
+            job="lint-and-types",
+        )
+
+        self.assert_blocked(result, "fast-ci-static-only-missing", job="lint-and-types")
+
+    def test_fast_ci_where_only_a_with_or_env_value_mentions_a_marker_is_blocked(self) -> None:
+        run_block = "        run: >-\n          " + SECURITY_STEP + "\n"
+        for wrapper in ("        with:\n          command: ", "        env:\n          COMMAND: "):
+            with self.subTest(wrapper=wrapper):
+                result = self._validate_mutated(
+                    "ci.yml", run_block, wrapper + SECURITY_STEP + "\n", job="unit-and-security-fast"
+                )
+
+                self.assert_blocked(result, "security-suite-not-directly-run", job="unit-and-security-fast")
+
+    def test_fast_ci_with_ineffective_required_step_is_blocked(self) -> None:
+        # The run block still carries its marker; only the step's own condition or continue-on-error gives it away.
+        for job, old, new, step in (
+            (
+                "unit-and-security-fast",
+                "      - name: Run security tests directly\n",
+                "      - name: Run security tests directly\n        if: ${{ false }}\n",
+                "Run security tests directly",
+            ),
+            (
+                "unit-and-security-fast",
+                "      - name: Run security tests directly\n        run: >-\n",
+                "      - if: ${{ 1 == 2 }}\n        name: Run security tests directly\n        run: >-\n",
+                "Run security tests directly",
+            ),
+            (
+                "unit-and-security-fast",
+                "        id: stdlib-tests\n",
+                "        id: stdlib-tests\n        continue-on-error: true\n",
+                "Run stdlib tests",
+            ),
+            (
+                "lint-and-types",
+                "      - name: Run static quality evidence\n",
+                "      - name: Run static quality evidence\n        if: ${{ always() && false }}\n",
+                "Run static quality evidence",
+            ),
+        ):
+            with self.subTest(job=job, step=step, new=new):
+                result = self._validate_mutated("ci.yml", old, new, job=job)
+
+                matches = self.assert_blocked(result, "fast-ci-step-ineffective", job=job)
+                self.assertIn(step, {item["step"] for item in matches}, matches)
+
+    def test_fast_ci_with_conditional_artifact_step_is_allowed(self) -> None:
+        # The upload step reads run state and carries no required command: another such condition stays allowed.
+        result = self._validate_mutated(
+            "ci.yml",
+            "        if: always() && steps.stdlib-tests.outcome != 'skipped'\n",
+            "        if: always() && steps.stdlib-tests.conclusion == 'success'\n",
+            job="unit-and-security-fast",
+        )
+
+        self.assertEqual(result["status"], "PASS", result["blockers"])
 
     def test_fast_ci_without_static_only_quality_is_blocked(self) -> None:
         result = self._validate_mutated("ci.yml", "--static-only", "--full-coverage")
 
         self.assert_blocked(result, "fast-ci-static-only-missing", job="lint-and-types")
+
+    def test_fast_ci_where_only_a_comment_mentions_static_only_is_blocked(self) -> None:
+        # YAML drops comments and the shell drops ``#`` words: the quality runner never receives --static-only.
+        for comment in ("          # --static-only\n", "    # --static-only\n"):
+            with self.subTest(comment=comment):
+                result = self._validate_mutated("ci.yml", "          --static-only\n", comment, job="lint-and-types")
+
+                self.assert_blocked(result, "fast-ci-static-only-missing", job="lint-and-types")
 
     def test_fast_ci_with_qualified_coverage_is_blocked(self) -> None:
         result = self._validate_mutated("ci.yml", "--static-only", "--static-only --qualified-coverage")
@@ -182,12 +303,13 @@ class CiSecurityValidatorTests(unittest.TestCase):
 
     def assert_blocked(
         self, result: dict[str, Any], code: str, *, path: str = "ci.yml", job: str | None = None
-    ) -> None:
+    ) -> list[dict[str, Any]]:
         self.assertEqual(result["status"], "FAIL")
         matches = [item for item in result["blockers"] if item["code"] == code and item["path"] == path]
         self.assertTrue(matches, result["blockers"])
         if job is not None:
             self.assertIn(job, {item.get("job") for item in matches}, result["blockers"])
+        return matches
 
 
 def _replaced(text: str, old: str, new: str) -> str:
