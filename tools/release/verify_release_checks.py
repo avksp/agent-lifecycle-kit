@@ -26,7 +26,15 @@ TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
 REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 LINK_VALUE_RE = re.compile(r"<([^<>\s]+)>(.*)")
-CHECK_RUN_FIELDS = ("id", "name", "status", "conclusion", "head_sha", "started_at", "completed_at", "html_url")
+# A continuation page is followed only when its query is exactly the all-attempts listing: these three parameters,
+# ``filter=all`` and ``per_page`` at their fixed values, ``page`` a positive integer without sign, padding or zero.
+LISTING_PARAMETERS = frozenset({"filter", "per_page", "page"})
+PAGE_RE = re.compile(r"[1-9][0-9]*")
+CHECK_RUN_FIELDS = ("id", "name", "status", "conclusion", "head_sha", "started_at", "completed_at", "html_url", "app")
+# Branch protection identifies a required check by (app id, context): the release checks are GitHub Actions
+# jobs, so a run of the same name from any other app is not the check that protects the branch.
+GITHUB_ACTIONS_APP_ID = 15368
+GITHUB_ACTIONS_APP_SLUG = "github-actions"
 _HEADERS = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
 
 
@@ -99,6 +107,16 @@ def _is_sha(value: Any) -> bool:
     return isinstance(value, str) and SHA_RE.fullmatch(value) is not None
 
 
+def _is_app(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and type(value.get("id")) is int
+        and value["id"] > 0
+        and isinstance(value.get("slug"), str)
+        and bool(value["slug"])
+    )
+
+
 def _resolve_tag(repository: str, tag: str) -> str:
     """Resolve ``refs/tags/<tag>`` to its commit, dereferencing annotated tags for at most MAX_TAG_HOPS."""
     try:
@@ -163,14 +181,31 @@ def _next_targets(link: str | None) -> list[str]:
 
 
 def _next_path(link: str | None, base: str) -> str | None:
-    """Return the single ``rel=next`` page, refusing any link that leaves the fixed API host and listing path."""
+    """Return the single ``rel=next`` page, refusing any link that leaves the fixed API host, the listing path or the
+    all-attempts listing: a continuation must carry exactly ``filter=all``, ``per_page`` and a positive ``page``, so
+    no page can quietly narrow the listing (``filter=latest``, ``check_name``, ...) and hide attempts. Order and
+    encoding of the parameters do not matter; the page asked for is rebuilt in the canonical form."""
     targets = _next_targets(link)
     if not targets:
         return None
     url = urllib.parse.urlsplit(targets[0])
     if len(targets) > 1 or url.scheme != "https" or url.netloc != "api.github.com" or url.path != base:
         raise ProviderUnavailable("unexpected-next-page", "pagination Link header leaves the check run listing")
-    return f"{url.path}?{url.query}"
+    # keep_blank_values: a narrowing parameter with an empty value still is a parameter GitHub may act on.
+    query = urllib.parse.parse_qsl(url.query, keep_blank_values=True)
+    parameters = dict(query)
+    page = parameters.get("page", "")
+    if (
+        len(query) != len(LISTING_PARAMETERS)
+        or set(parameters) != LISTING_PARAMETERS
+        or parameters["filter"] != "all"
+        or parameters["per_page"] != str(PER_PAGE)
+        or PAGE_RE.fullmatch(page) is None
+    ):
+        raise ProviderUnavailable(
+            "unexpected-next-page", f"pagination Link header does not continue the all-attempts listing: {url.query!r}"
+        )
+    return f"{base}?per_page={PER_PAGE}&filter=all&page={page}"
 
 
 def _check_run(row: Any, sha: str) -> dict[str, Any]:
@@ -182,11 +217,17 @@ def _check_run(row: Any, sha: str) -> dict[str, Any]:
     valid = type(identifier) is int and identifier > 0 and isinstance(name, str) and isinstance(row["status"], str)
     if not valid:
         raise ProviderUnavailable("malformed", f"check run {identifier!r} on {sha} is malformed")
-    return {field: row[field] for field in CHECK_RUN_FIELDS}
+    if not _is_app(row["app"]):
+        raise ProviderUnavailable("malformed", f"check run {identifier!r} on {sha} lacks a well-formed app")
+    # The proof keeps the pair branch protection matches on, nothing else about the app.
+    return {
+        **{field: row[field] for field in CHECK_RUN_FIELDS},
+        "app": {"id": row["app"]["id"], "slug": row["app"]["slug"]},
+    }
 
 
 def _check_runs(repository: str, sha: str) -> list[dict[str, Any]]:
-    """List every check run on ``sha``: ``filter=all`` keeps the older attempt that the default ``latest`` hides."""
+    """List every check run on ``sha``: ``filter=all`` keeps every attempt, the older ones the default ``latest`` hides."""
     base = f"/repos/{repository}/commits/{sha}/check-runs"
     path, total = f"{base}?per_page={PER_PAGE}&filter=all", None
     runs: dict[int, dict[str, Any]] = {}
@@ -215,17 +256,36 @@ def _check_runs(repository: str, sha: str) -> list[dict[str, Any]]:
     return list(runs.values())
 
 
+def _is_github_actions(app: dict[str, Any]) -> bool:
+    return app["id"] == GITHUB_ACTIONS_APP_ID and app["slug"] == GITHUB_ACTIONS_APP_SLUG
+
+
 def _require(runs: list[dict[str, Any]], required: list[str], sha: str) -> None:
+    """Judge every required check by its latest GitHub Actions attempt; another app carrying the name is refused."""
     for name in required:
-        selected = [run for run in runs if run["name"] == name]
-        if not selected:
+        attempts = [run for run in runs if run["name"] == name]
+        foreign = [run for run in attempts if not _is_github_actions(run["app"])]
+        if foreign:
+            newest = max(foreign, key=lambda run: run["id"])
+            app = newest["app"]
+            raise CheckRunError(
+                "untrusted-check-app",
+                f"{name} has a check run from app {app['slug']!r} (id {app['id']}) on {sha}, not "
+                f"{GITHUB_ACTIONS_APP_SLUG!r} (id {GITHUB_ACTIONS_APP_ID})",
+                next_action=(
+                    "do not publish: find out which app created this check run and why; required checks count "
+                    f"only from {GITHUB_ACTIONS_APP_SLUG} (app id {GITHUB_ACTIONS_APP_ID})"
+                ),
+            )
+        trusted = [run for run in attempts if _is_github_actions(run["app"])]
+        if not trusted:
             raise CheckRunError("missing-check", f"{name} has no check run on {sha}")
-        # Re-runs and PR/push pairs repeat a name; every run carrying it must have succeeded.
-        for run in selected:
-            if run["status"] != "completed":
-                raise CheckRunError("pending-check", f"{name} is {run['status']} on {sha}")
-            if run["conclusion"] != "success":
-                raise CheckRunError("failed-check", f"{name} concluded {run['conclusion']} on {sha}")
+        # Re-runs repeat a name: the greatest id is the latest attempt and the only one that decides.
+        latest = max(trusted, key=lambda run: run["id"])
+        if latest["status"] != "completed":
+            raise CheckRunError("pending-check", f"{name} is {latest['status']} on {sha}")
+        if latest["conclusion"] != "success":
+            raise CheckRunError("failed-check", f"{name} concluded {latest['conclusion']} on {sha}")
 
 
 def verify(*, tag: str, repository: str, required: list[str], source_sha: str | None = None) -> dict[str, Any]:
