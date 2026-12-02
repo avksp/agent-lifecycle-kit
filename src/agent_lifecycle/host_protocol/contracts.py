@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from agent_lifecycle.contracts.errors import LifecycleError
 
+HOST_IDENTIFIER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 HostOperationStatus = Literal["PASS", "FAIL", "BLOCKED"]
 HostAdapterEventStatus = Literal["INFO", "PASS", "FAIL", "BLOCKED"]
 HostAdapterEventType = Literal[
@@ -24,6 +26,31 @@ def _reject_unknown(value: dict[str, Any], allowed: set[str], label: str) -> Non
     unknown = sorted(set(value).difference(allowed))
     if unknown:
         raise LifecycleError("unknown-field", f"{label}: unknown fields: {', '.join(unknown)}")
+
+
+def require_host_identifier(value: Any, field: str) -> str:
+    """Return one conforming host-operation identifier, or fail closed.
+
+    operationId and capability values end up in evidence paths, logs and host commands, so
+    they are limited to lowercase ASCII letters, digits, ".", "_" and "-" and can never start
+    with a separator. fullmatch is deliberate: a bare "$" would still accept a trailing newline.
+    """
+
+    if not isinstance(value, str) or not HOST_IDENTIFIER_RE.fullmatch(value):
+        raise LifecycleError(
+            "invalid-host-operation",
+            f"{field} must match {HOST_IDENTIFIER_RE.pattern}: lowercase the identifier, remove spaces and "
+            "special characters, and keep it at most 64 characters long",
+            {"field": field},
+        )
+    return value
+
+
+def require_host_identifiers(*, operation_id: Any, capability: Any) -> None:
+    """Fail closed unless an operation id and its capability are both conforming."""
+
+    require_host_identifier(operation_id, "operationId")
+    require_host_identifier(capability, "capability")
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,7 +78,7 @@ class HostOperationRequest:
         return payload
 
     @classmethod
-    def from_json(cls, value: dict[str, Any]) -> "HostOperationRequest":
+    def from_json(cls, value: dict[str, Any]) -> HostOperationRequest:
         allowed = {"schemaVersion", "operationId", "capability", "inputs", "outputs", "constraints", "modelRoute"}
         _reject_unknown(value, allowed, "host operation request")
         if value.get("schemaVersion") != cls.schema_version:
@@ -60,6 +87,7 @@ class HostOperationRequest:
             raise LifecycleError("invalid-host-operation", "operationId is required")
         if not isinstance(value.get("capability"), str) or not value["capability"]:
             raise LifecycleError("invalid-host-operation", "capability is required")
+        require_host_identifiers(operation_id=value["operationId"], capability=value["capability"])
         if not isinstance(value.get("inputs"), dict):
             raise LifecycleError("invalid-host-operation", "inputs must be an object")
         if not isinstance(value.get("outputs"), list):
@@ -100,7 +128,7 @@ class HostOperationReceipt:
         }
 
     @classmethod
-    def from_json(cls, value: dict[str, Any]) -> "HostOperationReceipt":
+    def from_json(cls, value: dict[str, Any]) -> HostOperationReceipt:
         allowed = {"schemaVersion", "operationId", "capability", "status", "outputs", "usage"}
         _reject_unknown(value, allowed, "host operation receipt")
         if value.get("schemaVersion") != cls.schema_version:
@@ -112,6 +140,7 @@ class HostOperationReceipt:
             raise LifecycleError("invalid-host-operation", "operationId is required")
         if not isinstance(value.get("capability"), str) or not value["capability"]:
             raise LifecycleError("invalid-host-operation", "capability is required")
+        require_host_identifiers(operation_id=value["operationId"], capability=value["capability"])
         if not isinstance(value.get("outputs"), list):
             raise LifecycleError("invalid-host-operation", "outputs must be an array")
         if not isinstance(value.get("usage"), dict):
@@ -158,7 +187,7 @@ class HostAdapterEvent:
         }
 
     @classmethod
-    def from_json(cls, value: dict[str, Any]) -> "HostAdapterEvent":
+    def from_json(cls, value: dict[str, Any]) -> HostAdapterEvent:
         allowed = {
             "schemaVersion",
             "eventId",

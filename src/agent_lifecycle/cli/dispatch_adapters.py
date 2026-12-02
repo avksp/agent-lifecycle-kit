@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import os
 from pathlib import Path
 from typing import Any
 
 from agent_lifecycle.cli.adapter import dispatch_adapter
 from agent_lifecycle.contracts import LifecycleError, read_json_object, write_json_create
+from agent_lifecycle.contracts.env_allowlist import external_command_env
 from agent_lifecycle.diagnostics import build_diagnostic_bundle, build_readiness_report
 
 
@@ -67,7 +67,7 @@ def _dispatch_external_job(args: argparse.Namespace) -> dict[str, Any]:
         payload = run_external_job(
             request,
             argv,
-            env=dict(os.environ),
+            env=external_command_env(),
             cwd=Path(args.cwd),
             job_root=job_root,
             verdict=args.verdict,

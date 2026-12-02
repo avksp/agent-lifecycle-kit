@@ -11,6 +11,9 @@ from typing import Any, Callable
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, sha256_hex
 from agent_lifecycle.adapter_sessions.process import run_process
 from agent_lifecycle.host_protocol import HostOperationReceipt, HostOperationRequest
+from agent_lifecycle.host_protocol.contracts import require_host_identifiers
+from agent_lifecycle.model_routing.profiles import require_model_id
+from tools.live_hosts.adapter_module_loader import live_identifier_gate, live_invocation_id, require_clean_worktree
 from tools.live_hosts.common import (
     BudgetPolicy,
     BudgetTracker,
@@ -88,6 +91,22 @@ UsageParser = Callable[[str, float], JsonCliUsage]
 CleanWorktreeChecker = Callable[[Path], dict[str, Any]]
 
 
+def require_model_override(value: str | None, *, label: str) -> str | None:
+    """Return ``value`` when it is a safe argv model identifier, or fail closed before any argv is built.
+
+    Every model override a harness accepts (``--<host>-model``, fallback/variant flags, profile
+    fields) goes through MODEL_ID_RE here, so a value such as ``--probe`` can never reach a host
+    CLI. ``None`` means the override was not given.
+    """
+
+    if value is None:
+        return None
+    try:
+        return require_model_id(value, label=label)
+    except LifecycleError as error:
+        raise HarnessError(error.code, error.message) from error
+
+
 def run_fixture_check(*, host: str, baseline_path: Path, report_schema: str) -> dict[str, Any]:
     baseline = load_json(baseline_path)
     operations = build_fixture_operations(host, baseline)
@@ -139,7 +158,18 @@ def run_live_host_receipt(
     checks: list[dict[str, Any]] = []
     baseline = load_json(baseline_path)
     operations = required_operations(baseline)
-    validate_live_inputs(blockers, checks, budget_policy, allow_live, len(operations), worktree, clean_worktree_checker, receipt_path, "live-host-receipt")
+    # First gate: every required name and every id derived from it, before any runner call or write.
+    if not live_identifier_gate(
+        host=host,
+        operations=operations,
+        blockers=blockers,
+        checks=checks,
+        worktree=worktree,
+        clean_worktree_checker=clean_worktree_checker,
+    ):
+        return blocked_live_report(report_schema, host, blockers, checks, budget_policy, model_selection=model_selection)
+    require_budget_authorization(blockers, budget_policy, allow_live, len(operations))
+    require_receipt_path(blockers, receipt_path, "live-host-receipt")
     validate_model_selection_inputs(blockers, model_selection, model_selection_receipt_path)
     if blockers:
         return blocked_live_report(report_schema, host, blockers, checks, budget_policy, model_selection=model_selection)
@@ -157,7 +187,7 @@ def run_live_host_receipt(
         except HarnessError as error:
             blockers.append({"code": error.code, "message": error.message})
             break
-        invocation_id = f"{host}-{operation_name}-live-{index:02d}"
+        invocation_id = live_invocation_id(host, index, operation_name)
         result = command_runner(command_for_operation(operation_name))
         live_calls_started = True
         transcript = write_invocation_diagnostic(diagnostic_dir, operation_name, invocation_id, result, diagnostic_schema)
@@ -237,7 +267,9 @@ def run_live_calibration(
     requested_runs = runs_per_scenario_cohort or minimum_runs
     required_invocations = len(scenarios) * len(cohorts) * requested_runs
     validate_calibration_inputs(profile, targets, blockers, scenarios, cohorts, requested_runs, minimum_runs, host)
-    validate_live_inputs(blockers, checks, budget_policy, allow_live, required_invocations, worktree, clean_worktree_checker, receipt_path, "live-calibration")
+    require_budget_authorization(blockers, budget_policy, allow_live, required_invocations)
+    require_clean_worktree(blockers, checks, worktree, clean_worktree_checker)
+    require_receipt_path(blockers, receipt_path, "live-calibration")
     validate_model_selection_inputs(blockers, model_selection, model_selection_receipt_path)
     if blockers:
         return blocked_live_report(report_schema, host, blockers, checks, budget_policy, model_selection=model_selection)
@@ -257,7 +289,7 @@ def run_live_calibration(
                 except HarnessError as error:
                     blockers.append({"code": error.code, "message": error.message})
                     break
-                invocation_id = f"{host}-{scenario}-{cohort}-{run_index:02d}"
+                invocation_id = f"{host}-{scenario.lower()}-{cohort}-{run_index:02d}"
                 prompt = prompt_for_calibration(host, scenario, cohort, run_index)
                 result = command_runner(command_for_prompt(prompt))
                 live_calls_started = True
@@ -317,6 +349,7 @@ def build_fixture_operations(host: str, baseline: dict[str, Any]) -> list[dict[s
     operations: list[dict[str, Any]] = []
     for name in required_operations(baseline):
         operation_id = f"{host}-{name}-fixture"
+        require_host_identifiers(operation_id=operation_id, capability=name)
         request = HostOperationRequest(operation_id=operation_id, capability=name, inputs={"host": host, "fixture": True}, outputs=[], constraints={"usageReceiptRequired": True, "syntheticFixtureOnly": True})
         receipt = HostOperationReceipt(operation_id=operation_id, capability=name, status="PASS", outputs=[], usage={"toolCalls": 0, "billableTokens": 0, "syntheticFixtureOnly": True})
         operations.append({"name": name, "status": "PASS", "syntheticReplayUsed": True, "hostOperationRequest": request.to_json(), "hostOperationReceipt": receipt.to_json()})
@@ -324,6 +357,7 @@ def build_fixture_operations(host: str, baseline: dict[str, Any]) -> list[dict[s
 
 
 def build_live_operation_record(*, host: str, name: str, invocation_id: str, usage: JsonCliUsage, output_identity: dict[str, Any], process_receipt: dict[str, Any] | None = None) -> dict[str, Any]:
+    require_host_identifiers(operation_id=invocation_id, capability=name)
     request = HostOperationRequest(operation_id=invocation_id, capability=name, inputs={"host": host}, outputs=[output_identity], constraints={"usageReceiptRequired": True, "syntheticReplayForbidden": True})
     receipt = HostOperationReceipt(operation_id=invocation_id, capability=name, status="PASS", outputs=[output_identity], usage=usage.to_receipt_usage())
     operation = {"name": name, "status": "PASS", "syntheticReplayUsed": False, "hostOperationRequest": request.to_json(), "hostOperationReceipt": receipt.to_json()}
@@ -514,28 +548,19 @@ def required_operations(baseline: dict[str, Any]) -> list[str]:
     return strings(baseline.get("requiredOperations"))
 
 
-def validate_live_inputs(
+def require_budget_authorization(
     blockers: list[dict[str, Any]],
-    checks: list[dict[str, Any]],
     budget_policy: BudgetPolicy,
     allow_live: bool,
     required_invocations: int,
-    worktree: Path | None,
-    clean_worktree_checker: CleanWorktreeChecker,
-    receipt_path: Path | None,
-    mode: str,
 ) -> None:
     try:
         budget_policy.require_authorized(allow_live=allow_live, required_invocations=required_invocations)
     except HarnessError as error:
         blockers.append({"code": error.code, "message": error.message})
-    if worktree is None:
-        blockers.append({"code": "BLOCKED_DIRTY_WORKTREE", "message": "a clean dedicated worktree is required for live calls"})
-    else:
-        clean = clean_worktree_checker(worktree)
-        checks.append({"name": "clean-worktree", "status": "PASS" if clean.get("clean") else "FAIL", "details": clean})
-        if not clean.get("clean"):
-            blockers.append({"code": "BLOCKED_DIRTY_WORKTREE", "message": "live runs require a clean dedicated worktree"})
+
+
+def require_receipt_path(blockers: list[dict[str, Any]], receipt_path: Path | None, mode: str) -> None:
     if receipt_path is None:
         blockers.append({"code": f"missing-{mode}-receipt-path", "message": f"--receipt is required in {mode} mode"})
 

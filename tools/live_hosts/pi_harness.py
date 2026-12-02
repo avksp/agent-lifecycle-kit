@@ -33,6 +33,7 @@ from tools.live_hosts.json_cli_harness import (  # noqa: E402
     first_line,
     load_json,
     parse_jsonl_objects,
+    require_model_override,
     run_command,
     run_fixture_check as run_json_fixture_check,
     run_live_calibration as run_json_live_calibration,
@@ -89,6 +90,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
+    # F-1: fail closed on every accepted model override before any argv (even preflight) is built.
+    require_model_override(args.pi_provider, label="--pi-provider")
+    require_model_override(args.pi_model, label="--pi-model")
     budget_policy = BudgetPolicy(
         mode=args.budget_mode,
         budget_cap_usd=args.budget_cap_usd,
@@ -373,9 +377,9 @@ def _run_command(pi_bin: str, prompt: str, *, pi_provider: str | None, pi_model:
         "--offline",
     ]
     if provider:
-        command.extend(["--provider", provider])
+        command.extend(["--provider", require_model_override(provider, label="--pi-provider")])
     if model:
-        command.extend(["--model", model])
+        command.extend(["--model", require_model_override(model, label="--pi-model")])
     if pi_thinking:
         command.extend(["--thinking", pi_thinking])
     command.extend(["--print", prompt])

@@ -18,6 +18,7 @@ if str(SRC) not in sys.path:
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, sha256_hex  # noqa: E402
 from agent_lifecycle.host_protocol import HostOperationReceipt, HostOperationRequest  # noqa: E402
+from agent_lifecycle.host_protocol.contracts import require_host_identifiers  # noqa: E402
 from tools.live_hosts.common import (  # noqa: E402
     BudgetPolicy,
     BudgetTracker,
@@ -29,7 +30,8 @@ from tools.live_hosts.common import (  # noqa: E402
     load_host_model_selection,
     write_model_selection_receipt,
 )
-from tools.live_hosts.json_cli_harness import parse_jsonl_usage  # noqa: E402
+from tools.live_hosts.adapter_module_loader import live_identifier_gate, live_invocation_id  # noqa: E402
+from tools.live_hosts.json_cli_harness import parse_jsonl_usage, require_model_override  # noqa: E402
 
 
 HOST = "codex"
@@ -136,6 +138,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _dispatch(args: argparse.Namespace, blockers: list[dict[str, Any]]) -> dict[str, Any]:
+    # F-1: fail closed on every accepted model override before any argv (even preflight) is built.
+    require_model_override(args.codex_model, label="--codex-model")
     model_selection = _model_selection_from_args(args)
     if args.mode == "preflight":
         return run_preflight(
@@ -203,7 +207,7 @@ def _model_selection_from_args(args: argparse.Namespace) -> HostModelSelection |
 
 def _model_args(codex_model: str | None, model_selection: HostModelSelection | None) -> list[str]:
     model = codex_model or (model_selection.provider_model if model_selection is not None else None)
-    return ["--model", model] if model else []
+    return ["--model", require_model_override(model, label="--codex-model")] if model else []
 
 
 def run_preflight(
@@ -313,31 +317,27 @@ def run_live_host_receipt(
     baseline = _load_json(baseline_path)
     operations = required_operations(baseline)
     budget_policy = budget_policy or BudgetPolicy(mode="metered")
+    # F-A/F-B: the first gate validates every required name and every id derived from it. Nothing below
+    # (budget, runner call, diagnostic write, receipt) runs when it fails.
+    if not live_identifier_gate(
+        host=HOST,
+        operations=operations,
+        blockers=blockers,
+        checks=checks,
+        worktree=worktree,
+        clean_worktree_checker=clean_worktree_checker,
+    ):
+        return _blocked_live_report(blockers, checks, budget_policy, model_selection)
     try:
         budget_policy.require_authorized(allow_live=allow_live, required_invocations=len(operations))
     except HarnessError as error:
         blockers.append({"code": error.code, "message": error.message})
-    if worktree is None:
-        blockers.append({"code": "BLOCKED_DIRTY_WORKTREE", "message": "a clean dedicated worktree is required for live calls"})
-    else:
-        clean = clean_worktree_checker(worktree)
-        checks.append({"name": "clean-worktree", "status": "PASS" if clean.get("clean") else "FAIL", "details": clean})
-        if not clean.get("clean"):
-            blockers.append({"code": "BLOCKED_DIRTY_WORKTREE", "message": "live runs require a clean dedicated worktree"})
     if receipt_path is None:
         blockers.append({"code": "missing-live-host-receipt-path", "message": "--receipt is required in live-host-receipt mode"})
     if model_selection is not None and model_selection_receipt_path is None:
         blockers.append({"code": "missing-model-selection-receipt-path", "message": "--model-selection-receipt is required with --host-model-profile"})
     if blockers:
-        return {
-            **_base_report("FAIL", blockers),
-            "checks": checks,
-            "budgetPolicy": budget_policy.to_json(),
-            "modelSelection": model_selection.redacted_json() if model_selection else None,
-            "budgetMode": budget_policy.mode,
-            "liveCallsStarted": False,
-            "productionPromotionClaimed": False,
-        }
+        return _blocked_live_report(blockers, checks, budget_policy, model_selection)
 
     assert worktree is not None
     assert receipt_path is not None
@@ -351,7 +351,7 @@ def run_live_host_receipt(
         except HarnessError as error:
             blockers.append({"code": error.code, "message": error.message})
             break
-        invocation_id = f"codex-{operation_name}-live-{index:02d}"
+        invocation_id = live_invocation_id(HOST, index, operation_name)
         command = [
             codex_bin,
             "exec",
@@ -525,7 +525,7 @@ def run_live_calibration(
                 except HarnessError as error:
                     blockers.append({"code": error.code, "message": error.message})
                     break
-                invocation_id = f"codex-{scenario}-{cohort}-{run_index:02d}"
+                invocation_id = f"codex-{scenario.lower()}-{cohort}-{run_index:02d}"
                 prompt = _prompt_for_calibration(scenario, cohort, run_index)
                 command = [
                     codex_bin,
@@ -667,6 +667,7 @@ def build_fixture_operations(host: str, baseline: dict[str, Any]) -> list[dict[s
     operations: list[dict[str, Any]] = []
     for name in required_operations(baseline):
         operation_id = f"{host}-{name}-fixture"
+        require_host_identifiers(operation_id=operation_id, capability=name)
         request = HostOperationRequest(
             operation_id=operation_id,
             capability=name,
@@ -701,6 +702,7 @@ def build_live_operation_record(
     usage: CodexUsage,
     output_identity: dict[str, Any],
 ) -> dict[str, Any]:
+    require_host_identifiers(operation_id=invocation_id, capability=name)
     request = HostOperationRequest(
         operation_id=invocation_id,
         capability=name,
@@ -873,6 +875,23 @@ def _base_report(status: str, blockers: list[dict[str, Any]]) -> dict[str, Any]:
         "status": status,
         "host": HOST,
         "blockers": blockers,
+    }
+
+
+def _blocked_live_report(
+    blockers: list[dict[str, Any]],
+    checks: list[dict[str, Any]],
+    budget_policy: BudgetPolicy,
+    model_selection: HostModelSelection | None,
+) -> dict[str, Any]:
+    return {
+        **_base_report("FAIL", blockers),
+        "checks": checks,
+        "budgetPolicy": budget_policy.to_json(),
+        "modelSelection": model_selection.redacted_json() if model_selection else None,
+        "budgetMode": budget_policy.mode,
+        "liveCallsStarted": False,
+        "productionPromotionClaimed": False,
     }
 
 

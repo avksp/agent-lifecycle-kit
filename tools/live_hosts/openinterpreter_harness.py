@@ -35,6 +35,7 @@ from tools.live_hosts.json_cli_harness import (  # noqa: E402
     first_line,
     load_json,
     parse_jsonl_usage,
+    require_model_override,
     run_command,
     run_fixture_check as run_json_fixture_check,
     run_live_calibration as run_json_live_calibration,
@@ -91,6 +92,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
+    # F-1: fail closed on every accepted model override before any argv (even preflight) is built.
+    require_model_override(args.interpreter_model, label="--interpreter-model")
+    require_model_override(args.local_provider, label="--local-provider")
     budget_policy = BudgetPolicy(
         mode=args.budget_mode,
         budget_cap_usd=args.budget_cap_usd,
@@ -407,9 +411,9 @@ def _model_args(
     if oss:
         args.append("--oss")
     if local_provider:
-        args.extend(["--local-provider", local_provider])
+        args.extend(["--local-provider", require_model_override(local_provider, label="--local-provider")])
     if model:
-        args.extend(["--model", model])
+        args.extend(["--model", require_model_override(model, label="--interpreter-model")])
     return args
 
 

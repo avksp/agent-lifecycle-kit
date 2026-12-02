@@ -64,7 +64,8 @@ class OpenCodeHarnessTests(unittest.TestCase):
                                 report = opencode_harness.run_live_host_receipt(baseline_path=ROOT / "conformance/core/adapter-baseline.v1.json", **kwargs)
                             self.assertEqual(report["status"], "FAIL")
                             self.assertFalse(report["liveCallsStarted"])
-                            self.assertIn("opencode-model-selection-invalid", {item["code"] for item in report["blockers"]})
+                            # Every malformed route is refused by the opencode route rules and/or the shared MODEL_ID_RE gate.
+                            self.assertTrue({"opencode-model-selection-invalid", "invalid-model-id"} & {item["code"] for item in report["blockers"]}, report["blockers"])
                             self.assertFalse((root / "diagnostics").exists())
                             self.assertFalse((root / "receipts").exists())
 

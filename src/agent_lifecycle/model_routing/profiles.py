@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,29 @@ HOST_MODEL_PROFILE_SCHEMAS = {
     "agent-host-model-selection-profile.v1",
 }
 BUDGET_MODES = {"metered", "subscription", "local"}
+# Model identifiers reach host CLIs as one argv element (typically after "--model"), so the
+# first character must be alphanumeric (never a flag) and the class excludes whitespace,
+# quotes and shell metacharacters. "#" is allowed because the dispatcher addresses variants
+# as "<model>#<variant>" (for example "zai-coding-plan/glm-5.4#high").
+MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@#-]{0,127}$")
+# Bundled host profiles (profiles/hosts/*.v1.json) ship "<host-local-...-model>" placeholders
+# that operators replace with host-specific ids (see docs/reference/model-routing.md). The
+# placeholder keeps the same character class, so it stays unusable as a flag or injection.
+MODEL_ID_PLACEHOLDER_RE = re.compile(r"^<[A-Za-z0-9][A-Za-z0-9._:/@#-]{0,125}>$")
+
+
+def require_model_id(value: Any, *, label: str = "modelId") -> str:
+    """Return a model identifier that is safe to place on an argv, or fail closed."""
+
+    if isinstance(value, str) and (MODEL_ID_RE.fullmatch(value) or MODEL_ID_PLACEHOLDER_RE.fullmatch(value)):
+        return value
+    raise LifecycleError(
+        "invalid-model-id",
+        f"{label} must match {MODEL_ID_RE.pattern}: start with a letter or digit, use only letters, digits, "
+        "'.', '_', ':', '/', '@', '#' and '-', and keep it at most 128 characters; remove leading dashes, "
+        "whitespace and shell metacharacters",
+        {"field": label},
+    )
 
 
 def load_model_routing_profile(path: Path) -> dict[str, Any]:
@@ -156,7 +180,15 @@ def validate_host_model_profile(profile: dict[str, Any]) -> dict[str, Any]:
 
 
 def _validate_binding(model_class: str, binding: dict[str, Any]) -> dict[str, Any]:
-    provider_model = _required_str(binding, "providerModel", f"{model_class} binding")
+    provider_model = require_model_id(
+        _required_str(binding, "providerModel", f"{model_class} binding"),
+        label="providerModel",
+    )
+    # Optional "provider" and "variant" also reach a host argv (--provider / --fallback-model),
+    # so they pass the same MODEL_ID_RE gate instead of inheriting arbitrary profile text.
+    for field_name in ("provider", "variant"):
+        if binding.get(field_name) is not None:
+            require_model_id(binding[field_name], label=field_name)
     context_window = _required_str(binding, "contextWindow", f"{model_class} binding")
     if context_window not in WINDOWS:
         raise LifecycleError(

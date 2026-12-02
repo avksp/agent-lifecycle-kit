@@ -13,9 +13,62 @@ from agent_lifecycle.model_routing import (  # noqa: E402
     validate_host_model_profile,
     validate_model_routing_profile,
 )
+from agent_lifecycle.model_routing.profiles import require_model_id  # noqa: E402
 
 
 class ModelRoutingProfileTests(unittest.TestCase):
+    def test_model_ids_reject_argv_injection_shapes(self) -> None:
+        # ARG-01: ids reach host CLIs as one argv element after "--model".
+        for model_id in ("gpt-4.1", "zai-coding-plan/glm-5.4#high", "a" * 128, "ollama/llama3:8b@Q4_K_M"):
+            with self.subTest(model_id=model_id):
+                self.assertEqual(require_model_id(model_id), model_id)
+        for model_id in (
+            "-rf",
+            "--config=x",
+            "gpt 4.1",
+            "gpt-4.1;id",
+            "$(id)",
+            "gpt-4.1\n",
+            "",
+            "a" * 200,
+            "<codex-host-local budget model>",
+        ):
+            with self.subTest(model_id=model_id), self.assertRaises(LifecycleError) as raised:
+                require_model_id(model_id)
+            self.assertEqual(raised.exception.code, "invalid-model-id")
+            self.assertIn("remove leading dashes", raised.exception.message)
+
+    def test_host_profile_binding_rejects_invalid_provider_model(self) -> None:
+        profile = _host_profile()
+        profile["bindings"]["standard-code"]["providerModel"] = "standard --config=evil"
+        with self.assertRaises(LifecycleError) as raised:
+            validate_host_model_profile(profile)
+        self.assertEqual(raised.exception.code, "invalid-model-id")
+        self.assertEqual(raised.exception.details, {"field": "providerModel"})
+
+    def test_host_profile_binding_keeps_bundled_placeholder_shape_only(self) -> None:
+        # Bundled profiles/hosts/*.v1.json ship "<host-local-...>" placeholders (see
+        # test_bundled_host_model_selection_profiles_validate); only that narrow shape is tolerated.
+        profile = _host_profile()
+        profile["bindings"]["standard-code"]["providerModel"] = "<codex-host-local-standard-code-model>"
+        self.assertIn("providerModelHash", validate_host_model_profile(profile)["bindings"]["standard-code"])
+        profile["bindings"]["standard-code"]["providerModel"] = "<x; id>"
+        with self.assertRaises(LifecycleError) as raised:
+            validate_host_model_profile(profile)
+        self.assertEqual(raised.exception.code, "invalid-model-id")
+
+    def test_host_profile_binding_gates_variant_and_provider_that_reach_argv(self) -> None:
+        # F-1: optional "variant" (--fallback-model) and "provider" (--provider) are model overrides too.
+        for field in ("variant", "provider"):
+            profile = _host_profile()
+            profile["bindings"]["standard-code"][field] = "host-specific-value"
+            self.assertIn("standard-code", validate_host_model_profile(profile)["bindings"])
+            for value in ("--config=evil", "evil value", "evil;id", "", "x" * 129, {"name": "evil"}):
+                profile["bindings"]["standard-code"][field] = value
+                with self.subTest(field=field, value=value), self.assertRaises(LifecycleError) as raised:
+                    validate_host_model_profile(profile)
+                self.assertEqual(raised.exception.code, "invalid-model-id")
+                self.assertEqual(raised.exception.details, {"field": field})
     def test_bundled_routing_profile_validates(self) -> None:
         profile = _load(ROOT / "profiles/model-routing-profile.v1.json")
         result = validate_model_routing_profile(profile)

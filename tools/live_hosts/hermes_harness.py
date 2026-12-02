@@ -19,6 +19,7 @@ if str(SRC) not in sys.path:
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, sha256_hex  # noqa: E402
 from agent_lifecycle.host_protocol import HostOperationReceipt, HostOperationRequest  # noqa: E402
+from agent_lifecycle.host_protocol.contracts import require_host_identifiers  # noqa: E402
 from tools.live_hosts.common import (  # noqa: E402
     BudgetPolicy,
     BudgetTracker,
@@ -30,6 +31,8 @@ from tools.live_hosts.common import (  # noqa: E402
     load_host_model_selection,
     write_model_selection_receipt,
 )
+from tools.live_hosts.adapter_module_loader import live_identifier_gate, live_invocation_id, require_clean_worktree  # noqa: E402
+from tools.live_hosts.json_cli_harness import require_budget_authorization, require_model_override, require_receipt_path  # noqa: E402
 
 
 HOST = "hermes"
@@ -177,6 +180,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
+    # F-1: fail closed on every accepted model override before any argv (even preflight) is built.
+    require_model_override(args.hermes_provider, label="--hermes-provider")
+    require_model_override(args.hermes_model, label="--hermes-model")
     model_selection = _model_selection_from_args(args)
     budget_policy = BudgetPolicy(
         mode=args.budget_mode,
@@ -367,7 +373,14 @@ def run_live_host_receipt(
     operations = required_operations(baseline)
     budget_policy = budget_policy or BudgetPolicy(mode="metered")
     invocation_options = _with_model_selection(invocation_options, model_selection)
-    _validate_live_inputs(blockers, checks, budget_policy, allow_live, len(operations), worktree, clean_worktree_checker, receipt_path, "live-host-receipt")
+    # F-B: the first gate validates every required name and every id derived from it. The host auth
+    # probe, the runner and every write stay behind it, so a malformed baseline never reaches the host.
+    if not live_identifier_gate(
+        host=HOST, operations=operations, blockers=blockers, checks=checks, worktree=worktree, clean_worktree_checker=clean_worktree_checker
+    ):
+        return _blocked_live_report(blockers, checks, budget_policy)
+    require_budget_authorization(blockers, budget_policy, allow_live, len(operations))
+    require_receipt_path(blockers, receipt_path, "live-host-receipt")
     _append_auth_check(blockers, checks, auth_checker(hermes_bin))
     _validate_model_selection_inputs(blockers, model_selection, model_selection_receipt_path)
     if blockers:
@@ -385,7 +398,7 @@ def run_live_host_receipt(
         except HarnessError as error:
             blockers.append({"code": error.code, "message": error.message})
             break
-        invocation_id = f"hermes-{operation_name}-live-{index:02d}"
+        invocation_id = live_invocation_id(HOST, index, operation_name)
         prompt = _prompt_for_operation(operation_name)
         usage_file = (diagnostic_dir / f"{operation_name}.usage.json").resolve()
         result = runner(_hermes_command(hermes_bin, prompt, usage_file, invocation_options), worktree)
@@ -470,7 +483,9 @@ def run_live_calibration(
     budget_policy = budget_policy or BudgetPolicy(mode="metered")
     invocation_options = _with_model_selection(invocation_options, model_selection)
     _validate_calibration_inputs(profile, targets, blockers, scenarios, cohorts, requested_runs, minimum_runs)
-    _validate_live_inputs(blockers, checks, budget_policy, allow_live, required_invocations, worktree, clean_worktree_checker, receipt_path, "live-calibration")
+    require_budget_authorization(blockers, budget_policy, allow_live, required_invocations)
+    require_clean_worktree(blockers, checks, worktree, clean_worktree_checker)
+    require_receipt_path(blockers, receipt_path, "live-calibration")
     _append_auth_check(blockers, checks, auth_checker(hermes_bin))
     _validate_model_selection_inputs(blockers, model_selection, model_selection_receipt_path)
     if blockers:
@@ -490,7 +505,7 @@ def run_live_calibration(
                 except HarnessError as error:
                     blockers.append({"code": error.code, "message": error.message})
                     break
-                invocation_id = f"hermes-{scenario}-{cohort}-{run_index:02d}"
+                invocation_id = f"hermes-{scenario.lower()}-{cohort}-{run_index:02d}"
                 prompt = _prompt_for_calibration(scenario, cohort, run_index)
                 usage_file = (diagnostic_dir / f"{scenario}-{cohort}-{run_index:02d}.usage.json").resolve()
                 result = runner(_hermes_command(hermes_bin, prompt, usage_file, invocation_options), worktree)
@@ -551,6 +566,7 @@ def build_fixture_operations(host: str, baseline: dict[str, Any]) -> list[dict[s
     operations: list[dict[str, Any]] = []
     for name in required_operations(baseline):
         operation_id = f"{host}-{name}-fixture"
+        require_host_identifiers(operation_id=operation_id, capability=name)
         request = HostOperationRequest(operation_id=operation_id, capability=name, inputs={"host": host, "fixture": True}, outputs=[], constraints={"usageReceiptRequired": True, "syntheticFixtureOnly": True})
         receipt = HostOperationReceipt(operation_id=operation_id, capability=name, status="PASS", outputs=[], usage={"toolCalls": 0, "billableTokens": 0, "syntheticFixtureOnly": True})
         operations.append({"name": name, "status": "PASS", "syntheticReplayUsed": True, "hostOperationRequest": request.to_json(), "hostOperationReceipt": receipt.to_json()})
@@ -558,6 +574,7 @@ def build_fixture_operations(host: str, baseline: dict[str, Any]) -> list[dict[s
 
 
 def build_live_operation_record(*, host: str, name: str, invocation_id: str, usage: HermesUsage, output_identity: dict[str, Any]) -> dict[str, Any]:
+    require_host_identifiers(operation_id=invocation_id, capability=name)
     request = HostOperationRequest(operation_id=invocation_id, capability=name, inputs={"host": host}, outputs=[output_identity], constraints={"usageReceiptRequired": True, "syntheticReplayForbidden": True})
     receipt = HostOperationReceipt(operation_id=invocation_id, capability=name, status="PASS", outputs=[output_identity], usage=usage.to_receipt_usage())
     return {"name": name, "status": "PASS", "syntheticReplayUsed": False, "hostOperationRequest": request.to_json(), "hostOperationReceipt": receipt.to_json()}
@@ -656,22 +673,6 @@ def required_operations(baseline: dict[str, Any]) -> list[str]:
     return [item for item in value if isinstance(item, str) and item]
 
 
-def _validate_live_inputs(blockers: list[dict[str, Any]], checks: list[dict[str, Any]], budget_policy: BudgetPolicy, allow_live: bool, required_invocations: int, worktree: Path | None, clean_worktree_checker: Callable[[Path], dict[str, Any]], receipt_path: Path | None, mode: str) -> None:
-    try:
-        budget_policy.require_authorized(allow_live=allow_live, required_invocations=required_invocations)
-    except HarnessError as error:
-        blockers.append({"code": error.code, "message": error.message})
-    if worktree is None:
-        blockers.append({"code": "BLOCKED_DIRTY_WORKTREE", "message": "a clean dedicated worktree is required for live calls"})
-    else:
-        clean = clean_worktree_checker(worktree)
-        checks.append({"name": "clean-worktree", "status": "PASS" if clean.get("clean") else "FAIL", "details": clean})
-        if not clean.get("clean"):
-            blockers.append({"code": "BLOCKED_DIRTY_WORKTREE", "message": "live runs require a clean dedicated worktree"})
-    if receipt_path is None:
-        blockers.append({"code": f"missing-{mode}-receipt-path", "message": f"--receipt is required in {mode} mode"})
-
-
 def _validate_calibration_inputs(profile: dict[str, Any], targets: dict[str, Any], blockers: list[dict[str, Any]], scenarios: list[str], cohorts: list[str], requested_runs: int, minimum_runs: int) -> None:
     if profile.get("requiredReceiptSchemaVersion") != LIVE_CALIBRATION_RECEIPT_SCHEMA:
         blockers.append({"code": "invalid-live-calibration-profile", "message": "profile requires an unsupported receipt schema"})
@@ -739,9 +740,9 @@ def _hermes_command(
     if invocation_options.ignore_rules:
         command.append("--ignore-rules")
     if invocation_options.provider:
-        command.extend(["--provider", invocation_options.provider])
+        command.extend(["--provider", require_model_override(invocation_options.provider, label="--hermes-provider")])
     if invocation_options.model:
-        command.extend(["--model", invocation_options.model])
+        command.extend(["--model", require_model_override(invocation_options.model, label="--hermes-model")])
     if invocation_options.toolsets:
         command.extend(["--toolsets", invocation_options.toolsets])
     command.extend(["--oneshot", prompt, "--usage-file", str(usage_file), "--no-restore-cwd", "--accept-hooks"])
