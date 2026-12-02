@@ -43,8 +43,8 @@ jobs:
           version: "0.13.1"
       - name: Prepare sealed cell environment
         run: |
-          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project --only-binary=:all:
-          uv pip install --python .venv/bin/python --require-hashes --no-deps -r tools/ci/build-requirements.txt
+          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project
+          uv pip install --python .venv/bin/python --require-hashes --only-binary=:all: --no-deps -r tools/ci/build-requirements.txt
           uv pip install --python .venv/bin/python --no-deps --no-build-isolation -e .
           echo "CELL_VENV_PYTHON=$PWD/.venv/bin/python" >> "$GITHUB_ENV"
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
@@ -178,8 +178,8 @@ jobs:
           version: "0.13.1"
       - name: Prepare sealed cell environment
         run: |
-          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project --only-binary=:all:
-          uv pip install --python .venv/bin/python --require-hashes --no-deps -r tools/ci/build-requirements.txt
+          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project
+          uv pip install --python .venv/bin/python --require-hashes --only-binary=:all: --no-deps -r tools/ci/build-requirements.txt
           uv pip install --python .venv/bin/python --no-deps --no-build-isolation -e .
           echo "CELL_VENV_PYTHON=$PWD/.venv/bin/python" >> "$GITHUB_ENV"
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
@@ -230,8 +230,8 @@ jobs:
           version: "0.13.1"
       - name: Prepare sealed cell environment
         run: |
-          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project --only-binary=:all:
-          uv pip install --python .venv/bin/python --require-hashes --no-deps -r tools/ci/build-requirements.txt
+          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project
+          uv pip install --python .venv/bin/python --require-hashes --only-binary=:all: --no-deps -r tools/ci/build-requirements.txt
           uv pip install --python .venv/bin/python --no-deps --no-build-isolation -e .
           echo "CELL_VENV_PYTHON=$PWD/.venv/bin/python" >> "$GITHUB_ENV"
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
@@ -261,8 +261,8 @@ jobs:
           version: "0.13.1"
       - name: Prepare sealed cell environment
         run: |
-          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project --only-binary=:all:
-          uv pip install --python .venv/bin/python --require-hashes --no-deps -r tools/ci/build-requirements.txt
+          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project
+          uv pip install --python .venv/bin/python --require-hashes --only-binary=:all: --no-deps -r tools/ci/build-requirements.txt
           uv pip install --python .venv/bin/python --no-deps --no-build-isolation -e .
           echo "CELL_VENV_PYTHON=$PWD/.venv/bin/python" >> "$GITHUB_ENV"
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"

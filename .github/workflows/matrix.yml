@@ -49,14 +49,14 @@ jobs:
           version: "0.13.1"
       - name: Prepare sealed cell environment
         run: |
-          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project --only-binary=:all:
+          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project
           CELL_VENV_PYTHON="$PWD/.venv/bin/python"
           CELL_VENV_SCRIPTS="$PWD/.venv/bin"
           if [ -d .venv/Scripts ]; then
             CELL_VENV_PYTHON="$(cygpath -w "$PWD/.venv/Scripts/python.exe")"
             CELL_VENV_SCRIPTS="$(cygpath -w "$PWD/.venv/Scripts")"
           fi
-          uv pip install --python "$CELL_VENV_PYTHON" --require-hashes --no-deps -r tools/ci/build-requirements.txt
+          uv pip install --python "$CELL_VENV_PYTHON" --require-hashes --only-binary=:all: --no-deps -r tools/ci/build-requirements.txt
           uv pip install --python "$CELL_VENV_PYTHON" --no-deps --no-build-isolation -e .
           echo "CELL_VENV_PYTHON=$CELL_VENV_PYTHON" >> "$GITHUB_ENV"
           echo "$CELL_VENV_SCRIPTS" >> "$GITHUB_PATH"
@@ -210,14 +210,14 @@ jobs:
           version: "0.13.1"
       - name: Prepare sealed cell environment
         run: |
-          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project --only-binary=:all:
+          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project
           CELL_VENV_PYTHON="$PWD/.venv/bin/python"
           CELL_VENV_SCRIPTS="$PWD/.venv/bin"
           if [ -d .venv/Scripts ]; then
             CELL_VENV_PYTHON="$(cygpath -w "$PWD/.venv/Scripts/python.exe")"
             CELL_VENV_SCRIPTS="$(cygpath -w "$PWD/.venv/Scripts")"
           fi
-          uv pip install --python "$CELL_VENV_PYTHON" --require-hashes --no-deps -r tools/ci/build-requirements.txt
+          uv pip install --python "$CELL_VENV_PYTHON" --require-hashes --only-binary=:all: --no-deps -r tools/ci/build-requirements.txt
           uv pip install --python "$CELL_VENV_PYTHON" --no-deps --no-build-isolation -e .
           echo "CELL_VENV_PYTHON=$CELL_VENV_PYTHON" >> "$GITHUB_ENV"
           echo "$CELL_VENV_SCRIPTS" >> "$GITHUB_PATH"
@@ -257,14 +257,14 @@ jobs:
           version: "0.13.1"
       - name: Prepare sealed cell environment
         run: |
-          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project --only-binary=:all:
+          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project
           CELL_VENV_PYTHON="$PWD/.venv/bin/python"
           CELL_VENV_SCRIPTS="$PWD/.venv/bin"
           if [ -d .venv/Scripts ]; then
             CELL_VENV_PYTHON="$(cygpath -w "$PWD/.venv/Scripts/python.exe")"
             CELL_VENV_SCRIPTS="$(cygpath -w "$PWD/.venv/Scripts")"
           fi
-          uv pip install --python "$CELL_VENV_PYTHON" --require-hashes --no-deps -r tools/ci/build-requirements.txt
+          uv pip install --python "$CELL_VENV_PYTHON" --require-hashes --only-binary=:all: --no-deps -r tools/ci/build-requirements.txt
           uv pip install --python "$CELL_VENV_PYTHON" --no-deps --no-build-isolation -e .
           echo "CELL_VENV_PYTHON=$CELL_VENV_PYTHON" >> "$GITHUB_ENV"
           echo "$CELL_VENV_SCRIPTS" >> "$GITHUB_PATH"
@@ -349,14 +349,14 @@ jobs:
           version: "0.13.1"
       - name: Prepare sealed cell environment
         run: |
-          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project --only-binary=:all:
+          uv sync --locked --group quality --python "${{ steps.python.outputs.python-path }}" --no-install-project
           CELL_VENV_PYTHON="$PWD/.venv/bin/python"
           CELL_VENV_SCRIPTS="$PWD/.venv/bin"
           if [ -d .venv/Scripts ]; then
             CELL_VENV_PYTHON="$(cygpath -w "$PWD/.venv/Scripts/python.exe")"
             CELL_VENV_SCRIPTS="$(cygpath -w "$PWD/.venv/Scripts")"
           fi
-          uv pip install --python "$CELL_VENV_PYTHON" --require-hashes --no-deps -r tools/ci/build-requirements.txt
+          uv pip install --python "$CELL_VENV_PYTHON" --require-hashes --only-binary=:all: --no-deps -r tools/ci/build-requirements.txt
           uv pip install --python "$CELL_VENV_PYTHON" --no-deps --no-build-isolation -e .
           echo "CELL_VENV_PYTHON=$CELL_VENV_PYTHON" >> "$GITHUB_ENV"
           echo "$CELL_VENV_SCRIPTS" >> "$GITHUB_PATH"
