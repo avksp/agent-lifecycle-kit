@@ -102,7 +102,8 @@ class PublicationVersionTests(unittest.TestCase):
         self.assertFalse(feature["universalSpeedupPromised"])
         self.assertFalse(feature["runtimeDependenciesAdded"])
         self.assertEqual((feature["fullSamples"], feature["originalCasesPerSample"]), (6, 78))
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        # PR-0.2a moved the Windows 3.15 accounting Git steps verbatim from ci.yml to the full matrix.
+        workflow = (ROOT / ".github/workflows/matrix.yml").read_text(encoding="utf-8")
         start = workflow.index("      - name: Select verified accounting Git backend")
         end = workflow.index("      - name: Require Node projection", start)
         selection = workflow[start:end]
