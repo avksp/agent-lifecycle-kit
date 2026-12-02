@@ -21,6 +21,14 @@ REQUIRED_TEST_PACKAGES = (
     "tests",
     "tests/security",
 )
+QUALIFICATION_SCRIPT = "qualify_pr_evidence"
+FAST_CI_RUNNER_MARKER = "tools/ci/run_unittest.py --start tests --top . --pattern 'test*.py'"
+SECURITY_SUITE_MARKER = "-m unittest discover -s tests/security -t . -v"
+STATIC_QUALITY_MARKER = (
+    "tools/release/run_python_quality.py --policy policy/python-quality.json "
+    "--package-root src/agent_lifecycle --tests-root tests --test-top-level ."
+)
+PACKAGING_SMOKE_MARKER = "tests/package/run_packaging_smoke.py"
 
 
 def validate_ci_security(
@@ -62,18 +70,21 @@ def validate_ci_security(
     return {**body, "validationDigest": digest_value(body)}
 
 
+def _job_block(text: str, job: str) -> str:
+    """Return the whitespace-normalized body of one top-level workflow job."""
+
+    block = re.search(rf"(?ms)^  {re.escape(job)}:\n(.*?)(?=^  [\w-]+:\n|\Z)", text)
+    return " ".join(block.group(1).split()) if block else ""
+
+
 def _ci_discovery_blockers(text: str, relative: str) -> list[dict[str, str]]:
-    jobs = {}
-    for role in ("test", "foundation", "quality"):
-        block = re.search(rf"(?ms)^  {role}:\n(.*?)(?=^  [\w-]+:\n|\Z)", text)
-        jobs[role] = " ".join(block.group(1).split()) if block else ""
+    """Validate the full-matrix workflow: every family keeps its own discovery and no reuse proof."""
+
+    jobs = {role: _job_block(text, role) for role in ("test", "foundation", "quality")}
     markers = {
-        "test": "tools/ci/run_unittest.py --start tests --top . --pattern 'test*.py'",
+        "test": FAST_CI_RUNNER_MARKER,
         "foundation": "tools/ci/run_unittest.py --start tests --top . --pattern 'test_*.py'",
-        "quality": (
-            "tools/release/run_python_quality.py --policy policy/python-quality.json "
-            "--package-root src/agent_lifecycle --tests-root tests --test-top-level ."
-        ),
+        "quality": STATIC_QUALITY_MARKER,
     }
     blockers = [
         {"code": "canonical-test-top-level-missing", "path": relative, "job": role}
@@ -82,8 +93,33 @@ def _ci_discovery_blockers(text: str, relative: str) -> list[dict[str, str]]:
     ]
     if "--qualified-coverage" in jobs["quality"]:
         blockers.append({"code": "full-quality-uses-reuse-proof", "path": relative, "job": "quality"})
-    if "-m unittest discover -s tests/security -t . -v" not in jobs["test"]:
+    if SECURITY_SUITE_MARKER not in jobs["test"]:
         blockers.append({"code": "security-suite-not-directly-run", "path": relative, "job": "test"})
+    if QUALIFICATION_SCRIPT in text:
+        blockers.append({"code": "matrix-workflow-uses-qualification-script", "path": relative})
+    return blockers
+
+
+def _fast_ci_blockers(text: str, relative: str) -> list[dict[str, str]]:
+    """Validate the fast PR workflow: canonical discovery, static quality, smoke and no qualification."""
+
+    blockers: list[dict[str, str]] = []
+    runner = _job_block(text, "unit-and-security-fast")
+    if FAST_CI_RUNNER_MARKER not in runner:
+        blockers.append({"code": "canonical-test-top-level-missing", "path": relative, "job": "unit-and-security-fast"})
+    if SECURITY_SUITE_MARKER not in runner:
+        blockers.append({"code": "security-suite-not-directly-run", "path": relative, "job": "unit-and-security-fast"})
+    lint = _job_block(text, "lint-and-types")
+    if STATIC_QUALITY_MARKER not in lint:
+        blockers.append({"code": "canonical-test-top-level-missing", "path": relative, "job": "lint-and-types"})
+    if "validate_python_quality.py" not in lint:
+        blockers.append({"code": "quality-evidence-not-validated", "path": relative, "job": "lint-and-types"})
+    if "--qualified-coverage" in lint:
+        blockers.append({"code": "fast-quality-uses-reuse-proof", "path": relative, "job": "lint-and-types"})
+    if PACKAGING_SMOKE_MARKER not in _job_block(text, "wheel-build-smoke"):
+        blockers.append({"code": "packaging-smoke-missing", "path": relative, "job": "wheel-build-smoke"})
+    if QUALIFICATION_SCRIPT in text:
+        blockers.append({"code": "pr-workflow-uses-qualification-script", "path": relative})
     return blockers
 
 
@@ -144,8 +180,10 @@ def _validate_workflows(workflow_root: Path, repository_root: Path) -> dict[str,
             "python -m unittest discover" not in text or "-t ." not in text
         ):
             workflow_blockers.append({"code": "canonical-test-top-level-missing", "path": relative})
-        if path.name == "ci.yml":
+        if path.name == "matrix.yml":
             workflow_blockers.extend(_ci_discovery_blockers(text, relative))
+        if path.name == "ci.yml":
+            workflow_blockers.extend(_fast_ci_blockers(text, relative))
         if path.name == "codeql.yml":
             codeql_actions = ("github/codeql-action/init", "github/codeql-action/analyze")
             for action in codeql_actions:
