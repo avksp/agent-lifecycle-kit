@@ -33,6 +33,7 @@ from tools.live_hosts.json_cli_harness import (  # noqa: E402
     first_line,
     load_json,
     parse_json_objects,
+    require_model_override,
     run_command,
     run_command_capture,
     run_fixture_check as run_json_fixture_check,
@@ -88,6 +89,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
+    # F-1: fail closed on every accepted model override before any argv (even preflight) is built.
+    require_model_override(args.grok_model, label="--grok-model")
     budget_policy = BudgetPolicy(
         mode=args.budget_mode,
         budget_cap_usd=args.budget_cap_usd,
@@ -359,7 +362,7 @@ def _run_command(grok_bin: str, prompt: str, *, grok_model: str | None, model_se
         "--no-alt-screen",
     ]
     if model:
-        command.extend(["--model", model])
+        command.extend(["--model", require_model_override(model, label="--grok-model")])
     return command
 
 

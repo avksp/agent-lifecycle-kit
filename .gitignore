@@ -15,6 +15,7 @@ htmlcov/
 /.alk/
 /.claude/
 /dev/
+/events.jsonl
 /out/
 /plans/
 /release/

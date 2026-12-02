@@ -118,6 +118,90 @@ class ExternalCheckAdapterTests(unittest.TestCase):
         self.assertIn({"code": "external-check-source-drift"}, result["result"]["blockers"])
         self.assertFalse(result["audit"]["blockingEligible"])
 
+    def test_child_env_is_bounded_by_the_strict_allowlist_even_when_a_profile_allows_more(self) -> None:
+        # SEC-02: a profile may only narrow the strict external-command allowlist, never widen it.
+        profile = json.loads((FIXTURES / "json-check.v1.json").read_text(encoding="utf-8"))
+        profile["executable"] = sys.executable
+        profile["argv"] = [sys.executable, "-c", "pass"]
+        profile["environment"]["allow"] = ["PATH", "HOME", "LEAKED_SECRET_TOKEN"]
+        runner = Mock(
+            return_value={
+                "status": "PASS",
+                "processStarted": True,
+                "timedOut": False,
+                "outputLimitExceeded": False,
+                "cleanup": {"status": "PASS"},
+                "exitCode": 0,
+                "stdout": '{"status": "PASS", "findings": []}',
+                "stderr": "",
+            }
+        )
+        inherited = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "")}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profile.json"
+            path.write_text(json.dumps(profile), encoding="utf-8")
+            with patch.dict("os.environ", {**inherited, "LEAKED_SECRET_TOKEN": "leaked-" + "value"}, clear=True):
+                run_external_check(
+                    project_root=ROOT,
+                    profile_path=path,
+                    plan_digest="7" * 64,
+                    plan_lock_digest="8" * 64,
+                    operation_id="env-bounded-op",
+                    check_id="import-boundaries",
+                    process_runner=runner,
+                )
+
+        runner.assert_called_once()
+        self.assertEqual(runner.call_args.kwargs["env"], inherited)
+
+    def test_profile_listed_locale_xdg_and_non_ascii_proxy_names_stay_excluded(self) -> None:
+        # F-3: LC_/XDG_ are explicit allowlists and proxy names fold ASCII case only, so even a
+        # profile that lists LC_PROBE, XDG_SECRET or "HTTP\u017f_PROXY" cannot widen the child env.
+        profile = json.loads((FIXTURES / "json-check.v1.json").read_text(encoding="utf-8"))
+        profile["executable"] = sys.executable
+        profile["argv"] = [sys.executable, "-c", "pass"]
+        profile["environment"]["allow"] = ["PATH", "LC_PROBE", "XDG_SECRET", "HTTP\u017f_PROXY", "LC_ALL", "XDG_RUNTIME_DIR", "http_proxy"]
+        runner = Mock(
+            return_value={
+                "status": "PASS",
+                "processStarted": True,
+                "timedOut": False,
+                "outputLimitExceeded": False,
+                "cleanup": {"status": "PASS"},
+                "exitCode": 0,
+                "stdout": '{"status": "PASS", "findings": []}',
+                "stderr": "",
+            }
+        )
+        inherited = {
+            "PATH": os.environ.get("PATH", ""),
+            "LC_PROBE": "leaked-" + "value",
+            "XDG_SECRET": "leaked-" + "value",
+            "HTTP\u017f_PROXY": "http://evil:3128",
+            "LC_ALL": "C",
+            "XDG_RUNTIME_DIR": "/run/user/1000",
+            "http_proxy": "http://proxy:3128",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profile.json"
+            path.write_text(json.dumps(profile), encoding="utf-8")
+            with patch.dict("os.environ", inherited, clear=True):
+                run_external_check(
+                    project_root=ROOT,
+                    profile_path=path,
+                    plan_digest="7" * 64,
+                    plan_lock_digest="8" * 64,
+                    operation_id="env-allowlist-op",
+                    check_id="import-boundaries",
+                    process_runner=runner,
+                )
+
+        runner.assert_called_once()
+        self.assertEqual(
+            runner.call_args.kwargs["env"],
+            {"PATH": inherited["PATH"], "LC_ALL": "C", "XDG_RUNTIME_DIR": "/run/user/1000", "http_proxy": "http://proxy:3128"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

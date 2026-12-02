@@ -71,7 +71,9 @@ class QualifiedRouteRankingCliTests(unittest.TestCase):
                     result = self.call("--request", "request.json", *arguments)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(json.loads(result.stdout)["reasonCodes"], ["MANUAL_DEFAULT"])
-                    self.assertEqual(sorted(path.name for path in self.cwd.iterdir()), ["existing.json", "request.json"])
+                    self.assertEqual(
+                        sorted(path.name for path in self.cwd.iterdir()), ["existing.json", "request.json"]
+                    )
                     self.assertEqual(existing.read_bytes(), b"preserve existing output\n")
                     self.assertEqual((self.cwd / "request.json").read_bytes(), before)
 
@@ -160,7 +162,9 @@ class QualifiedRouteRankingCliTests(unittest.TestCase):
                 self.assertEqual((self.cwd / "request.json").read_bytes(), before)
                 self.assertNotIn(b"UNIT_ONLY-private", result.stdout + result.stderr)
 
-    def test_t14_suggestion_stays_data_and_t15_missing_real_evidence_refuses(self) -> None:
+    def test_t14_malicious_provider_model_is_refused_fail_closed(self) -> None:
+        # A providerModel that fails MODEL_ID_RE is refused fail-closed (ARG-01): the request
+        # never reaches ranking, so the payload stays inert data and is never echoed back.
         request = build_unit_request(observed=datetime.now(UTC))
         request["candidates"][0]["hostProfile"]["bindings"]["standard-code"]["providerModel"] = (
             "$(touch SHOULD_NOT_EXIST); secret-suggestion"
@@ -168,11 +172,18 @@ class QualifiedRouteRankingCliTests(unittest.TestCase):
         self.write_request(request)
         before = (self.cwd / "request.json").read_bytes()
         result = self.call("--request", "request.json")
-        self.assertEqual(result.returncode, 0)
-        self.assertEqual(json.loads(result.stdout)["status"], "NO_RECOMMENDATION")
-        self.assertNotIn(b"secret-suggestion", result.stdout)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        error = json.loads(result.stdout)
+        self.assertEqual(error["schemaVersion"], "agent-lifecycle-error.v1")
+        self.assertEqual(error["code"], "invalid-model-id")
+        self.assertNotIn(b"secret-suggestion", result.stdout + result.stderr)
+        self.assertNotIn(b"SHOULD_NOT_EXIST", result.stdout + result.stderr)
         self.assertFalse((self.cwd / "SHOULD_NOT_EXIST").exists())
         self.assertEqual((self.cwd / "request.json").read_bytes(), before)
+        self.assertEqual(sorted(path.name for path in self.cwd.iterdir()), ["request.json"])
+
+    def test_t15_missing_real_evidence_refuses(self) -> None:
+        request = build_unit_request(observed=datetime.now(UTC))
         request["candidates"] = []
         request["trustedReceiptDigests"] = []
         self.write_request(request)

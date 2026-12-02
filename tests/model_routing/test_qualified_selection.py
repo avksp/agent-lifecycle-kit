@@ -669,9 +669,12 @@ class QualifiedSelectionTests(unittest.TestCase):
         )
         refresh_unit_receipts(request, bindings=True)
         with patch("subprocess.Popen", side_effect=AssertionError("launch")):
-            result = rank_qualified_routes(request, now=NOW)
-        self.assertEqual(result["status"], "RECOMMENDED")
-        self.assertNotIn("forbidden", str(result))
+            # ARG-01: a providerModel that is not a safe argv element fails closed at profile
+            # validation instead of being ranked in redacted form, and still never reaches a command.
+            with self.assertRaises(LifecycleError) as raised:
+                rank_qualified_routes(request, now=NOW)
+        self.assertEqual(raised.exception.code, "invalid-model-id")
+        self.assertNotIn("forbidden", str(raised.exception))
 
     def test_t15_observed_partial_real_subtotal_cannot_be_total(self) -> None:
         # Observed work/release-2-44-1/PUBLISHED-VERIFIED.json accounting:

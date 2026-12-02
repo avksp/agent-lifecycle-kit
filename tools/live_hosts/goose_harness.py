@@ -33,6 +33,7 @@ from tools.live_hosts.json_cli_harness import (  # noqa: E402
     first_line,
     load_json,
     parse_json_objects,
+    require_model_override,
     run_command,
     run_command_capture,
     run_fixture_check as run_json_fixture_check,
@@ -92,6 +93,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
+    # F-1: fail closed on every accepted model override before any argv (even preflight) is built.
+    require_model_override(args.goose_provider, label="--goose-provider")
+    require_model_override(args.goose_model, label="--goose-model")
     budget_policy = BudgetPolicy(
         mode=args.budget_mode,
         budget_cap_usd=args.budget_cap_usd,
@@ -363,9 +367,9 @@ def _run_command(goose_bin: str, prompt: str, *, goose_provider: str | None, goo
     if goose_no_profile:
         command.append("--no-profile")
     if provider:
-        command.extend(["--provider", provider])
+        command.extend(["--provider", require_model_override(provider, label="--goose-provider")])
     if model:
-        command.extend(["--model", model])
+        command.extend(["--model", require_model_override(model, label="--goose-model")])
     command.extend(["--text", prompt])
     return command
 

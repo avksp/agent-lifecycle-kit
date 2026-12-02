@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,6 +15,7 @@ from agent_lifecycle.adapter_sessions.worktree_identity import capture_git_workt
 from agent_lifecycle.audit.external_checks import audit_external_check_result
 from agent_lifecycle.changesets.git_io import run_bounded_command
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_json_object
+from agent_lifecycle.contracts.env_allowlist import external_command_env
 from agent_lifecycle.contracts.external_check_schemas import (
     MAX_ARG_BYTES,
     MAX_OUTPUT_BYTES,
@@ -96,9 +96,10 @@ def run_external_check(
         environment_allow=list(profile["environment"]["allow"]),
     )
     started_at = _now()
+    # The strict allowlist bounds what a profile may hand to the tool: profiles narrow it, never widen it.
     env, _env_receipt = resolve_launch_env(
         {"env": profile["environment"]},
-        process_env=dict(os.environ),
+        process_env=external_command_env(),
     )
     executable = _resolve_executable(profile["executable"], env)
     if config_blocker is not None:
