@@ -1,0 +1,500 @@
+from __future__ import annotations
+
+import io
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta
+from email.message import Message
+from itertools import pairwise
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+from tools.release import verify_release_checks as vrc
+
+TAG = "v1.2.3"
+REPOSITORY = "octo-org/octo-repo"
+SHA = "1" * 40
+OTHER_SHA = "b" * 40
+OUTER_TAG = "c" * 40
+INNER_TAG = "d" * 40
+REQUIRED = ["lint-and-types", "unit-and-security-fast", "wheel-build-smoke", "macos-latest / smoke", "CodeQL / Python"]
+REF = f"/repos/{REPOSITORY}/git/ref/tags/{TAG}"
+OUTER = f"/repos/{REPOSITORY}/git/tags/{OUTER_TAG}"
+INNER = f"/repos/{REPOSITORY}/git/tags/{INNER_TAG}"
+CHECKS = f"/repos/{REPOSITORY}/commits/{SHA}/check-runs"
+# filter=all: the default ``latest`` would hide an older failed attempt behind a newer re-run.
+FIRST_PAGE = f"{CHECKS}?per_page=100&filter=all"
+SECOND_PAGE = f"{CHECKS}?per_page=100&filter=all&page=2"
+
+
+class Router:
+    """Stand-in for the module opener: ``open`` answers each request from a canned route, as urlopen would."""
+
+    def __init__(self, routes: dict[str, Any], links: dict[str, str] | None = None) -> None:
+        self.routes = routes
+        self.links = links or {}
+        self.requests: list[tuple[str, dict[str, str], int]] = []
+
+    def open(self, request: urllib.request.Request, timeout: int) -> _Response:
+        path = request.full_url.removeprefix(vrc.API)
+        self.requests.append((path, dict(request.header_items()), timeout))
+        route = self.routes[path]
+        if isinstance(route, Exception):
+            raise route
+        headers = Message()
+        if path in self.links:
+            headers["Link"] = self.links[path]
+        raw = route if isinstance(route, bytes) else json.dumps(route).encode("utf-8")
+        return _Response(raw, headers)
+
+    @property
+    def paths(self) -> list[str]:
+        return [path for path, _headers, _timeout in self.requests]
+
+
+class _Response:
+    def __init__(self, raw: bytes, headers: Message) -> None:
+        self.raw = raw
+        self.headers = headers
+
+    def read(self, size: int = -1) -> bytes:
+        return self.raw[:size]
+
+    def __enter__(self) -> _Response:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+
+def _run(
+    name: str, identifier: int, sha: str = SHA, status: str = "completed", conclusion: str | None = "success"
+) -> dict[str, Any]:
+    return {
+        "id": identifier,
+        "name": name,
+        "head_sha": sha,
+        "status": status,
+        "conclusion": conclusion,
+        "started_at": "2026-12-01T10:00:00Z",
+        "completed_at": "2026-12-01T10:05:00Z" if status == "completed" else None,
+        "html_url": f"https://github.com/{REPOSITORY}/runs/{identifier}",
+        "app": {"slug": "github-actions"},
+        "check_suite": {"id": 7},
+    }
+
+
+def _page(*runs: dict[str, Any], total: int | None = None) -> dict[str, Any]:
+    return {"total_count": len(runs) if total is None else total, "check_runs": list(runs)}
+
+
+def _ref(sha: str = SHA, kind: str = "commit") -> dict[str, Any]:
+    return {"ref": f"refs/tags/{TAG}", "object": {"sha": sha, "type": kind}}
+
+
+def _tag_object(sha: str, kind: str) -> dict[str, Any]:
+    return {"tag": TAG, "object": {"sha": sha, "type": kind}}
+
+
+def _passing(first: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Routes for a lightweight tag whose commit carries every required check, optionally overriding the first."""
+    runs = [first or _run(REQUIRED[0], 1), *[_run(name, number) for number, name in enumerate(REQUIRED[1:], 2)]]
+    return {REF: _ref(), FIRST_PAGE: _page(*runs)}
+
+
+def _http_error(path: str, code: int, message: str) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(f"{vrc.API}{path}", code, message, Message(), None)
+
+
+class VerifyReleaseChecksTests(unittest.TestCase):
+    def setUp(self) -> None:
+        environment = patch.dict(os.environ, {"GH_TOKEN": "g" * 24})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def _verify(self, routes: dict[str, Any], links: dict[str, str] | None = None, **overrides: Any) -> dict[str, Any]:
+        self.router = Router(routes, links)
+        with patch.object(vrc, "_OPENER", self.router):
+            return vrc.verify(tag=TAG, repository=REPOSITORY, required=REQUIRED, **overrides)
+
+    def _refused(
+        self,
+        routes: dict[str, Any],
+        error: type[vrc.ReleaseCheckError],
+        code: str,
+        links: dict[str, str] | None = None,
+        **overrides: Any,
+    ) -> vrc.ReleaseCheckError:
+        self.router = Router(routes, links)
+        with patch.object(vrc, "_OPENER", self.router), self.assertRaises(error) as caught:
+            vrc.verify(tag=TAG, repository=REPOSITORY, required=REQUIRED, **overrides)
+        refusal = caught.exception
+        self.assertEqual(refusal.code, code)
+        self.assertTrue(refusal.next_action)
+        return refusal
+
+    def _main(self, directory: Path, routes: dict[str, Any], *extra: str, required: list[str] | None = None) -> int:
+        output = directory / "github-output"
+        argv = ["verify_release_checks.py", "--tag", TAG, "--repository", REPOSITORY]
+        for value in [",".join(REQUIRED)] if required is None else required:
+            argv += ["--required", value]
+        argv += extra
+        with (
+            patch.object(sys, "argv", argv),
+            patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}),
+            patch.object(vrc, "_OPENER", Router(routes)),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            code = vrc.main()
+        self.step_output = output.read_text(encoding="utf-8") if output.exists() else ""
+        return code
+
+    def test_every_required_check_succeeded(self) -> None:
+        proof = self._verify(_passing())
+
+        self.assertIs(proof["verified"], True)
+        self.assertEqual(proof["schemaVersion"], "alk-release-checks-proof.v1")
+        self.assertEqual(
+            (proof["tag"], proof["repository"], proof["sha"], proof["required"]), (TAG, REPOSITORY, SHA, REQUIRED)
+        )
+        self.assertEqual([run["name"] for run in proof["checkRuns"]], REQUIRED)
+        self.assertEqual(set(proof["checkRuns"][0]), set(vrc.CHECK_RUN_FIELDS))
+        self.assertEqual(datetime.fromisoformat(proof["generatedAt"]).utcoffset(), timedelta(0))
+        self.assertEqual(self.router.paths, [REF, FIRST_PAGE])
+        self.assertEqual(self.router.requests[0][1]["Authorization"], "Bearer " + "g" * 24)
+        self.assertEqual(self.router.requests[0][1]["Accept"], "application/vnd.github+json")
+        self.assertEqual(self.router.requests[0][2], vrc.TIMEOUT_SECONDS)
+
+    def test_provider_bounds_are_pinned(self) -> None:
+        self.assertEqual(vrc.API, "https://api.github.com")
+        self.assertEqual((vrc.MAX_TAG_HOPS, vrc.MAX_PAGES, vrc.PER_PAGE), (3, 10, 100))
+        self.assertEqual(vrc.MAX_RESPONSE_BYTES, 2 * 1024 * 1024)
+        self.assertGreater(vrc.TIMEOUT_SECONDS, 0)
+        # The API base is fixed: the CLI offers no override.
+        with (
+            patch.object(sys, "argv", ["verify_release_checks.py", "--help"]),
+            redirect_stdout(io.StringIO()) as help_text,
+            self.assertRaises(SystemExit) as stopped,
+        ):
+            vrc.main()
+        self.assertEqual(stopped.exception.code, 0)
+        self.assertNotIn("base", help_text.getvalue())
+        for option in ("--tag", "--repository", "--required", "--source-sha", "--out"):
+            self.assertIn(option, help_text.getvalue())
+
+    def test_opener_refuses_to_build_redirect_requests(self) -> None:
+        # urllib would forward every header, the credential included, to whatever a 3xx points at.
+        handlers = [
+            handler for handler in vrc._OPENER.handlers if isinstance(handler, urllib.request.HTTPRedirectHandler)
+        ]
+        self.assertEqual([type(handler) for handler in handlers], [vrc._NoRedirect])
+        request = urllib.request.Request(f"{vrc.API}{REF}")
+        self.assertIsNone(handlers[0].redirect_request(request, None, 302, "Found", {}, "https://evil.example/steal"))
+
+    def test_missing_check_is_refused(self) -> None:
+        routes = _passing()
+        routes[FIRST_PAGE] = _page(*[_run(name, number) for number, name in enumerate(REQUIRED[:-1], 1)])
+
+        refusal = self._refused(routes, vrc.CheckRunError, "missing-check")
+
+        self.assertIn("CodeQL / Python", str(refusal))
+        self.assertEqual(
+            (refusal.proof["verified"], refusal.proof["sha"], len(refusal.proof["checkRuns"])), (False, SHA, 4)
+        )
+
+    def test_unsuccessful_check_is_refused(self) -> None:
+        for conclusion in ("failure", "cancelled", "neutral", "skipped", "timed_out", "action_required"):
+            with self.subTest(conclusion=conclusion):
+                self._refused(_passing(_run(REQUIRED[0], 1, conclusion=conclusion)), vrc.CheckRunError, "failed-check")
+        for status in ("queued", "in_progress", "waiting", "pending", "requested"):
+            with self.subTest(status=status):
+                routes = _passing(_run(REQUIRED[0], 1, status=status, conclusion=None))
+                self._refused(routes, vrc.CheckRunError, "pending-check")
+
+    def test_duplicate_check_runs_pass_only_when_all_succeeded(self) -> None:
+        runs = [_run(name, number) for number, name in enumerate(REQUIRED, 1)]
+
+        self.assertEqual(
+            len(self._verify(_passing() | {FIRST_PAGE: _page(*runs, _run(REQUIRED[0], 9))})["checkRuns"]),
+            len(REQUIRED) + 1,
+        )
+        refused = _passing() | {FIRST_PAGE: _page(*runs, _run(REQUIRED[0], 9, conclusion="failure"))}
+        self._refused(refused, vrc.CheckRunError, "failed-check")
+
+    def test_older_failed_attempt_cannot_hide_behind_a_newer_rerun(self) -> None:
+        # GitHub's default ``latest`` filter would show only the newer success; filter=all lists every attempt.
+        older = _run(REQUIRED[0], 9, conclusion="failure")
+        older.update(started_at="2026-11-30T10:00:00Z", completed_at="2026-11-30T10:05:00Z")
+        newer = _run(REQUIRED[0], 1)
+        rest = [_run(name, number) for number, name in enumerate(REQUIRED[1:], 2)]
+        for attempts in ((older, newer), (newer, older)):
+            with self.subTest(attempts=[run["id"] for run in attempts]):
+                refusal = self._refused(
+                    _passing() | {FIRST_PAGE: _page(*attempts, *rest)}, vrc.CheckRunError, "failed-check"
+                )
+                self.assertIn("failure", str(refusal))
+                self.assertEqual(self.router.paths, [REF, FIRST_PAGE])
+
+    def test_check_run_for_another_commit_is_refused(self) -> None:
+        refusal = self._refused(_passing(_run(REQUIRED[0], 1, sha=OTHER_SHA)), vrc.CheckRunError, "stale-check-run")
+
+        self.assertIn(OTHER_SHA, str(refusal))
+
+    def test_annotated_tag_is_dereferenced_to_its_commit(self) -> None:
+        chain = {
+            REF: _ref(OUTER_TAG, "tag"),
+            OUTER: _tag_object(INNER_TAG, "tag"),
+            INNER: _tag_object(SHA, "commit"),
+            FIRST_PAGE: _passing()[FIRST_PAGE],
+        }
+
+        self.assertEqual(self._verify(chain)["sha"], SHA)
+
+        self.assertEqual(self.router.paths, [REF, OUTER, INNER, FIRST_PAGE])
+        deepest = "e" * 40
+        three_hops = {
+            REF: _ref(OUTER_TAG, "tag"),
+            OUTER: _tag_object(INNER_TAG, "tag"),
+            INNER: _tag_object(deepest, "tag"),
+            f"/repos/{REPOSITORY}/git/tags/{deepest}": _tag_object(SHA, "commit"),
+            FIRST_PAGE: _passing()[FIRST_PAGE],
+        }
+        self.assertEqual(self._verify(three_hops)["verified"], True)
+        self.assertEqual(len(self.router.paths), 5)
+
+    def test_annotated_tag_chain_longer_than_three_hops_is_refused(self) -> None:
+        loop = {
+            REF: _ref(OUTER_TAG, "tag"),
+            OUTER: _tag_object(INNER_TAG, "tag"),
+            INNER: _tag_object(OUTER_TAG, "tag"),
+            FIRST_PAGE: _passing()[FIRST_PAGE],
+        }
+
+        refusal = self._refused(loop, vrc.TagResolutionError, "tag-chain-too-deep")
+
+        self.assertIsNone(refusal.proof["sha"])
+        # The loop is cut after exactly three dereferences; the listing is never requested.
+        self.assertEqual(self.router.paths, [REF, OUTER, INNER, OUTER])
+        fourth = f"/repos/{REPOSITORY}/git/tags/{'e' * 40}"
+        fifth = f"/repos/{REPOSITORY}/git/tags/{'f' * 40}"
+        four_hops = {
+            REF: _ref(OUTER_TAG, "tag"),
+            OUTER: _tag_object(INNER_TAG, "tag"),
+            INNER: _tag_object("e" * 40, "tag"),
+            fourth: _tag_object("f" * 40, "tag"),
+            fifth: _tag_object(SHA, "commit"),
+            FIRST_PAGE: _passing()[FIRST_PAGE],
+        }
+        self._refused(four_hops, vrc.TagResolutionError, "tag-chain-too-deep")
+        self.assertEqual(self.router.paths, [REF, OUTER, INNER, fourth])
+
+    def test_source_sha_mismatch_is_refused_before_listing_checks(self) -> None:
+        refusal = self._refused(_passing(), vrc.TagResolutionError, "source-mismatch", source_sha=OTHER_SHA)
+
+        self.assertIn(OTHER_SHA, str(refusal))
+        self.assertEqual(self.router.paths, [REF])
+        self.assertIs(self._verify(_passing(), source_sha=SHA)["verified"], True)
+
+    def test_pagination_follows_next_links_within_the_listing(self) -> None:
+        runs = [_run(name, number) for number, name in enumerate(REQUIRED, 1)]
+        routes = {
+            REF: _ref(),
+            FIRST_PAGE: _page(*runs[:2], total=len(runs)),
+            SECOND_PAGE: _page(*runs[2:], total=len(runs)),
+        }
+        links = {FIRST_PAGE: f'<{vrc.API}{SECOND_PAGE}>; rel="next", <{vrc.API}{SECOND_PAGE}>; rel="last"'}
+
+        proof = self._verify(routes, links)
+
+        self.assertEqual(len(proof["checkRuns"]), len(REQUIRED))
+        self.assertEqual(self.router.paths, [REF, FIRST_PAGE, SECOND_PAGE])
+        self._refused(
+            routes,
+            vrc.ProviderUnavailable,
+            "unexpected-next-page",
+            {FIRST_PAGE: f'<https://evil.example{SECOND_PAGE}>; rel="next"'},
+        )
+        self.assertEqual(self.router.paths, [REF, FIRST_PAGE])
+        self._refused(routes, vrc.ProviderUnavailable, "inconsistent-listing")
+        # An endless listing (the last page links back to the second) stops after exactly ten pages.
+        pages = [FIRST_PAGE, *[f"{CHECKS}?per_page=100&page={number}" for number in range(2, 13)]]
+        endless = {REF: _ref(), **{path: _page(total=0) for path in pages}}
+        links = {path: f'<{vrc.API}{following}>; rel="next"' for path, following in pairwise([*pages, pages[1]])}
+        self._refused(endless, vrc.ProviderUnavailable, "too-many-pages", links)
+        self.assertEqual(len(self.router.paths), 11)
+
+    def test_listing_must_report_exactly_as_many_unique_runs_as_its_total(self) -> None:
+        runs = [_run(name, number) for number, name in enumerate(REQUIRED, 1)]
+        links = {FIRST_PAGE: f'<{vrc.API}{SECOND_PAGE}>; rel="next"'}
+        # total_count 4 with 5 rows, and each direction of disagreement, contradict the listing.
+        for page in (
+            _page(*runs[:4], _run("deploy / docs", 99), total=4),
+            _page(*runs, total=4),
+            _page(*runs, total=6),
+        ):
+            with self.subTest(total=page["total_count"], rows=len(page["check_runs"])):
+                self._refused(_passing() | {FIRST_PAGE: page}, vrc.ProviderUnavailable, "inconsistent-listing")
+        # A repeated id pads the row count but collapses to one run, so the total no longer matches.
+        padded = {REF: _ref(), FIRST_PAGE: _page(*runs[:3], total=6), SECOND_PAGE: _page(*runs[3:], runs[4], total=6)}
+        self._refused(padded, vrc.ProviderUnavailable, "inconsistent-listing", links)
+        self.assertEqual(self.router.paths, [REF, FIRST_PAGE, SECOND_PAGE])
+        # The same run on two pages is one run when the unique count still matches...
+        repeated = {
+            REF: _ref(),
+            FIRST_PAGE: _page(*runs[:3], total=len(runs)),
+            SECOND_PAGE: _page(runs[2], *runs[3:], total=len(runs)),
+        }
+        self.assertEqual([run["id"] for run in self._verify(repeated, links)["checkRuns"]], [run["id"] for run in runs])
+        # ...unless the repeated id comes back as a different run.
+        changed = {
+            **repeated,
+            SECOND_PAGE: _page(_run(REQUIRED[2], 3, conclusion="failure"), *runs[3:], total=len(runs)),
+        }
+        self._refused(changed, vrc.ProviderUnavailable, "malformed", links)
+
+    def test_next_link_is_found_whatever_the_parameter_order_or_quoting(self) -> None:
+        runs = [_run(name, number) for number, name in enumerate(REQUIRED, 1)]
+        routes = {
+            REF: _ref(),
+            FIRST_PAGE: _page(*runs[:2], total=len(runs)),
+            SECOND_PAGE: _page(*runs[2:], total=len(runs)),
+        }
+        page, last = f"{vrc.API}{SECOND_PAGE}", f"{vrc.API}{CHECKS}?per_page=100&filter=all&page=6"
+        for link in (
+            f'<{page}>; rel="next"',  # the form GitHub sends
+            f"<{page}>; rel=next",
+            f"<{page}>;rel=next;",
+            f'<{page}>; results_per_page="100"; rel="next"',
+            f'<{page}>; rel=next; title="a, b; c"',
+            f'<{last}>; rel="last", <{page}>; rel=next',
+            f'<{page}>; REL="Next"',
+        ):
+            with self.subTest(link=link):
+                self.assertEqual(len(self._verify(routes, {FIRST_PAGE: link})["checkRuns"]), len(REQUIRED))
+                self.assertEqual(self.router.paths, [REF, FIRST_PAGE, SECOND_PAGE])
+        for link, code in (
+            (f"<{page}>; rel=next, <{page}>; rel=next", "unexpected-next-page"),
+            (f"<https://evil.example{SECOND_PAGE}>; rel=next", "unexpected-next-page"),
+            (f'<{last}>; rel="last"', "inconsistent-listing"),  # no next page: the count then falls short
+        ):
+            with self.subTest(link=link):
+                self._refused(routes, vrc.ProviderUnavailable, code, {FIRST_PAGE: link})
+
+    def test_non_json_and_oversized_responses_are_refused(self) -> None:
+        for body, code in (
+            (b"<html>not json</html>", "non-json"),
+            (b" " * (2 * 1024 * 1024 + 1), "oversized"),
+            ({"total_count": "5", "check_runs": []}, "malformed"),
+            ({"total_count": 1, "check_runs": [{"id": 1, "name": "lint-and-types"}]}, "malformed"),
+        ):
+            with self.subTest(code=code):
+                self._refused(_passing() | {FIRST_PAGE: body}, vrc.ProviderUnavailable, code)
+
+    def test_missing_tag_and_http_errors_are_refused(self) -> None:
+        self._refused({REF: _http_error(REF, 404, "Not Found")}, vrc.TagResolutionError, "tag-missing")
+        self._refused({REF: _http_error(REF, 403, "Forbidden")}, vrc.ProviderUnavailable, "http-403")
+        self._refused({REF: OSError("connection reset")}, vrc.ProviderUnavailable, "transport")
+        self._refused(
+            {REF: _ref(OUTER_TAG, "tag"), OUTER: _http_error(OUTER, 404, "Not Found")},
+            vrc.TagResolutionError,
+            "tag-missing",
+        )
+
+    def test_invalid_inputs_and_missing_credential_make_no_request(self) -> None:
+        router = Router(_passing())
+        with patch.object(vrc, "_OPENER", router):
+            for tag, repository, required in (
+                ("1.2.3", REPOSITORY, REQUIRED),
+                (TAG, "octo-org", REQUIRED),
+                (TAG, REPOSITORY, ["a", "a"]),
+                (TAG, REPOSITORY, []),
+            ):
+                with (
+                    self.subTest(tag=tag, repository=repository, required=required),
+                    self.assertRaises(vrc.ReleaseCheckError) as caught,
+                ):
+                    vrc.verify(tag=tag, repository=repository, required=required)
+                self.assertEqual(caught.exception.code, "invalid-input")
+                self.assertIsNone(caught.exception.proof)
+            with patch.dict(os.environ):
+                os.environ.pop("GH_TOKEN", None)
+                with self.assertRaises(vrc.ReleaseCheckError) as caught:
+                    vrc.verify(tag=TAG, repository=REPOSITORY, required=REQUIRED)
+        self.assertEqual(caught.exception.code, "credential-missing")
+        self.assertEqual(router.requests, [])
+
+    def test_cli_writes_private_evidence_and_the_step_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence = Path(tmp) / "work" / "proof.json"
+            self.assertEqual(self._main(Path(tmp), _passing(), "--out", str(evidence), "--source-sha", SHA), 0)
+            self.assertEqual(stat.S_IMODE(evidence.stat().st_mode), 0o600)
+            proof = json.loads(evidence.read_text(encoding="utf-8"))
+            with self.assertRaises(FileExistsError), redirect_stderr(io.StringIO()):
+                self._main(Path(tmp), _passing(), "--out", str(evidence))
+        self.assertIs(proof["verified"], True)
+        self.assertEqual(proof["sha"], SHA)
+        self.assertEqual(len(proof["checkRuns"]), len(REQUIRED))
+        self.assertEqual(self.step_output, f"verified_sha={SHA}\n")
+
+    def test_cli_refuses_a_tag_that_moved_off_the_release_commit_before_listing_checks(self) -> None:
+        # main-proof passes the release event's GITHUB_SHA, so a re-pointed tag is never proven.
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence = Path(tmp) / "proof.json"
+            code = self._main(Path(tmp), _passing(), "--source-sha", OTHER_SHA, "--out", str(evidence))
+            proof = json.loads(evidence.read_text(encoding="utf-8"))
+        self.assertEqual(code, 1)
+        self.assertEqual((proof["verified"], proof["sha"], proof["checkRuns"]), (False, SHA, []))
+        self.assertEqual(proof["error"]["code"], "source-mismatch")
+        self.assertEqual(self.step_output, "")
+
+    def test_cli_takes_repeated_required_options_so_a_name_may_contain_a_comma(self) -> None:
+        comma_name = "build (linux, macos)"
+        routes = {REF: _ref(), FIRST_PAGE: _page(_run(REQUIRED[0], 1), _run(comma_name, 2))}
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            evidence, lone = directory / "repeated.json", directory / "lone.json"
+            # Repeated options each name one check as written.
+            self.assertEqual(
+                self._main(directory, routes, "--out", str(evidence), required=[REQUIRED[0], comma_name]), 0
+            )
+            self.assertEqual(json.loads(evidence.read_text(encoding="utf-8"))["required"], [REQUIRED[0], comma_name])
+            self.assertEqual(self.step_output, f"verified_sha={SHA}\n")
+            # A lone value keeps the comma-separated form, so it cannot carry that name.
+            self.assertEqual(
+                self._main(directory, routes, "--out", str(lone), required=[f"{REQUIRED[0]},{comma_name}"]), 1
+            )
+            self.assertEqual(json.loads(lone.read_text(encoding="utf-8"))["error"]["code"], "missing-check")
+
+    def test_cli_refusal_writes_unverified_evidence_and_no_step_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence = Path(tmp) / "proof.json"
+            failing = _passing(_run(REQUIRED[0], 1, conclusion="failure"))
+            self.assertEqual(self._main(Path(tmp), failing, "--out", str(evidence)), 1)
+            self.assertEqual(stat.S_IMODE(evidence.stat().st_mode), 0o600)
+            proof = json.loads(evidence.read_text(encoding="utf-8"))
+            # A lone empty value is an empty list: refused before any request, so no evidence is written.
+            self.assertEqual(self._main(Path(tmp), failing, "--out", str(Path(tmp) / "never.json"), required=[""]), 1)
+            self.assertFalse((Path(tmp) / "never.json").exists())
+        self.assertIs(proof["verified"], False)
+        self.assertEqual((proof["error"]["code"], proof["sha"]), ("failed-check", SHA))
+        self.assertTrue(proof["error"]["nextAction"])
+        self.assertEqual(self.step_output, "")
+
+    def test_cli_recheck_without_evidence_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            self.assertEqual(self._main(directory, _passing(), "--source-sha", SHA), 0)
+            self.assertEqual(sorted(path.name for path in directory.iterdir()), ["github-output"])
+
+
+if __name__ == "__main__":
+    unittest.main()
