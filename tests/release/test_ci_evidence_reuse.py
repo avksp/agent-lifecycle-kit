@@ -1,3 +1,8 @@
+"""The PR qualification graph was removed from ci.yml by PR-0.2a.
+tests/release/fixtures/ci-qualification-graph-2.53.yml preserves that historical graph byte-exactly,
+so tools/ci/qualify_pr_evidence.py stays fully tested until PR-0.2b deletes it.
+"""
+
 from __future__ import annotations
 
 import copy
@@ -24,6 +29,10 @@ from tests.package import run_packaging_smoke as packaging_smoke
 from tools.ci import qualify_pr_evidence as ci
 
 ROOT = Path(__file__).resolve().parents[2]
+# Byte-exact `git show 6d73bd5b:.github/workflows/ci.yml`: the last workflow that still declared the graph.
+FROZEN_WORKFLOW = "tests/release/fixtures/ci-qualification-graph-2.53.yml"
+FROZEN_WORKFLOW_SHA256 = "b1856264df39bb716b6142d5b1a827d40509a423c3fb10b25e8b315e5e824ce8"
+_READ_TEXT = Path.read_text
 NOW = datetime(2026, 10, 12, 12, tzinfo=UTC)
 STARTED = "2026-10-12T11:00:00Z"
 UPLOADED = "2026-10-12T11:01:00Z"
@@ -72,6 +81,16 @@ def zipped(members: list[tuple[str | zipfile.ZipInfo, bytes]]) -> bytes:
         for name, content in members:
             archive.writestr(name, content)
     return target.getvalue()
+
+
+def _frozen_workflow_text(path: Path, *args, **kwargs) -> str:
+    """Serve the frozen PR qualification graph wherever the live ci.yml is read."""
+
+    # ci.WORKFLOW stays untouched: the script also uses it as the provider identity of the
+    # workflow (run path, workflow ref), so only the checkout read is redirected to the fixture.
+    if path == ROOT / ci.WORKFLOW:
+        path = ROOT / FROZEN_WORKFLOW
+    return _READ_TEXT(path, *args, **kwargs)
 
 
 def provider_step(name: str, number: int) -> dict:
@@ -246,13 +265,13 @@ class ProviderFixture:
         raw = zipped(list(members.items()))
         identifier = 2000 + number
         artifact = provider_artifact(
-                ci.artifact_name("pr-ci", PR["run"], PR["attempt"], key),
-                identifier,
-                raw,
-                PR,
-                HEAD,
-                job["id"],
-            )
+            ci.artifact_name("pr-ci", PR["run"], PR["attempt"], key),
+            identifier,
+            raw,
+            PR,
+            HEAD,
+            job["id"],
+        )
         bind_artifact_origin(job, ci.CELL_UPLOAD, artifact)
         self.artifacts.append(artifact)
         self.archives[str(identifier)] = raw
@@ -428,13 +447,13 @@ class CurrentFixture(ProviderFixture):
             self.current_jobs.append(job)
             raw = zipped([("fresh.json", b"{}")])
             artifact = provider_artifact(
-                    ci.artifact_name("main-full", MAIN["run"], MAIN["attempt"], key),
-                    10000 + number,
-                    raw,
-                    MAIN,
-                    MAIN["sha"],
-                    job["id"],
-                )
+                ci.artifact_name("main-full", MAIN["run"], MAIN["attempt"], key),
+                10000 + number,
+                raw,
+                MAIN,
+                MAIN["sha"],
+                job["id"],
+            )
             bind_artifact_origin(job, ci.CELL_UPLOAD, artifact)
             self.current_artifacts.append(artifact)
         for name, identifier, steps in (
@@ -455,8 +474,8 @@ class CurrentFixture(ProviderFixture):
             self.current_jobs.append(provider_job(name, identifier, steps, MAIN, MAIN["sha"]))
         raw = zipped([("main-package-build.json", b"{}"), ("main-packaging-smoke.json", b"{}")])
         artifact = provider_artifact(
-                ci.artifact_name("main-checks", MAIN["run"], MAIN["attempt"]), 12002, raw, MAIN, MAIN["sha"], 12001
-            )
+            ci.artifact_name("main-checks", MAIN["run"], MAIN["attempt"]), 12002, raw, MAIN, MAIN["sha"], 12001
+        )
         checks = next(job for job in self.current_jobs if job["name"] == ci.MAIN_CHECKS_JOB)
         bind_artifact_origin(checks, ci.MAIN_CHECKS_UPLOAD, artifact)
         self.current_artifacts.append(artifact)
@@ -468,8 +487,13 @@ def fixture_index(evidence: dict, *, mixed: bool = False) -> dict:
     cells = evidence["cells"]
     if not mixed:
         cells = {key: {k: v for k, v in row.items() if k != "producerAttempt"} for key, row in cells.items()}
-    return {**evidence, "schemaVersion": ci.INDEX_V2 if mixed else ci.INDEX_V1,
-            "main": MAIN, "source": SOURCE, "cells": cells}
+    return {
+        **evidence,
+        "schemaVersion": ci.INDEX_V2 if mixed else ci.INDEX_V1,
+        "main": MAIN,
+        "source": SOURCE,
+        "cells": cells,
+    }
 
 
 def valid_index() -> tuple[dict, dict[str, bytes]]:
@@ -488,16 +512,35 @@ def quality_binding(index: dict, digest: str, key: str) -> dict:
         "main": MAIN,
         "sourceTree": TREE,
         "policySha256": SOURCE["inputs"][ci.POLICY],
-        "producer": {**index["pr"], "attempt": row.get("producerAttempt", index["pr"]["attempt"]),
-                     "job": row["job"], "artifact": row["artifact"]},
+        "producer": {
+            **index["pr"],
+            "attempt": row.get("producerAttempt", index["pr"]["attempt"]),
+            "job": row["job"],
+            "artifact": row["artifact"],
+        },
     }
 
 
 class CiEvidenceReuseTests(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        frozen = (ROOT / FROZEN_WORKFLOW).read_bytes()
+        self.assertEqual(ci.sha256(frozen), FROZEN_WORKFLOW_SHA256)
+        patcher = mock.patch.object(Path, "read_text", _frozen_workflow_text)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_pr_execution_outcome_pairs(self):
         for conclusion in (
-            "success", "action_required", "cancelled", "failure", "neutral",
-            "skipped", "stale", "startup_failure", "timed_out",
+            "success",
+            "action_required",
+            "cancelled",
+            "failure",
+            "neutral",
+            "skipped",
+            "stale",
+            "startup_failure",
+            "timed_out",
         ):
             with self.subTest(conclusion=conclusion):
                 self.assertEqual(
@@ -607,11 +650,17 @@ class CiEvidenceReuseTests(unittest.TestCase):
             bind_artifact_origin(job, ci.CELL_UPLOAD, artifact)
         current_job = fixture.jobs[0]
         prior_same_cell = {
-            **current_job, "id": 990, "run_attempt": old_attempt,
+            **current_job,
+            "id": 990,
+            "run_attempt": old_attempt,
             "check_run_url": f"{fixture.api.base}/check-runs/990",
         }
         historical_job = provider_job(
-            "historical auxiliary job", 991, [], {**PR, "attempt": old_attempt}, HEAD,
+            "historical auxiliary job",
+            991,
+            [],
+            {**PR, "attempt": old_attempt},
+            HEAD,
         )
         current_rows = [current_job]
         if carried:
@@ -620,7 +669,9 @@ class CiEvidenceReuseTests(unittest.TestCase):
                 copy_id = job["id"] + 10_000
                 carried_row = copy.deepcopy(job)
                 carried_row.update(
-                    id=copy_id, run_attempt=PR["attempt"], check_run_url=f"{fixture.api.base}/check-runs/{copy_id}",
+                    id=copy_id,
+                    run_attempt=PR["attempt"],
+                    check_run_url=f"{fixture.api.base}/check-runs/{copy_id}",
                 )
                 current_rows.append(carried_row)
         fixture.job_listing.update(total_count=len(current_rows), jobs=current_rows)
@@ -666,7 +717,10 @@ class CiEvidenceReuseTests(unittest.TestCase):
         proof, _ = ci.find_candidate(fixture.api, MAIN, SOURCE)
         self.assertEqual(proof["cells"][keys[0]]["producerAttempt"], PR["attempt"])
         for key, original, copied in zip(
-            keys[1:], fixture.jobs[1:], fixture.job_listing["jobs"][1:], strict=True,
+            keys[1:],
+            fixture.jobs[1:],
+            fixture.job_listing["jobs"][1:],
+            strict=True,
         ):
             self.assertNotEqual(original["id"], copied["id"])
             self.assertEqual(proof["cells"][key]["job"], original["id"])
@@ -733,7 +787,9 @@ class CiEvidenceReuseTests(unittest.TestCase):
         self.assertEqual(decision["mode"], "PARTIAL_REUSE")
         fresh = {ci.FRESH_MAIN_CELL, extra_fresh}
         self.assertEqual(ci.fresh_keys(decision), fresh)
-        self.assertEqual(ci.family_outcomes(decision), {"test": "success", "foundation": "skipped", "quality": "skipped"})
+        self.assertEqual(
+            ci.family_outcomes(decision), {"test": "success", "foundation": "skipped", "quality": "skipped"}
+        )
         self.assertEqual(
             ci.fresh_matrix("ci", fresh),
             {"include": [{"python": "3.11", "os": "ubuntu-latest"}, {"python": "3.11", "os": "macos-latest"}]},
@@ -748,8 +804,13 @@ class CiEvidenceReuseTests(unittest.TestCase):
         self.assertEqual(set(graph["freshSuites"]), fresh)
         self.assertLessEqual(fixture.api.auth_requests, 48)
         self.assertLessEqual(fixture.api.total_requests, 80)
-        self.assertFalse(any(f"/artifacts/{row['artifact']}/zip" in url for url, _ in fixture.requests
-                             for row in fixture.index["cells"].values()))
+        self.assertFalse(
+            any(
+                f"/artifacts/{row['artifact']}/zip" in url
+                for url, _ in fixture.requests
+                for row in fixture.index["cells"].values()
+            )
+        )
         changed = copy.deepcopy(decision)
         changed["schemaVersion"] = ci.DECISION_V1
         with self.assertRaises(ci.ProofError):
@@ -793,9 +854,27 @@ class CiEvidenceReuseTests(unittest.TestCase):
                 self.assertEqual(evidence["provider"], {"authenticated": 36, "total": 61})
 
     def test_native_origin_rejects_replacement_and_invalid_provider_markers(self):
-        cases = ("replacement-id", "wrong-digest", "other-job-id", "wrong-job", "wrong-attempt", "wrong-cell",
-                 "missing", "duplicate", "malformed", "empty-id", "zero-id", "negative-id", "bad-hash",
-                 "failed", "skipped", "running", "before-upload", "before-upload-in-list", "upload-name-collision")
+        cases = (
+            "replacement-id",
+            "wrong-digest",
+            "other-job-id",
+            "wrong-job",
+            "wrong-attempt",
+            "wrong-cell",
+            "missing",
+            "duplicate",
+            "malformed",
+            "empty-id",
+            "zero-id",
+            "negative-id",
+            "bad-hash",
+            "failed",
+            "skipped",
+            "running",
+            "before-upload",
+            "before-upload-in-list",
+            "upload-name-collision",
+        )
         for case in cases:
             with self.subTest(case=case):
                 fixture = ProviderFixture()
@@ -818,9 +897,21 @@ class CiEvidenceReuseTests(unittest.TestCase):
                 elif case == "duplicate":
                     job["steps"].append(dict(marker))
                 elif case in {"malformed", "empty-id", "zero-id", "negative-id", "bad-hash"}:
-                    identifier = "" if case == "empty-id" else "0" if case == "zero-id" else "-1" if case == "negative-id" else str(artifact["id"])
+                    identifier = (
+                        ""
+                        if case == "empty-id"
+                        else "0"
+                        if case == "zero-id"
+                        else "-1"
+                        if case == "negative-id"
+                        else str(artifact["id"])
+                    )
                     digest = "invalid" if case == "bad-hash" else artifact["digest"][7:]
-                    marker["name"] = "malformed " + ci.ORIGIN_PREFIX if case == "malformed" else f"{ci.ORIGIN_PREFIX} {identifier} {digest}"
+                    marker["name"] = (
+                        "malformed " + ci.ORIGIN_PREFIX
+                        if case == "malformed"
+                        else f"{ci.ORIGIN_PREFIX} {identifier} {digest}"
+                    )
                 elif case in {"failed", "skipped"}:
                     marker["conclusion"] = "failure" if case == "failed" else "skipped"
                 elif case == "running":
@@ -836,8 +927,13 @@ class CiEvidenceReuseTests(unittest.TestCase):
                     ci.find_candidate(fixture.api, MAIN, SOURCE)
 
     def test_native_origin_preserves_creation_and_expiry_policy(self):
-        changes = ({"created_at": "2026-10-11T10:00:00Z"}, {"created_at": "2026-10-12T12:00:01Z"},
-                   {"created_at": "invalid"}, {"expired": True}, {"expires_at": "2026-10-12T12:00:00Z"})
+        changes = (
+            {"created_at": "2026-10-11T10:00:00Z"},
+            {"created_at": "2026-10-12T12:00:01Z"},
+            {"created_at": "invalid"},
+            {"expired": True},
+            {"expires_at": "2026-10-12T12:00:00Z"},
+        )
         for change in changes:
             with self.subTest(change=change):
                 fixture = ProviderFixture()
@@ -849,13 +945,30 @@ class CiEvidenceReuseTests(unittest.TestCase):
         fixture = ProviderFixture()
         artifact, job = fixture.artifacts[0], fixture.jobs[0]
         with self.assertRaises(ci.ProofError):
-            ci.joined_artifact({artifact["name"]: artifact}, artifact["name"], job, ci.CELL_UPLOAD,
-                               run=PR["run"], repository=REPO["id"], head=HEAD, now=NOW, optional_sender=False)
+            ci.joined_artifact(
+                {artifact["name"]: artifact},
+                artifact["name"],
+                job,
+                ci.CELL_UPLOAD,
+                run=PR["run"],
+                repository=REPO["id"],
+                head=HEAD,
+                now=NOW,
+                optional_sender=False,
+            )
         fixture = CurrentFixture()
         with self.assertRaises(ci.ProofError):
-            ci.joined_artifact({row["name"]: row for row in fixture.current_artifacts}, fixture.name(None),
-                               fixture.job(None), ci.CANDIDATE_UPLOAD, run=MAIN["run"], repository=REPO["id"],
-                               head=MAIN["sha"], now=NOW, optional_sender=False)
+            ci.joined_artifact(
+                {row["name"]: row for row in fixture.current_artifacts},
+                fixture.name(None),
+                fixture.job(None),
+                ci.CANDIDATE_UPLOAD,
+                run=MAIN["run"],
+                repository=REPO["id"],
+                head=MAIN["sha"],
+                now=NOW,
+                optional_sender=False,
+            )
 
     def test_optional_failed_sender_without_origin_still_inspects_available_corruption(self):
         for key in (None, next(iter(ci.CELLS))):
@@ -873,7 +986,9 @@ class CiEvidenceReuseTests(unittest.TestCase):
                             invalid["source"]["sha"] = "0" * 40
                         else:
                             invalid["main"]["sha"] = "0" * 40
-                        raw = zipped([("reuse-candidate.json" if key is None else "probe.json", ci.json_bytes(invalid))])
+                        raw = zipped(
+                            [("reuse-candidate.json" if key is None else "probe.json", ci.json_bytes(invalid))]
+                        )
                         row = fixture.artifact(key)
                         row.update(digest="sha256:" + ci.sha256(raw), size_in_bytes=len(raw))
                         fixture.archives[str(row["id"])] = raw
@@ -907,26 +1022,56 @@ class CiEvidenceReuseTests(unittest.TestCase):
         with self.assertRaises(ci.ProofError):
             ci.main_job_graph(fixture.api, MAIN, decision, jobs, artifacts)
         checks_marker["name"] = saved
-        proof = {"schemaVersion": ci.TERMINAL_V2 if mixed else ci.TERMINAL_V1, "status": "PASS", "main": MAIN, "source": SOURCE,
-                 "decision": decision, "decisionSha256": ci.sha256(ci.json_bytes(decision)),
-                 "outcomes": {"candidate": "success", "decide": "success", "main-checks": "success",
-                              **ci.family_outcomes(decision)},
-                 "graph": graph, "checks": {"unit": "package proof separately validated"}, "completeSuitesRun": len(fresh)}
+        proof = {
+            "schemaVersion": ci.TERMINAL_V2 if mixed else ci.TERMINAL_V1,
+            "status": "PASS",
+            "main": MAIN,
+            "source": SOURCE,
+            "decision": decision,
+            "decisionSha256": ci.sha256(ci.json_bytes(decision)),
+            "outcomes": {
+                "candidate": "success",
+                "decide": "success",
+                "main-checks": "success",
+                **ci.family_outcomes(decision),
+            },
+            "graph": graph,
+            "checks": {"unit": "package proof separately validated"},
+            "completeSuitesRun": len(fresh),
+        }
         terminal = provider_job(ci.TERMINAL_JOB, 14000, [ci.TERMINAL_STEP, ci.TERMINAL_UPLOAD], MAIN, MAIN["sha"])
         raw = zipped([("qualification.json", ci.json_bytes(proof))])
-        artifact = provider_artifact(ci.artifact_name("main-qualification", MAIN["run"], MAIN["attempt"]), 14001,
-                                     raw, MAIN, MAIN["sha"], terminal["id"])
+        artifact = provider_artifact(
+            ci.artifact_name("main-qualification", MAIN["run"], MAIN["attempt"]),
+            14001,
+            raw,
+            MAIN,
+            MAIN["sha"],
+            terminal["id"],
+        )
         bind_artifact_origin(terminal, ci.TERMINAL_UPLOAD, artifact)
         jobs[ci.TERMINAL_JOB] = terminal
         artifacts[artifact["name"]] = artifact
         fixture.archives[str(artifact["id"])] = raw
         codeql_run = {"run": 16000, "attempt": 1}
-        codeql_job = provider_job("CodeQL / Python", 16001,
-                                 ["Run github/codeql-action/analyze@1fc58d04a4d4374f921bdac573c3811c240f9c26"], codeql_run, MAIN["sha"])
+        codeql_job = provider_job(
+            "CodeQL / Python",
+            16001,
+            ["Run github/codeql-action/analyze@1fc58d04a4d4374f921bdac573c3811c240f9c26"],
+            codeql_run,
+            MAIN["sha"],
+        )
         for run_id, attempt, workflow in ((MAIN["run"], MAIN["attempt"], 120), (16000, 1, 121)):
-            fixture.routes[f"/actions/runs/{run_id}"] = {**fixture.run, "id": run_id, "run_attempt": attempt,
-                "workflow_id": workflow, "event": "push", "head_sha": MAIN["sha"], "head_branch": "main",
-                "path": ci.WORKFLOW if workflow == 120 else ".github/workflows/codeql.yml"}
+            fixture.routes[f"/actions/runs/{run_id}"] = {
+                **fixture.run,
+                "id": run_id,
+                "run_attempt": attempt,
+                "workflow_id": workflow,
+                "event": "push",
+                "head_sha": MAIN["sha"],
+                "head_branch": "main",
+                "path": ci.WORKFLOW if workflow == 120 else ".github/workflows/codeql.yml",
+            }
         terminal_marker = next(step for step in terminal["steps"] if step["name"].startswith(ci.ORIGIN_PREFIX))
         provider_jobs = ci.provider_jobs
         artifact_rows = ci.artifact_rows
@@ -946,12 +1091,20 @@ class CiEvidenceReuseTests(unittest.TestCase):
                 fixture.reset_api()
                 if corrupt:
                     terminal_marker["name"] = ci.ORIGIN_PREFIX + " 1 " + artifact["digest"][7:]
-                with (mock.patch.object(ci, "repository_identity"),
-                      mock.patch.object(ci, "workflow_id", side_effect=[120, 121] if not corrupt else [120]),
-                      mock.patch.object(ci, "verified_push_run", side_effect=[(MAIN["run"], MAIN["attempt"]), (16000, 1)] if not corrupt else [(MAIN["run"], MAIN["attempt"])]),
-                      mock.patch.object(ci, "provider_jobs", side_effect=jobs_for),
-                      mock.patch.object(ci, "artifact_rows", side_effect=archives_for),
-                      mock.patch.object(ci, "main_checks_evidence", return_value=proof["checks"])):
+                with (
+                    mock.patch.object(ci, "repository_identity"),
+                    mock.patch.object(ci, "workflow_id", side_effect=[120, 121] if not corrupt else [120]),
+                    mock.patch.object(
+                        ci,
+                        "verified_push_run",
+                        side_effect=[(MAIN["run"], MAIN["attempt"]), (16000, 1)]
+                        if not corrupt
+                        else [(MAIN["run"], MAIN["attempt"])],
+                    ),
+                    mock.patch.object(ci, "provider_jobs", side_effect=jobs_for),
+                    mock.patch.object(ci, "artifact_rows", side_effect=archives_for),
+                    mock.patch.object(ci, "main_checks_evidence", return_value=proof["checks"]),
+                ):
                     if corrupt:
                         with self.assertRaises(ci.ProofError):
                             ci.verified_main(fixture.api, SOURCE, REPO["id"])
@@ -961,21 +1114,31 @@ class CiEvidenceReuseTests(unittest.TestCase):
     def test_all_nine_producers_bind_exact_upload_outputs(self):
         workflow = (ROOT / ci.WORKFLOW).read_text(encoding="utf-8")
         jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", workflow.split("jobs:\n", 1)[1]))
-        producers = {"test": (ci.CELL_UPLOAD, "suite-evidence-upload", False),
-                     "foundation": (ci.CELL_UPLOAD, "suite-evidence-upload", False),
-                     "quality": (ci.CELL_UPLOAD, "suite-evidence-upload", False),
-                     "candidate": (ci.CANDIDATE_UPLOAD, "evidence-upload", True),
-                     **{f"probe-{role}": (ci.PROBE_UPLOAD, "evidence-upload", True) for role in ci.ROLES},
-                     "main-checks": (ci.MAIN_CHECKS_UPLOAD, "main-checks-upload", False),
-                     "main-qualification": (ci.TERMINAL_UPLOAD, "main-qualification-upload", False)}
+        producers = {
+            "test": (ci.CELL_UPLOAD, "suite-evidence-upload", False),
+            "foundation": (ci.CELL_UPLOAD, "suite-evidence-upload", False),
+            "quality": (ci.CELL_UPLOAD, "suite-evidence-upload", False),
+            "candidate": (ci.CANDIDATE_UPLOAD, "evidence-upload", True),
+            **{f"probe-{role}": (ci.PROBE_UPLOAD, "evidence-upload", True) for role in ci.ROLES},
+            "main-checks": (ci.MAIN_CHECKS_UPLOAD, "main-checks-upload", False),
+            "main-qualification": (ci.TERMINAL_UPLOAD, "main-qualification-upload", False),
+        }
         for job, (upload, identifier, optional) in producers.items():
             with self.subTest(job=job):
                 steps = re.findall(r"(?ms)^      - name: .*?(?=^      - name:|\Z)", jobs[job])
-                position = next(index for index, step in enumerate(steps) if step.startswith("      - name: " + upload + "\n"))
+                position = next(
+                    index for index, step in enumerate(steps) if step.startswith("      - name: " + upload + "\n")
+                )
                 uploader, marker = steps[position], steps[position + 1]
                 self.assertIn("        id: " + identifier + "\n", uploader)
                 self.assertIn("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", uploader)
-                expected = "      - name: Record artifact origin ${{ steps." + identifier + ".outputs.artifact-id }} ${{ steps." + identifier + ".outputs.artifact-digest }}\n"
+                expected = (
+                    "      - name: Record artifact origin ${{ steps."
+                    + identifier
+                    + ".outputs.artifact-id }} ${{ steps."
+                    + identifier
+                    + ".outputs.artifact-digest }}\n"
+                )
                 self.assertTrue(marker.startswith(expected))
                 self.assertIn("        run: 'true'", marker)
                 if optional:
@@ -1023,17 +1186,26 @@ class CiEvidenceReuseTests(unittest.TestCase):
                     ["uv", "pip", "install", "--python", str(venv), "--no-deps", "--no-build-isolation", "-e", "."],
                 )
                 self.assertEqual(path_file.read_text(encoding="utf-8"), "prior-registered\n" + str(venv.parent) + "\n")
-                self.assertEqual(env_file.read_text(encoding="utf-8"), "PRIOR=yes\nCELL_VENV_PYTHON=" + str(venv) + "\n")
+                self.assertEqual(
+                    env_file.read_text(encoding="utf-8"), "PRIOR=yes\nCELL_VENV_PYTHON=" + str(venv) + "\n"
+                )
                 child_env = dict(os.environ)
                 child_env.pop("ALK_EXTERNAL_CONSUMER_EXECUTABLE", None)
                 child_env.pop("PYTHONPATH", None)
                 child_env["PATH"] = str(venv.parent) + os.pathsep + child_env.get("PATH", "")
                 checked = real_run(
                     [ci.sys.executable, "-I", "-c", "import shutil; print(shutil.which('agent-lifecycle') or '')"],
-                    cwd=root, env=child_env, text=True, capture_output=True, check=True, timeout=10,
+                    cwd=root,
+                    env=child_env,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                    timeout=10,
                 )
                 self.assertEqual(Path(checked.stdout.strip()).resolve(), console.resolve())
-                self.assertEqual(Path(shutil.which("agent-lifecycle", path=child_env["PATH"])).resolve(), console.resolve())
+                self.assertEqual(
+                    Path(shutil.which("agent-lifecycle", path=child_env["PATH"])).resolve(), console.resolve()
+                )
 
     def test_prepare_rejects_missing_cli_and_failed_install_before_native_exports(self):
         for defect in ("missing-cli", "editable-failure"):
@@ -1188,7 +1360,9 @@ class CiEvidenceReuseTests(unittest.TestCase):
                 elif case == "digest":
                     fixture.artifacts[0]["digest"] = "sha256:" + "0" * 64
                 elif case == "origin-id":
-                    marker = next(step for step in fixture.jobs[0]["steps"] if step["name"].startswith(ci.ORIGIN_PREFIX))
+                    marker = next(
+                        step for step in fixture.jobs[0]["steps"] if step["name"].startswith(ci.ORIGIN_PREFIX)
+                    )
                     marker["name"] = ci.ORIGIN_PREFIX + " 999999 " + fixture.artifacts[0]["digest"][7:]
                 elif case == "cancelled":
                     fixture.run["conclusion"] = "cancelled"
@@ -1333,7 +1507,11 @@ class CiEvidenceReuseTests(unittest.TestCase):
             mock.patch.object(ci, "GitHub", return_value=fixture.api),
         ):
             ci.decide(
-                root, root / "missing-index.json", root / "missing-probes", root / name, needs,
+                root,
+                root / "missing-index.json",
+                root / "missing-probes",
+                root / name,
+                needs,
                 mixed=fixture.index["schemaVersion"] == ci.INDEX_V2,
             )
         return ci.decision_proof(ci.read_object(root / name), MAIN, SOURCE)
@@ -1464,11 +1642,28 @@ class CiEvidenceReuseTests(unittest.TestCase):
     def test_probe_qualifies_candidate_by_origin_during_an_unstable_listing(self):
         key = "ci/macos-latest-py3.11"
         outcomes = (
-            "MATCH", "UNAVAILABLE", "future artifact", "bad digest", "wrong run",
-            "wrong ID", "wrong source", "expired", "other attempt", "malformed row", "wrong archive URL",
-            "invalid response", "duplicate response", "backdated response", "future response", "wall clock jump",
-            "missing date after wall clock jump", "backdated wrong ID", "backdated wrong archive URL",
-            "backdated wrong digest", "backdated inverted timestamps", "backdated wrong uploader",
+            "MATCH",
+            "UNAVAILABLE",
+            "future artifact",
+            "bad digest",
+            "wrong run",
+            "wrong ID",
+            "wrong source",
+            "expired",
+            "other attempt",
+            "malformed row",
+            "wrong archive URL",
+            "invalid response",
+            "duplicate response",
+            "backdated response",
+            "future response",
+            "wall clock jump",
+            "missing date after wall clock jump",
+            "backdated wrong ID",
+            "backdated wrong archive URL",
+            "backdated wrong digest",
+            "backdated inverted timestamps",
+            "backdated wrong uploader",
         )
         for outcome in outcomes:
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
@@ -1486,7 +1681,12 @@ class CiEvidenceReuseTests(unittest.TestCase):
                     created = NOW + timedelta(seconds=2 if outcome == "MATCH" else 3)
                     artifact["created_at"] = created.isoformat()
                 if outcome in {
-                    "UNAVAILABLE", "bad digest", "wrong run", "wrong ID", "malformed row", "wrong archive URL",
+                    "UNAVAILABLE",
+                    "bad digest",
+                    "wrong run",
+                    "wrong ID",
+                    "malformed row",
+                    "wrong archive URL",
                     "missing date after wall clock jump",
                 }:
                     fixture.response_dates = []
@@ -1499,9 +1699,7 @@ class CiEvidenceReuseTests(unittest.TestCase):
                 elif outcome in {"wrong ID", "backdated wrong ID"}:
                     artifact["id"] += 1
                 elif outcome in {"wrong archive URL", "backdated wrong archive URL"}:
-                    artifact["archive_download_url"] = (
-                        f"{fixture.api.base}/actions/artifacts/{artifact['id'] + 1}/zip"
-                    )
+                    artifact["archive_download_url"] = f"{fixture.api.base}/actions/artifacts/{artifact['id'] + 1}/zip"
                 elif outcome == "backdated inverted timestamps":
                     artifact["expires_at"] = STARTED
                 elif outcome == "backdated wrong uploader":
@@ -1573,8 +1771,12 @@ class CiEvidenceReuseTests(unittest.TestCase):
 
     def test_candidate_metadata_limits_response_date_by_elapsed_time(self):
         cases = (
-            (5, 5, 4, "accepted"), (1, 3, 3, "accepted"), (1, 3, 4, "unavailable"),
-            (1, 4, 3, "refused"), (1, 61, 30, "refused"), (1, 601, 300, "refused"),
+            (5, 5, 4, "accepted"),
+            (1, 3, 3, "accepted"),
+            (1, 3, 4, "unavailable"),
+            (1, 4, 3, "refused"),
+            (1, 61, 30, "refused"),
+            (1, 601, 300, "refused"),
         )
         for elapsed, wall_elapsed, date_offset, outcome in cases:
             with self.subTest(elapsed=elapsed, wall_elapsed=wall_elapsed, date_offset=date_offset):
@@ -1603,8 +1805,11 @@ class CiEvidenceReuseTests(unittest.TestCase):
         fixture.response_dates = [format_datetime(NOW - timedelta(seconds=3), usegmt=True)] if out_of_window else []
         github_output = root / "github-output.txt"
         env = {
-            "GH_TOKEN": fixture.api.token, "GITHUB_JOB": "probe-ci", "GITHUB_OUTPUT": str(github_output),
-            "CANDIDATE_STATUS": "CANDIDATE", "QUALIFIED_INDEX_SHA256": fixture.digest,
+            "GH_TOKEN": fixture.api.token,
+            "GITHUB_JOB": "probe-ci",
+            "GITHUB_OUTPUT": str(github_output),
+            "CANDIDATE_STATUS": "CANDIDATE",
+            "QUALIFIED_INDEX_SHA256": fixture.digest,
             "CANDIDATE_GENERATION_OUTCOME": "success",
         }
         decision_path = root / "decision.json"
@@ -1620,11 +1825,19 @@ class CiEvidenceReuseTests(unittest.TestCase):
             self.assertTrue(ci.unavailable_probe(fixture.reports[key], key, MAIN, SOURCE, fixture.digest))
             fixture.update_report(key)
             fixture.reset_api()
-            ci.decide(root, root / "index.json", root / "probes", decision_path,
-                      {"candidate": {"result": "success"},
-                       **{f"probe-{role}": {"result": "success"} for role in ci.ROLES}}, mixed=True)
-        return fixture, key, ci.read_object(decision_path), dict(
-            line.split("=", 1) for line in github_output.read_text().splitlines()
+            ci.decide(
+                root,
+                root / "index.json",
+                root / "probes",
+                decision_path,
+                {"candidate": {"result": "success"}, **{f"probe-{role}": {"result": "success"} for role in ci.ROLES}},
+                mixed=True,
+            )
+        return (
+            fixture,
+            key,
+            ci.read_object(decision_path),
+            dict(line.split("=", 1) for line in github_output.read_text().splitlines()),
         )
 
     def timing_smoke_commands(self, root, kind, artifact):
@@ -1636,19 +1849,31 @@ class CiEvidenceReuseTests(unittest.TestCase):
         commands = [[str(root / "python"), "-m", "venv", str(venv)]]
         install = [python, "-m", "pip", "install", "--force-reinstall"]
         if kind == "sdist":
-            commands.append([
-                "uv", "pip", "install", "--python", python, "--no-deps",
-                "--require-hashes", "--only-binary=:all:", "-r", str(ROOT / "tools/ci/build-requirements.txt"),
-            ])
+            commands.append(
+                [
+                    "uv",
+                    "pip",
+                    "install",
+                    "--python",
+                    python,
+                    "--no-deps",
+                    "--require-hashes",
+                    "--only-binary=:all:",
+                    "-r",
+                    str(ROOT / "tools/ci/build-requirements.txt"),
+                ]
+            )
             install.extend(("--no-deps", "--no-build-isolation"))
-        commands.extend((
-            [*install, str(artifact)],
-            [lifecycle, "version"],
-            [neutrality, "--help"],
-            [lifecycle, "model", "route", "--request", str(outside / "model-route-request.json")],
-            [lifecycle, "project", "preset", "list"],
-            [python, "-c", "py.typed probe"],
-        ))
+        commands.extend(
+            (
+                [*install, str(artifact)],
+                [lifecycle, "version"],
+                [neutrality, "--help"],
+                [lifecycle, "model", "route", "--request", str(outside / "model-route-request.json")],
+                [lifecycle, "project", "preset", "list"],
+                [python, "-c", "py.typed probe"],
+            )
+        )
         return [packaging_smoke._portable_argv(argv) for argv in commands]
 
     def assert_timing_smoke_inventory(self, smoke, expected):
@@ -1660,7 +1885,8 @@ class CiEvidenceReuseTests(unittest.TestCase):
             end = start + len(required)
             self.assertEqual(check["commandRange"], {"start": start, "end": end})
             self.assertEqual(
-                commands[start:end], [{"argv": argv, "returncode": 0} for argv in required],
+                commands[start:end],
+                [{"argv": argv, "returncode": 0} for argv in required],
                 f"{check['kind']} smoke command inventory differs",
             )
             start = end
@@ -1684,7 +1910,13 @@ class CiEvidenceReuseTests(unittest.TestCase):
                 mock.patch.object(packaging_smoke, "_probe_type_marker", return_value=True),
             ):
                 check = packaging_smoke._check_artifact(
-                    kind, artifact, str(root / "python"), root / f"{kind}-venv", commands, [], prebuilt=True,
+                    kind,
+                    artifact,
+                    str(root / "python"),
+                    root / f"{kind}-venv",
+                    commands,
+                    [],
+                    prebuilt=True,
                 )
             self.assertEqual(check["status"], "PASS")
             checks.append({**check, "runtimeInventory": {"status": "PASS"}})
@@ -1739,14 +1971,19 @@ class CiEvidenceReuseTests(unittest.TestCase):
         decision_path = root / "decision.json"
         decision_path.write_bytes(ci.json_bytes(decision))
         env = {
-            "GH_TOKEN": fixture.api.token, "MAIN_MODE": decision["mode"],
+            "GH_TOKEN": fixture.api.token,
+            "MAIN_MODE": decision["mode"],
             "MAIN_DECISION_SHA256": ci.sha256(decision_path.read_bytes()),
-            "CANDIDATE_STATUS": "CANDIDATE", "QUALIFIED_INDEX_SHA256": fixture.digest,
+            "CANDIDATE_STATUS": "CANDIDATE",
+            "QUALIFIED_INDEX_SHA256": fixture.digest,
             "CANDIDATE_GENERATION_OUTCOME": "success",
         }
-        needs = {name: {"result": result} for name, result in (
-            {"candidate": "success", "decide": "success", "main-checks": "success", **ci.family_outcomes(decision)}
-        ).items()}
+        needs = {
+            name: {"result": result}
+            for name, result in (
+                {"candidate": "success", "decide": "success", "main-checks": "success", **ci.family_outcomes(decision)}
+            ).items()
+        }
         fixture.reset_api()
         result = root / "qualification.json"
         with (
@@ -1818,7 +2055,7 @@ class CiEvidenceReuseTests(unittest.TestCase):
                 ([{**producer, "run_attempt": MAIN["attempt"] - 1}], "cross-attempt job"),
             ):
                 with self.subTest(producer=error):
-                    fixture.current_jobs[producer_index:producer_index + 1] = replacement
+                    fixture.current_jobs[producer_index : producer_index + 1] = replacement
                     fixture.sync_counts()
                     try:
                         with self.assertRaisesRegex(ci.ProofError, error):
@@ -1828,15 +2065,18 @@ class CiEvidenceReuseTests(unittest.TestCase):
                         self.assertIn(fresh_artifact, fixture.current_artifacts)
                         self.assertEqual(ci.sha256((root / "decision.json").read_bytes()), outputs["sha256"])
                     finally:
-                        fixture.current_jobs[producer_index:producer_index + len(replacement)] = [producer]
+                        fixture.current_jobs[producer_index : producer_index + len(replacement)] = [producer]
                         fixture.sync_counts()
             fixture.current_artifacts.remove(fresh_artifact)
             fixture.sync_counts()
             with self.assertRaises(ci.ProofError):
                 self.run_timing_fixture_terminal(root, fixture, decision)
-            fixture.current_artifacts.append({
-                **fresh_artifact, "name": ci.artifact_name("main-full", MAIN["run"], MAIN["attempt"] - 1, key),
-            })
+            fixture.current_artifacts.append(
+                {
+                    **fresh_artifact,
+                    "name": ci.artifact_name("main-full", MAIN["run"], MAIN["attempt"] - 1, key),
+                }
+            )
             fixture.sync_counts()
             with self.assertRaises(ci.ProofError):
                 self.run_timing_fixture_terminal(root, fixture, decision)
@@ -1868,8 +2108,12 @@ class CiEvidenceReuseTests(unittest.TestCase):
             fixture.current_jobs.append(job)
             raw = zipped([("qualification.json", ci.json_bytes(proof))])
             artifact = provider_artifact(
-                ci.artifact_name("main-qualification", MAIN["run"], MAIN["attempt"]), 14001,
-                raw, MAIN, MAIN["sha"], job["id"],
+                ci.artifact_name("main-qualification", MAIN["run"], MAIN["attempt"]),
+                14001,
+                raw,
+                MAIN,
+                MAIN["sha"],
+                job["id"],
             )
             bind_artifact_origin(job, ci.TERMINAL_UPLOAD, artifact)
             fixture.current_artifacts.append(artifact)
@@ -1895,19 +2139,33 @@ class CiEvidenceReuseTests(unittest.TestCase):
         api.opener = mock.Mock()
         valid = b'{"accepted":true}'
         api.opener.open.side_effect = [
-            PartialResponse(b"{"), provider_json_response(valid), TimeoutError("next path timeout"),
+            PartialResponse(b"{"),
+            provider_json_response(valid),
+            TimeoutError("next path timeout"),
         ]
         self.assertEqual(api.json("/original"), {"accepted": True})
         self.assertEqual(api.input_bytes, 1 + len(valid))
         with self.assertRaisesRegex(ci.ProviderUnavailable, "TimeoutError"):
             api.json("/different")
         self.assertEqual((api.total_requests, api.auth_requests), (3, 3))
-        self.assertEqual([call.args[0].full_url for call in api.opener.open.call_args_list],
-                         [api.base + "/original", api.base + "/original", api.base + "/different"])
+        self.assertEqual(
+            [call.args[0].full_url for call in api.opener.open.call_args_list],
+            [api.base + "/original", api.base + "/original", api.base + "/different"],
+        )
 
     def test_terminal_json_retry_preserves_failure_and_provider_budgets(self):
-        for scenario in ("disabled", "non-timeout", "request", "authenticated", "bytes", "time", "last-slot",
-                         "second-timeout", "invalid-second", "successful-first"):
+        for scenario in (
+            "disabled",
+            "non-timeout",
+            "request",
+            "authenticated",
+            "bytes",
+            "time",
+            "last-slot",
+            "second-timeout",
+            "invalid-second",
+            "successful-first",
+        ):
             with self.subTest(scenario=scenario):
                 api = ci.GitHub(ci.REPOSITORY, "unit-token", retry_json_timeout=scenario != "disabled")
                 api.opener = mock.Mock()

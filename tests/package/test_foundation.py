@@ -59,25 +59,29 @@ class FoundationTests(unittest.TestCase):
             for path in (ROOT / "benchmarks/reference-tasks").rglob("*")
             if path.is_file()
         }
-        expected.update({
-            "docs/guides/ai-sdlc-integration.md",
-            "docs/ru/guides/ai-sdlc-integration.md",
-            "tests/cli/fixtures/external-consumer-cases.json",
-        })
-        expected.update({
-            'docs/guides/deterministic-workflow-recipes.md',
-            'docs/guides/lifecycle-cookbook.md',
-            'docs/reference/safe-artifact-authoring.md',
-            'docs/reference/workflow-continuation.md',
-            'docs/reference/model-routing.md',
-            'docs/reference/project-workflow-profile.md',
-            'docs/ru/guides/deterministic-workflow-recipes.md',
-            'docs/ru/guides/lifecycle-cookbook.md',
-            'docs/ru/reference/safe-artifact-authoring.md',
-            'docs/ru/reference/workflow-continuation.md',
-            'docs/ru/reference/model-routing.md',
-            'docs/ru/reference/project-workflow-profile.md',
-        })
+        expected.update(
+            {
+                "docs/guides/ai-sdlc-integration.md",
+                "docs/ru/guides/ai-sdlc-integration.md",
+                "tests/cli/fixtures/external-consumer-cases.json",
+            }
+        )
+        expected.update(
+            {
+                "docs/guides/deterministic-workflow-recipes.md",
+                "docs/guides/lifecycle-cookbook.md",
+                "docs/reference/safe-artifact-authoring.md",
+                "docs/reference/workflow-continuation.md",
+                "docs/reference/model-routing.md",
+                "docs/reference/project-workflow-profile.md",
+                "docs/ru/guides/deterministic-workflow-recipes.md",
+                "docs/ru/guides/lifecycle-cookbook.md",
+                "docs/ru/reference/safe-artifact-authoring.md",
+                "docs/ru/reference/workflow-continuation.md",
+                "docs/ru/reference/model-routing.md",
+                "docs/ru/reference/project-workflow-profile.md",
+            }
+        )
         self.assertEqual(declared, expected)
         package_data = pyproject["tool"]["setuptools"]["package-data"]["agent_lifecycle"]
         self.assertIn("data/profiles/**/*.json", package_data)
@@ -102,16 +106,22 @@ class FoundationTests(unittest.TestCase):
         pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertNotIn("pytest", pyproject.get("tool", {}))
         self.assertNotIn("optional-dependencies", pyproject["project"])
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        foundation = workflow.split("\n  foundation:\n", 1)[1].split("\n  quality:\n", 1)[0]
+        # PR-0.2a moved the foundation family to the full matrix; the fast PR workflow keeps the
+        # canonical stdlib discovery in unit-and-security-fast.
+        matrix = (ROOT / ".github/workflows/matrix.yml").read_text(encoding="utf-8")
+        foundation = matrix.split("\n  foundation:\n", 1)[1].split("\n  quality:\n", 1)[0]
         self.assertIn('"$CELL_VENV_PYTHON" tools/ci/run_unittest.py', foundation)
         self.assertIn("--start tests --top . --pattern 'test_*.py'", foundation)
         self.assertNotIn("pytest", foundation)
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        unit = " ".join(ci.split("\n  unit-and-security-fast:\n", 1)[1].split("\n  wheel-build-smoke:\n", 1)[0].split())
+        self.assertIn("tools/ci/run_unittest.py --start tests --top . --pattern 'test*.py'", unit)
+        self.assertNotIn("pytest", ci)
 
     def test_ci_runs_security_suite_and_codeql_workflow_is_pinned(self) -> None:
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         codeql = (ROOT / ".github/workflows/codeql.yml").read_text(encoding="utf-8")
-        self.assertIn('-m unittest discover -s tests/security -t . -v', ci)
+        self.assertIn("-m unittest discover -s tests/security -t . -v", ci)
         self.assertIn("github/codeql-action/init@", codeql)
         self.assertIn("github/codeql-action/analyze@", codeql)
 
