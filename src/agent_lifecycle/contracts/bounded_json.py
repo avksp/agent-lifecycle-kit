@@ -9,6 +9,7 @@ from typing import Any
 from typing import cast as _validated_cast
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest
+from agent_lifecycle.contracts.canonical import parse_finite_json_float
 
 
 def _require(condition: bool, code: str, message: str) -> None:
@@ -143,8 +144,13 @@ def _r11_json(raw: bytes, *, limit: int) -> dict[str, Any]:
         raise LifecycleError("r11-review-evidence", "nonfinite JSON value")
 
     try:
-        value = json.loads(raw.decode("utf-8"), object_pairs_hook=pairs, parse_constant=constant)
-        # JSON escapes may encode lone surrogates, and 1e999 may decode to inf.
+        value = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=pairs,
+            parse_constant=constant,
+            parse_float=parse_finite_json_float,
+        )
+        # JSON escapes may encode lone surrogates, which only a re-encode reveals.
         json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (ValueError, UnicodeError, RecursionError) as exc:
         raise LifecycleError("r11-review-evidence", "raw JSON cannot be decoded") from exc

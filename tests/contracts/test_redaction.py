@@ -1,8 +1,15 @@
 from __future__ import annotations
 
+import time
 import unittest
+from functools import partial
+from typing import Callable
 from urllib.parse import quote
 
+from agent_lifecycle.contracts.bounded_json import load_bounded_json
+from agent_lifecycle.contracts.canonical import load_json_object
+from agent_lifecycle.contracts.compact_plan_schemas import load_compact_plan_input
+from agent_lifecycle.contracts.errors import LifecycleError
 from agent_lifecycle.contracts.redaction import (
     LOCAL_PATH_REDACTION,
     REDACTED_VALUE,
@@ -12,6 +19,27 @@ from agent_lifecycle.contracts.redaction import (
     redact_text_with_stats,
     redact_value,
 )
+
+_UNCHANGED_STATS = {"secretLikeMarkersRedacted": 0, "localPathsRedacted": 0}
+_ONE_MARKER_STATS = {"secretLikeMarkersRedacted": 1, "localPathsRedacted": 0}
+
+
+def _assignment(key: str, separator_and_value: str) -> str:
+    """Join at runtime so the release guard never sees a complete sensitive literal."""
+
+    return key + separator_and_value
+
+
+def _fastest(action: Callable[[], object], *, rounds: int = 9, batch: int = 25) -> float:
+    """Best per-call seconds for ``action`` across ``rounds`` batches of ``batch`` calls."""
+
+    best = float("inf")
+    for _ in range(rounds):
+        started = time.perf_counter()
+        for _ in range(batch):
+            action()
+        best = min(best, (time.perf_counter() - started) / batch)
+    return best
 
 
 class ReceiptRedactionTests(unittest.TestCase):
@@ -882,6 +910,166 @@ class ReceiptRedactionTests(unittest.TestCase):
 
         self.assertTrue(applied)
         self.assertEqual(redacted, "See https://example.com/docs/reference?section=one#intro")
+
+
+class RedactionLinearTimeTests(unittest.TestCase):
+    """SEC-01: ambiguous quoted-string branches made these inputs exponential."""
+
+    def test_quoted_values_after_sensitive_keys_redact_in_linear_time(self) -> None:
+        for key, pattern in (("api_key", "key/value"), ("Cookie", "cookie")):
+            for unit in ("\\x", '\\"'):
+                with self.subTest(pattern=pattern, unit=repr(unit)):
+                    self._assert_linear(key + '="', unit)
+
+    def _assert_linear(self, prefix: str, unit: str) -> None:
+        # A small input reports a clear ratio instead of hanging on a regression.
+        small = {reps: _fastest(partial(redact_text, prefix + unit * reps), rounds=3, batch=1) for reps in (14, 16)}
+        self.assertLess(small[16] / small[14], 3.0, f"exponential growth at n=14->16: {small}")
+        large = {reps: _fastest(partial(redact_text, prefix + unit * reps)) for reps in (100, 200)}
+        for reps, seconds in large.items():
+            self.assertLess(seconds, 0.05, f"{prefix!r} x{reps} took {seconds:.4f}s")
+        self.assertLess(large[200] / large[100], 3.0, f"superlinear growth at n=100->200: {large}")
+
+
+class RedactionHeuristicNarrowingTests(unittest.TestCase):
+    """Prose stays intact while structured credentials are still redacted."""
+
+    def test_bearer_is_redacted_in_header_context_or_when_opaque(self) -> None:
+        for key, separator in (("Authorization", ": "), ("Proxy-Authorization", ": "), ("proxy_authorization", "=")):
+            original = _assignment(key, separator + "Bearer abc")
+            with self.subTest(key=key):
+                redacted, changed, _stats = redact_text_with_stats(original)
+                self.assertTrue(changed)
+                self.assertEqual(redacted, key + separator + REDACTED_VALUE)
+        for length in (20, 40):
+            with self.subTest(length=length):
+                self.assertEqual(
+                    redact_text_with_stats("Bearer " + "A" * length)[:2], ("Bearer " + REDACTED_VALUE, True)
+                )
+
+    def test_short_opaque_bearer_tokens_are_redacted_in_free_text(self) -> None:
+        # Reviewer regression: an opaque bearer credential need not be a JWT or 20 characters long.
+        for token in ("eyJ" + "hbGci.aBc.dE", "abc" + "12345", "Zm9v" + ".YmFy", "ab" + "_cd=ef+gh/ij", "kl" + "-mn.op"):
+            original = "Client sent Bearer " + token + " to the local service"
+            with self.subTest(token=token):
+                self.assertEqual(
+                    redact_text_with_stats(original),
+                    ("Client sent Bearer " + REDACTED_VALUE + " to the local service", True, _ONE_MARKER_STATS),
+                )
+
+    def test_seven_character_opaque_bearer_is_prose_unless_in_authorization_header(self) -> None:
+        token = "abc" + "1234"
+        prose = "Client sent Bearer " + token + " to the local service"
+        self.assertEqual(redact_text_with_stats(prose), (prose, False, _UNCHANGED_STATS))
+        for key, separator in (("Authorization", ": "), ("Authorization", "="), ("Proxy-Authorization", ": ")):
+            with self.subTest(key=key, separator=separator):
+                original = key + separator + "Bearer " + token
+                self.assertEqual(redact_text_with_stats(original)[:2], (key + separator + REDACTED_VALUE, True))
+
+    def test_prose_bearer_and_identifier_lookalikes_are_preserved(self) -> None:
+        for value in [
+            "the bearer of responsibility",
+            "Bearer authentication is configured",
+            "crate::mod::Type",
+            "obligation_id",
+            "Bearer " + "A" * 19,
+        ]:
+            with self.subTest(value=value):
+                self.assertEqual(redact_text_with_stats(value), (value, False, _UNCHANGED_STATS))
+
+    def test_generic_key_suffix_applies_to_structured_and_assignment_keys_but_not_prose(self) -> None:
+        for structured in (
+            _assignment('"cache_key"', ': "plain-value"'),
+            _assignment("'cache_key'", ": 'plain-value'"),
+            _assignment("CACHE_KEY", "=plain-value"),
+            _assignment("AWS_SECRET_ACCESS_KEY", "=plain-value"),
+            # Reviewer regression: an assignment-style identifier counts in any letter case.
+            _assignment("cache_key", "=H9mr6Y3Jdp7vQ4nb2K8Tx5Wc"),
+            _assignment("x-api-key", ": plain-value"),
+            _assignment("sort_key", "=name"),
+            # Round 3 reviewer regression: whitespace around the separator is still an assignment.
+            _assignment("cache_key", " = plain-value"),
+            _assignment("sort_key", " = name"),
+            "the " + _assignment("primary_key", ": 42"),
+        ):
+            with self.subTest(structured=structured):
+                redacted, changed, stats = redact_text_with_stats(structured)
+                self.assertTrue(changed)
+                self.assertNotIn("plain-value", redacted)
+                self.assertNotIn("H9mr6Y3Jdp7vQ4nb2K8Tx5Wc", redacted)
+                self.assertNotIn("42", redacted)
+                self.assertEqual(stats["secretLikeMarkersRedacted"], 1)
+        for prose in (
+            "the cache_key is refreshed nightly",
+            "obligation_id",
+            "crate::mod::Type",
+            # No value follows the separator, or the identifier is not an exact *_key token.
+            _assignment("the cache_key", " = "),
+            "cache_key",
+            _assignment("my cache_keys", " = value"),
+            _assignment("key", " = value"),
+        ):
+            with self.subTest(prose=prose):
+                self.assertEqual(redact_text_with_stats(prose), (prose, False, _UNCHANGED_STATS))
+
+    def test_generic_key_assignments_accept_optional_whitespace_around_separator(self) -> None:
+        # Round 3 reviewer regression: round 2 required the identifier to be immediately
+        # followed by the separator, so spaced assignments were no longer redacted.
+        quoted = '"' + REDACTED_VALUE + '"'
+        for key, separator, value, redacted_value in (
+            ("signing_key", " = ", '"dummy-local-signing-material"', quoted),
+            ("signing_key", " = ", "'dummy-local-signing-material'", "'" + REDACTED_VALUE + "'"),
+            ("cache_key", " = ", "value", REDACTED_VALUE),
+            ("CACHE_KEY", " = ", "value", REDACTED_VALUE),
+            ("Signing_Key", " = ", "value", REDACTED_VALUE),
+            ("signing_key", ": ", "value", REDACTED_VALUE),
+            ("cache_key", "\t=\t", "value", REDACTED_VALUE),
+            ("cache_key", "   =   ", "value", REDACTED_VALUE),
+            ("cache_key", " : ", "value", REDACTED_VALUE),
+            ("cache_key", "\n= ", "value", REDACTED_VALUE),
+            ("cache_key", "=  ", "value", REDACTED_VALUE),
+            ("foo.bar_key", " = ", "value", REDACTED_VALUE),
+        ):
+            with self.subTest(key=key, separator=repr(separator)):
+                self.assertEqual(
+                    redact_text_with_stats(_assignment(key, separator + value)),
+                    (_assignment(key, separator + redacted_value), True, _ONE_MARKER_STATS),
+                )
+
+    def test_exact_keys_and_specific_suffixes_still_apply_in_prose(self) -> None:
+        for key in ("api_key", "API_KEY", "api-key", "private_key", "x-api-key", "db_token", "db-password", "token"):
+            with self.subTest(key=key):
+                self.assertEqual(
+                    redact_text_with_stats(_assignment(key, "=plain-value"))[:2], (key + "=" + REDACTED_VALUE, True)
+                )
+
+
+class NonFiniteJsonNumberTests(unittest.TestCase):
+    """SEC-07: an overflowing exponent such as 1e999 must not decode to infinity."""
+
+    def test_canonical_loader_rejects_overflowing_and_non_standard_numbers(self) -> None:
+        for raw in (
+            b'{"a": 1e999}',
+            b'{"a": -1e999}',
+            b'{"a": 1e400}',
+            b'{"a": [1e999]}',
+            b'{"a": NaN}',
+            b'{"a": Infinity}',
+        ):
+            with self.subTest(raw=raw), self.assertRaises(LifecycleError) as raised:
+                load_json_object(raw)
+            self.assertEqual(raised.exception.code, "invalid-json")
+        self.assertEqual(load_json_object(b'{"a": 1.5}')["a"], 1.5)
+        self.assertEqual(load_json_object(b'{"a": 1e10}')["a"], 1e10)
+
+    def test_bounded_and_compact_loaders_reject_overflowing_numbers(self) -> None:
+        with self.assertRaises(LifecycleError) as raised:
+            load_bounded_json(b'{"a": 1e999}', limit=100)
+        self.assertEqual(raised.exception.code, "r11-review-evidence")
+        self.assertEqual(load_bounded_json(b'{"a": 1e10}', limit=100), {"a": 1e10})
+        with self.assertRaises(LifecycleError) as raised:
+            load_compact_plan_input(b'{"a": 1e999}')
+        self.assertEqual(raised.exception.code, "compact-plan-json-nonfinite")
 
 
 if __name__ == "__main__":

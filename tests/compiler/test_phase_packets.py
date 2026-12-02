@@ -9,7 +9,7 @@ from agent_lifecycle.compiler.phase_packets import (
     validate_phase_packet,
 )
 from agent_lifecycle.contracts import LifecycleError, canonical_digest
-from agent_lifecycle.contracts.redaction import redact_text
+from agent_lifecycle.contracts.redaction import redact_value
 
 _DIGEST = "a" * 64
 
@@ -334,7 +334,9 @@ class PhasePacketTests(unittest.TestCase):
             payload = _implementation_payload()
             payload["acceptanceCriteria"] = [{"id": "AC-1", "description": sample}]
             packet = _build("IMPLEMENTATION", payload)
-            expected, _changed = redact_text(sample)
+            # A compiled packet is a structured payload: it shares redact_value semantics
+            # (receipt-style), not free-prose redact_text semantics.
+            expected, _changed = redact_value(sample)
             with self.subTest(sample=sample):
                 self.assertEqual(packet["payload"]["acceptanceCriteria"][0]["description"], expected)
 

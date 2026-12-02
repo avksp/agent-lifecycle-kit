@@ -6,7 +6,7 @@ import json
 import re
 from typing import Any, NoReturn
 
-from agent_lifecycle.contracts.canonical import canonical_bytes
+from agent_lifecycle.contracts.canonical import canonical_bytes, parse_finite_json_float
 from agent_lifecycle.contracts.errors import LifecycleError
 from agent_lifecycle.contracts.paths import normalize_repo_path
 
@@ -81,7 +81,12 @@ def load_compact_plan_input(raw: bytes) -> dict[str, Any]:
     if not isinstance(raw, bytes) or len(raw) > MAX_COMPACT_INPUT_BYTES:
         _fail("input-too-large", "Compact input must be bytes within 65536 bytes")
     try:
-        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_nonfinite)
+        value = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_nonfinite,
+            parse_float=_finite_number,
+        )
     except (UnicodeError, ValueError, RecursionError):
         _fail("json-invalid", "Compact input must be finite, bounded UTF-8 JSON")
     return require_compact_plan_input(value)
@@ -242,6 +247,13 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _nonfinite(_: str) -> Any:
     _fail("json-nonfinite", "Non-finite JSON numbers are forbidden")
+
+
+def _finite_number(value: str) -> float:
+    try:
+        return parse_finite_json_float(value)
+    except ValueError:
+        _fail("json-nonfinite", "Non-finite JSON numbers are forbidden")
 
 
 def _fail(code: str, message: str) -> NoReturn:

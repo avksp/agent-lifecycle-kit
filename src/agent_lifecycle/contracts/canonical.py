@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import stat
 from pathlib import Path
@@ -67,6 +68,7 @@ def load_json_object(data: bytes, *, label: str = "JSON document") -> dict[str, 
         value = json.loads(
             raw.decode("utf-8"),
             parse_constant=_reject_json_constant,
+            parse_float=parse_finite_json_float,
             object_pairs_hook=_unique_json_object,
         )
     except RecursionError as exc:
@@ -183,6 +185,19 @@ def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _reject_json_constant(value: str) -> None:
     raise ValueError(f"non-standard JSON constant: {value}")
+
+
+def parse_finite_json_float(value: str) -> float:
+    """Parse a JSON number literal, rejecting a non-finite result such as ``1e999``.
+
+    ``parse_constant`` never sees an overflowing exponent, so every strict
+    loader in this package routes its float literals through this hook.
+    """
+
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"non-finite JSON number: {value}")
+    return result
 
 
 def _is_private_local_path(path: Path) -> bool:
