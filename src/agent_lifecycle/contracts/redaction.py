@@ -61,8 +61,30 @@ _SENSITIVE_QUERY_KEYS = {
     "x_goog_credential",
     "x_goog_signature",
 }
+# Each quoted-string branch is unambiguous: an escape pair starts with a
+# backslash and the plain branch excludes it, so a failing value cannot be
+# partitioned in exponentially many ways (SEC-01).
+_QUOTED_JSON_STRING = r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'"
 _PRIVATE_KEY = re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----", re.DOTALL)
-_BEARER = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+_BEARER_TOKEN_CHARS = r"[A-Za-z0-9._~+/=-]"
+# Structured components such as URL parts are never prose: every Bearer token is a credential.
+_BEARER = re.compile(r"\bBearer\s+" + _BEARER_TOKEN_CHARS + r"+", re.IGNORECASE)
+# A free-text Bearer token is a credential once it has at least 8 characters and
+# looks opaque (a digit or a separator such as a dot, so a short JWT qualifies),
+# or once it has at least 20 characters. "Bearer authentication" stays untouched.
+_OPAQUE_BEARER_CREDENTIAL = (
+    r"(?:(?=" + _BEARER_TOKEN_CHARS + r"*[0-9._+/=-])" + _BEARER_TOKEN_CHARS + r"{8,}"
+    r"|" + _BEARER_TOKEN_CHARS + r"{20,})"
+)
+# Free text often says "the bearer of ...". There, a Bearer token is redacted
+# only when it sits in an authentication header or is an opaque credential.
+_PROSE_BEARER = re.compile(
+    r"(?:"
+    r"(?P<header>(?<![A-Za-z0-9_.-])(?:[\"'])?(?:proxy[-_])?authorization(?:[\"'])?\s*[:=]\s*)"
+    r"\bBearer\s+" + _BEARER_TOKEN_CHARS + r"+"
+    r"|\bBearer\s+" + _OPAQUE_BEARER_CREDENTIAL + r")",
+    re.IGNORECASE,
+)
 _BARE_TOKEN = re.compile(
     r"(?<![A-Za-z0-9])(?:"
     r"sk-(?:proj-)?[A-Za-z0-9_-]{20,}|"
@@ -86,11 +108,34 @@ _SENSITIVE_ASSIGNMENT_KEY = (
     + "|".join(re.escape(suffix).replace("_", "[-_]") for suffix in _SENSITIVE_SUFFIXES)
     + "))"
 )
+# An escaped-quote key such as \"api_key\"= wraps the key in a backslash run
+# followed by one quote. The run is possessive: a run without a closing quote
+# can never become one by giving backslashes back, so a failing quote must not
+# backtrack into the run. The leading prefix also scans a run only where the
+# plain prefix could begin a match: at its first backslash, or at its second one
+# when an identifier character precedes the run (the first is then no key start
+# and the match begins one backslash later). Every other position of the run
+# fails at once. The engine tries every position of the text, and rescanning a
+# quote-less run to its end from each of its own backslashes kept a long escape
+# sequence quadratic (security review).
+_ESCAPED_QUOTE = r"\\*+[\"']"
+_ESCAPED_QUOTE_PREFIX = r"(?:(?<!\\)|(?<=[A-Za-z0-9_.-]\\))" + _ESCAPED_QUOTE
+# A sensitive suffix such as "_key" is trusted whenever an identifier-like key
+# assigns a value: "cache_key=value", "cache_key = value", "signing_key: value"
+# and a quoted JSON "cache_key": value all redact it. Optional whitespace around
+# the separator does not turn an assignment into prose. Prose that only mentions
+# the identifier ("the cache_key is refreshed nightly", "obligation_id",
+# "crate::mod::Type") has no separator after the key and never matches.
 _KEY_VALUE = re.compile(
-    r"(?<![A-Za-z0-9_.-])(?P<key>(?:\\*[\"'])?" + _SENSITIVE_ASSIGNMENT_KEY + r"(?:\\*[\"'])?)(?P<separator>\s*[:=]\s*)"
+    r"(?<![A-Za-z0-9_.-])(?P<key>(?:"
+    + _ESCAPED_QUOTE_PREFIX
+    + r")?"
+    + _SENSITIVE_ASSIGNMENT_KEY
+    + r"(?:"
+    + _ESCAPED_QUOTE
+    + r")?)(?P<separator>\s*[:=]\s*)"
     r"(?P<value>(?:Bearer|Basic)\s+[^\s,;}\]]+|"
-    r"(?P<escaped_quote>\\+[\"'])(?:\\.|[^\\])*?(?P=escaped_quote)|"
-    r"\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*'|[^\s,;}\]]+)",
+    r"(?P<escaped_quote>\\+[\"'])(?:\\.|[^\\])*?(?P=escaped_quote)|" + _QUOTED_JSON_STRING + r"|[^\s,;}\]]+)",
     re.IGNORECASE,
 )
 # Authentication headers may carry either a single opaque credential or
@@ -107,10 +152,11 @@ _AUTHORIZATION_HEADER = re.compile(
     re.IGNORECASE,
 )
 _COOKIE_HEADER = re.compile(
-    r"(?<![A-Za-z0-9_.-])(?P<key>(?:\\*[\"'])?(?:set[-_])?cookie(?:\\*[\"'])?)"
+    r"(?<![A-Za-z0-9_.-])(?P<key>(?:" + _ESCAPED_QUOTE_PREFIX + r")?(?:set[-_])?cookie(?:" + _ESCAPED_QUOTE + r")?)"
     r"(?P<separator>\s*[:=]\s*)"
     r"(?P<value>(?P<escaped_quote>\\+[\"'])(?:\\.|[^\\])*?(?P=escaped_quote)|"
-    r"\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*'|[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*)",
+    + _QUOTED_JSON_STRING
+    + r"|[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*)",
     re.IGNORECASE,
 )
 _HTTP_URL = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
@@ -129,18 +175,22 @@ _LOCAL_PATH = re.compile(
 )
 
 
-def redact_text(value: str) -> tuple[str, bool]:
-    """Redact common secret and local-path forms from text and report a change."""
+def redact_text(value: str, *, structured: bool = False) -> tuple[str, bool]:
+    """Redact common secret and local-path forms from text and report a change.
 
-    redacted, changed, _stats = redact_text_with_stats(value)
+    ``structured`` marks a value that is a whole receipt field rather than free
+    prose: every Bearer token there is a credential.
+    """
+
+    redacted, changed, _stats = redact_text_with_stats(value, structured=structured)
     return redacted.replace(LOCAL_PATH_REDACTION, REDACTED_VALUE), changed
 
 
-def redact_text_with_stats(value: str) -> tuple[str, bool, dict[str, int]]:
+def redact_text_with_stats(value: str, *, structured: bool = False) -> tuple[str, bool, dict[str, int]]:
     """Redact shared forms and expose coarse category counts to importers."""
 
     redacted, urls, url_secret_count = _protect_http_urls(value)
-    redacted, marker_count = _redact_common_secret_markers(redacted)
+    redacted, marker_count = _redact_common_secret_markers(redacted, prose=not structured)
     redacted, assignment_count = _redact_sensitive_assignments(redacted)
     secret_count = url_secret_count + marker_count + assignment_count
     path_count = len(_LOCAL_PATH.findall(redacted))
@@ -169,8 +219,12 @@ def contains_bare_secret_token(value: str) -> bool:
     return bool(_BARE_TOKEN.search(value))
 
 
-def redact_value(value: Any) -> tuple[Any, bool]:
-    """Redact nested receipt values while preserving JSON-compatible structure."""
+def redact_value(value: Any, *, structured: bool = True) -> tuple[Any, bool]:
+    """Redact nested values while preserving JSON-compatible structure.
+
+    ``structured`` marks receipt fields, where every Bearer token is a credential;
+    prose payloads (plan and packet text) pass ``False`` to share ``redact_text`` semantics.
+    """
 
     if isinstance(value, dict):
         result: dict[Any, Any] = {}
@@ -180,7 +234,7 @@ def redact_value(value: Any) -> tuple[Any, bool]:
                 result[key] = REDACTED_VALUE
                 changed = True
                 continue
-            nested, nested_changed = redact_value(item)
+            nested, nested_changed = redact_value(item, structured=structured)
             result[key] = nested
             changed = changed or nested_changed
         return result, changed
@@ -188,12 +242,12 @@ def redact_value(value: Any) -> tuple[Any, bool]:
         result_list: list[Any] = []
         changed = False
         for item in value:
-            nested, nested_changed = redact_value(item)
+            nested, nested_changed = redact_value(item, structured=structured)
             result_list.append(nested)
             changed = changed or nested_changed
         return result_list, changed
     if isinstance(value, str):
-        return redact_text(value)
+        return redact_text(value, structured=structured)
     return value, False
 
 
@@ -213,6 +267,10 @@ def _replace_sensitive_assignment(match: re.Match[str]) -> str:
     return f"{key}{match.group('separator')}{replacement}"
 
 
+def _replace_prose_bearer(match: re.Match[str]) -> str:
+    return f"{match.group('header') or ''}Bearer {REDACTED_VALUE}"
+
+
 def _replace_matches(pattern: re.Pattern[str], value: str, replacement: str) -> tuple[str, int]:
     """Apply a fixed replacement and count only matches in the input."""
 
@@ -220,10 +278,15 @@ def _replace_matches(pattern: re.Pattern[str], value: str, replacement: str) -> 
     return pattern.sub(replacement, value), len(matches)
 
 
-def _redact_common_secret_markers(value: str) -> tuple[str, int]:
+def _redact_common_secret_markers(value: str, *, prose: bool = False) -> tuple[str, int]:
+    """Apply shared credential markers; ``prose`` keeps non-credential Bearer prose."""
+
     value, cookie_count = _COOKIE_HEADER.subn(_replace_sensitive_assignment, value)
     value, private_key_count = _replace_matches(_PRIVATE_KEY, value, REDACTED_VALUE)
-    value, bearer_count = _replace_matches(_BEARER, value, f"Bearer {REDACTED_VALUE}")
+    if prose:
+        value, bearer_count = _PROSE_BEARER.subn(_replace_prose_bearer, value)
+    else:
+        value, bearer_count = _replace_matches(_BEARER, value, f"Bearer {REDACTED_VALUE}")
     value, token_count = _replace_matches(_BARE_TOKEN, value, REDACTED_VALUE)
     return value, cookie_count + private_key_count + bearer_count + token_count
 
@@ -459,7 +522,7 @@ def _is_sensitive_query_key(key: str) -> bool:
 
 
 def _quoted_redaction(value: str) -> str:
-    quote = re.match(r"\\*[\"']", value)
+    quote = re.match(_ESCAPED_QUOTE, value)
     if quote:
         return f"{quote[0]}{REDACTED_VALUE}{quote[0]}"
     return REDACTED_VALUE
