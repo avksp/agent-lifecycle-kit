@@ -770,6 +770,33 @@ class PythonQualityValidatorTests(unittest.TestCase):
             self.assertIn("quality-command-scope-mismatch", codes)
             self.assertFalse({"coverage-artifact-missing", "coverage-artifact-invalid"} & codes)
 
+    def test_static_only_receipt_without_run_directory_is_blocked(self) -> None:
+        # A static-only receipt is current by definition: with no coverage artifact to expose
+        # borrowed output, a missing run directory must never fall through the legacy path.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            policy_path, run_path, run = _static_only_fixture(root)
+
+            def validate(value: dict) -> dict:
+                run_path.write_text(json.dumps(value), encoding="utf-8")
+                return validate_quality(
+                    repository_root=root, policy_path=policy_path, run_receipt_path=run_path, work_root=root / "work"
+                )
+
+            checked = validate(run)
+            self.assertEqual(checked["status"], "PASS", checked["blockers"])
+            for label, mutate in (
+                ("removed", lambda value: value.pop("runDirectory")),
+                ("empty", lambda value: value.update(runDirectory="")),
+                ("null", lambda value: value.update(runDirectory=None)),
+            ):
+                with self.subTest(run_directory=label):
+                    unbound = copy.deepcopy(run)
+                    mutate(unbound)
+                    checked = validate(unbound)
+                    self.assertEqual(checked["status"], "FAIL")
+                    self.assertEqual(checked["blockers"], [{"code": "quality-run-directory-invalid"}])
+
     def test_static_only_receipt_refuses_any_coverage_or_proof_claim(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

@@ -29,6 +29,9 @@ STATIC_QUALITY_MARKER = (
     "--package-root src/agent_lifecycle --tests-root tests --test-top-level ."
 )
 PACKAGING_SMOKE_MARKER = "tests/package/run_packaging_smoke.py"
+FAST_CI_JOBS = ("lint-and-types", "unit-and-security-fast", "wheel-build-smoke", "macos-smoke")
+# A job-level key sits at four spaces; a step-level ``if:`` sits at eight and stays allowed.
+JOB_CONDITIONAL_RE = re.compile(r"(?m)^    if[ \t]*:")
 
 
 def validate_ci_security(
@@ -70,11 +73,17 @@ def validate_ci_security(
     return {**body, "validationDigest": digest_value(body)}
 
 
+def _job_source(text: str, job: str) -> str:
+    """Return the raw body of one top-level workflow job."""
+
+    block = re.search(rf"(?ms)^  {re.escape(job)}:\n(.*?)(?=^  [\w-]+:\n|\Z)", text)
+    return block.group(1) if block else ""
+
+
 def _job_block(text: str, job: str) -> str:
     """Return the whitespace-normalized body of one top-level workflow job."""
 
-    block = re.search(rf"(?ms)^  {re.escape(job)}:\n(.*?)(?=^  [\w-]+:\n|\Z)", text)
-    return " ".join(block.group(1).split()) if block else ""
+    return " ".join(_job_source(text, job).split())
 
 
 def _ci_discovery_blockers(text: str, relative: str) -> list[dict[str, str]]:
@@ -112,12 +121,20 @@ def _fast_ci_blockers(text: str, relative: str) -> list[dict[str, str]]:
     lint = _job_block(text, "lint-and-types")
     if STATIC_QUALITY_MARKER not in lint:
         blockers.append({"code": "canonical-test-top-level-missing", "path": relative, "job": "lint-and-types"})
+    if "--static-only" not in lint:
+        blockers.append({"code": "fast-ci-static-only-missing", "path": relative, "job": "lint-and-types"})
     if "validate_python_quality.py" not in lint:
         blockers.append({"code": "quality-evidence-not-validated", "path": relative, "job": "lint-and-types"})
     if "--qualified-coverage" in lint:
         blockers.append({"code": "fast-quality-uses-reuse-proof", "path": relative, "job": "lint-and-types"})
     if PACKAGING_SMOKE_MARKER not in _job_block(text, "wheel-build-smoke"):
         blockers.append({"code": "packaging-smoke-missing", "path": relative, "job": "wheel-build-smoke"})
+    # A disabled fast job still reports success: no fast job may be conditional.
+    blockers.extend(
+        {"code": "fast-ci-job-conditional", "path": relative, "job": job}
+        for job in FAST_CI_JOBS
+        if JOB_CONDITIONAL_RE.search(_job_source(text, job))
+    )
     if QUALIFICATION_SCRIPT in text:
         blockers.append({"code": "pr-workflow-uses-qualification-script", "path": relative})
     return blockers

@@ -483,6 +483,10 @@ def _run_directory_blockers(
 ) -> list[dict[str, Any]]:
     # Known historical v1 receipts have no run-directory metadata. Current
     # runner receipts must keep every artifact in their unique invocation.
+    # A static-only receipt is current by definition: no coverage artifact exists
+    # to expose output borrowed from another invocation, so its directory is mandatory.
+    if static_only and not run.get("runDirectory"):
+        return [{"code": "quality-run-directory-invalid"}]
     if "runDirectory" not in run:
         return [{"code": "quality-run-directory-invalid"}] if qualified else []
     value = run["runDirectory"]
