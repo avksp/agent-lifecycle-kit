@@ -26,7 +26,9 @@ QUALIFICATION_STEP = (
 
 class CiSecurityValidatorTests(unittest.TestCase):
     def test_current_ci_and_test_loader_pass(self) -> None:
-        result = validate_ci_security(workflow_root=ROOT / ".github/workflows", tests_root=ROOT / "tests", repository_root=ROOT)
+        result = validate_ci_security(
+            workflow_root=ROOT / ".github/workflows", tests_root=ROOT / "tests", repository_root=ROOT
+        )
 
         self.assertEqual(result["status"], "PASS", result["blockers"])
         self.assertEqual(result["loader"]["loaderErrors"], [])
@@ -89,6 +91,20 @@ class CiSecurityValidatorTests(unittest.TestCase):
         )
 
         self.assert_blocked(result, "quality-evidence-not-validated", job="lint-and-types")
+
+    def test_fast_ci_with_conditional_fast_job_is_blocked(self) -> None:
+        # Commands stay intact; only the job-level condition disables the job.
+        disabled = "    if: ${{ false }}\n"
+        for job in ("lint-and-types", "unit-and-security-fast", "wheel-build-smoke", "macos-smoke"):
+            with self.subTest(job=job):
+                result = self._validate_mutated("ci.yml", f"  {job}:\n", f"  {job}:\n" + disabled, job=job)
+
+                self.assert_blocked(result, "fast-ci-job-conditional", job=job)
+
+    def test_fast_ci_without_static_only_quality_is_blocked(self) -> None:
+        result = self._validate_mutated("ci.yml", "--static-only", "--full-coverage")
+
+        self.assert_blocked(result, "fast-ci-static-only-missing", job="lint-and-types")
 
     def test_fast_ci_with_qualified_coverage_is_blocked(self) -> None:
         result = self._validate_mutated("ci.yml", "--static-only", "--static-only --qualified-coverage")
