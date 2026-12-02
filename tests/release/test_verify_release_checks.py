@@ -30,9 +30,12 @@ REF = f"/repos/{REPOSITORY}/git/ref/tags/{TAG}"
 OUTER = f"/repos/{REPOSITORY}/git/tags/{OUTER_TAG}"
 INNER = f"/repos/{REPOSITORY}/git/tags/{INNER_TAG}"
 CHECKS = f"/repos/{REPOSITORY}/commits/{SHA}/check-runs"
-# filter=all: the default ``latest`` would hide an older failed attempt behind a newer re-run.
+# filter=all: the proof keeps every attempt, the older ones the default ``latest`` filter hides.
 FIRST_PAGE = f"{CHECKS}?per_page=100&filter=all"
 SECOND_PAGE = f"{CHECKS}?per_page=100&filter=all&page=2"
+# Branch protection names a required check by (app id, context); the release checks are GitHub Actions jobs.
+GITHUB_ACTIONS = {"id": 15368, "slug": "github-actions"}
+OTHER_APP = {"id": 4242, "slug": "someone-else"}
 
 
 class Router:
@@ -76,7 +79,12 @@ class _Response:
 
 
 def _run(
-    name: str, identifier: int, sha: str = SHA, status: str = "completed", conclusion: str | None = "success"
+    name: str,
+    identifier: int,
+    sha: str = SHA,
+    status: str = "completed",
+    conclusion: str | None = "success",
+    app: Any = GITHUB_ACTIONS,
 ) -> dict[str, Any]:
     return {
         "id": identifier,
@@ -87,7 +95,7 @@ def _run(
         "started_at": "2026-12-01T10:00:00Z",
         "completed_at": "2026-12-01T10:05:00Z" if status == "completed" else None,
         "html_url": f"https://github.com/{REPOSITORY}/runs/{identifier}",
-        "app": {"slug": "github-actions"},
+        "app": dict(app) if isinstance(app, dict) else app,
         "check_suite": {"id": 7},
     }
 
@@ -168,6 +176,9 @@ class VerifyReleaseChecksTests(unittest.TestCase):
         )
         self.assertEqual([run["name"] for run in proof["checkRuns"]], REQUIRED)
         self.assertEqual(set(proof["checkRuns"][0]), set(vrc.CHECK_RUN_FIELDS))
+        self.assertIn("app", vrc.CHECK_RUN_FIELDS)
+        # The proof keeps the (app id, slug) pair branch protection matches on, nothing else about the app.
+        self.assertEqual([run["app"] for run in proof["checkRuns"]], [GITHUB_ACTIONS] * len(REQUIRED))
         self.assertEqual(datetime.fromisoformat(proof["generatedAt"]).utcoffset(), timedelta(0))
         self.assertEqual(self.router.paths, [REF, FIRST_PAGE])
         self.assertEqual(self.router.requests[0][1]["Authorization"], "Bearer " + "g" * 24)
@@ -178,6 +189,7 @@ class VerifyReleaseChecksTests(unittest.TestCase):
         self.assertEqual(vrc.API, "https://api.github.com")
         self.assertEqual((vrc.MAX_TAG_HOPS, vrc.MAX_PAGES, vrc.PER_PAGE), (3, 10, 100))
         self.assertEqual(vrc.MAX_RESPONSE_BYTES, 2 * 1024 * 1024)
+        self.assertEqual((vrc.GITHUB_ACTIONS_APP_ID, vrc.GITHUB_ACTIONS_APP_SLUG), (15368, "github-actions"))
         self.assertGreater(vrc.TIMEOUT_SECONDS, 0)
         # The API base is fixed: the CLI offers no override.
         with (
@@ -220,29 +232,121 @@ class VerifyReleaseChecksTests(unittest.TestCase):
                 routes = _passing(_run(REQUIRED[0], 1, status=status, conclusion=None))
                 self._refused(routes, vrc.CheckRunError, "pending-check")
 
-    def test_duplicate_check_runs_pass_only_when_all_succeeded(self) -> None:
-        runs = [_run(name, number) for number, name in enumerate(REQUIRED, 1)]
+    def test_duplicate_check_runs_pass_when_the_latest_attempt_succeeded(self) -> None:
+        runs = [_run(name, number) for number, name in enumerate(REQUIRED, 2)]
 
-        self.assertEqual(
-            len(self._verify(_passing() | {FIRST_PAGE: _page(*runs, _run(REQUIRED[0], 9))})["checkRuns"]),
-            len(REQUIRED) + 1,
+        # A newer successful repeat passes and every attempt stays in the proof.
+        proof = self._verify(_passing() | {FIRST_PAGE: _page(*runs, _run(REQUIRED[0], 9))})
+        self.assertEqual(len(proof["checkRuns"]), len(REQUIRED) + 1)
+        # A newer failed repeat is the latest attempt, so it decides.
+        self._refused(
+            _passing() | {FIRST_PAGE: _page(*runs, _run(REQUIRED[0], 9, conclusion="failure"))},
+            vrc.CheckRunError,
+            "failed-check",
         )
-        refused = _passing() | {FIRST_PAGE: _page(*runs, _run(REQUIRED[0], 9, conclusion="failure"))}
-        self._refused(refused, vrc.CheckRunError, "failed-check")
 
-    def test_older_failed_attempt_cannot_hide_behind_a_newer_rerun(self) -> None:
-        # GitHub's default ``latest`` filter would show only the newer success; filter=all lists every attempt.
-        older = _run(REQUIRED[0], 9, conclusion="failure")
-        older.update(started_at="2026-11-30T10:00:00Z", completed_at="2026-11-30T10:05:00Z")
-        newer = _run(REQUIRED[0], 1)
-        rest = [_run(name, number) for number, name in enumerate(REQUIRED[1:], 2)]
+    def test_newer_successful_rerun_supersedes_an_older_failed_attempt(self) -> None:
+        # filter=all keeps the older attempt in the proof as evidence; the greatest id, the latest attempt, decides.
+        older, newer = _run(REQUIRED[0], 1, conclusion="failure"), _run(REQUIRED[0], 9)
+        rest = [_run(name, number) for number, name in enumerate(REQUIRED[1:], 100)]
         for attempts in ((older, newer), (newer, older)):
             with self.subTest(attempts=[run["id"] for run in attempts]):
-                refusal = self._refused(
-                    _passing() | {FIRST_PAGE: _page(*attempts, *rest)}, vrc.CheckRunError, "failed-check"
-                )
-                self.assertIn("failure", str(refusal))
+                proof = self._verify(_passing() | {FIRST_PAGE: _page(*attempts, *rest)})
+                self.assertIs(proof["verified"], True)
+                self.assertEqual(sorted(run["id"] for run in proof["checkRuns"] if run["name"] == REQUIRED[0]), [1, 9])
                 self.assertEqual(self.router.paths, [REF, FIRST_PAGE])
+        # An older pending attempt is superseded the same way, whichever page lists it.
+        older_queued = _run(REQUIRED[0], 1, status="queued", conclusion=None)
+        first = _passing() | {FIRST_PAGE: _page(older_queued, newer, *rest)}
+        self.assertIs(self._verify(first)["verified"], True)
+        pages = {
+            REF: _ref(),
+            FIRST_PAGE: _page(newer, *rest[:2], total=len(rest) + 2),
+            SECOND_PAGE: _page(older_queued, *rest[2:], total=len(rest) + 2),
+        }
+        links = {FIRST_PAGE: f'<{vrc.API}{SECOND_PAGE}>; rel="next"'}
+        self.assertIs(self._verify(pages, links)["verified"], True)
+        self.assertEqual(self.router.paths, [REF, FIRST_PAGE, SECOND_PAGE])
+
+    def test_newest_attempt_failed_or_pending_is_refused(self) -> None:
+        older_success = _run(REQUIRED[0], 1)
+        rest = [_run(name, number) for number, name in enumerate(REQUIRED[1:], 100)]
+        for newer, code in (
+            (_run(REQUIRED[0], 9, conclusion="failure"), "failed-check"),
+            (_run(REQUIRED[0], 9, status="in_progress", conclusion=None), "pending-check"),
+        ):
+            with self.subTest(code=code):
+                refusal = self._refused(
+                    _passing() | {FIRST_PAGE: _page(newer, older_success, *rest)}, vrc.CheckRunError, code
+                )
+                self.assertEqual(len(refusal.proof["checkRuns"]), len(REQUIRED) + 1)
+
+    def test_required_check_from_another_app_is_refused(self) -> None:
+        rest = [_run(name, number) for number, name in enumerate(REQUIRED[1:], 100)]
+        trusted, foreign = _run(REQUIRED[0], 1), _run(REQUIRED[0], 9, app=OTHER_APP)
+        older_foreign, newer_trusted = _run(REQUIRED[0], 1, app=OTHER_APP), _run(REQUIRED[0], 9)
+        # Alone, newer than a trusted success and older than one, in either response order: any run of a required
+        # name from another app is refused, whichever attempt carries the greatest id.
+        for attempts in (
+            (foreign,),
+            (trusted, foreign),
+            (foreign, trusted),
+            (older_foreign, newer_trusted),
+            (newer_trusted, older_foreign),
+        ):
+            with self.subTest(attempts=[(run["id"], run["app"]["slug"]) for run in attempts]):
+                refusal = self._refused(
+                    _passing() | {FIRST_PAGE: _page(*attempts, *rest)},
+                    vrc.CheckRunError,
+                    "untrusted-check-app",
+                )
+                self.assertIn(REQUIRED[0], str(refusal))
+                self.assertIn("someone-else", str(refusal))
+                self.assertNotEqual(refusal.next_action, vrc.CheckRunError.default_action)
+                self.assertIn("do not publish", refusal.next_action)
+                self.assertIn(f"app id {vrc.GITHUB_ACTIONS_APP_ID}", refusal.next_action)
+                self.assertEqual(self.router.paths, [REF, FIRST_PAGE])
+        # Both halves of the pair must match: the familiar slug under another app id is still not the protected check.
+        for app in ({"id": vrc.GITHUB_ACTIONS_APP_ID, "slug": "someone-else"}, {**OTHER_APP, "slug": "github-actions"}):
+            with self.subTest(app=app):
+                self._refused(
+                    _passing() | {FIRST_PAGE: _page(trusted, _run(REQUIRED[0], 9, app=app), *rest)},
+                    vrc.CheckRunError,
+                    "untrusted-check-app",
+                )
+        # A foreign run under a name that is not required is evidence, not a refusal.
+        routes = _passing()
+        routes[FIRST_PAGE]["check_runs"].append(_run("deploy / docs", 99, app=OTHER_APP))
+        routes[FIRST_PAGE]["total_count"] = len(REQUIRED) + 1
+        proof = self._verify(routes)
+        self.assertIs(proof["verified"], True)
+        self.assertEqual(proof["checkRuns"][-1]["app"], OTHER_APP)
+
+    def test_missing_or_malformed_app_is_refused(self) -> None:
+        without_app = {key: value for key, value in _run(REQUIRED[0], 1).items() if key != "app"}
+        cases = (
+            ("missing", without_app),
+            ("null", _run(REQUIRED[0], 1, app=None)),
+            ("empty", _run(REQUIRED[0], 1, app={})),
+            ("no id", _run(REQUIRED[0], 1, app={"slug": "github-actions"})),
+            ("no slug", _run(REQUIRED[0], 1, app={"id": 15368})),
+            ("string id", _run(REQUIRED[0], 1, app={"id": "15368", "slug": "github-actions"})),
+            ("float id", _run(REQUIRED[0], 1, app={"id": 15368.0, "slug": "github-actions"})),
+            ("bool id", _run(REQUIRED[0], 1, app={"id": True, "slug": "github-actions"})),
+            ("zero id", _run(REQUIRED[0], 1, app={"id": 0, "slug": "github-actions"})),
+            ("numeric slug", _run(REQUIRED[0], 1, app={"id": 15368, "slug": 7})),
+            ("empty slug", _run(REQUIRED[0], 1, app={"id": 15368, "slug": ""})),
+            ("not an object", _run(REQUIRED[0], 1, app="github-actions")),
+            ("a list", _run(REQUIRED[0], 1, app=[])),
+        )
+        for label, run in cases:
+            with self.subTest(app=label):
+                self._refused(_passing(run), vrc.ProviderUnavailable, "malformed")
+        # The whole listing is refused, whichever run carries the malformed app.
+        routes = _passing()
+        routes[FIRST_PAGE]["check_runs"].append(_run("deploy / docs", 99, app=None))
+        routes[FIRST_PAGE]["total_count"] = len(REQUIRED) + 1
+        self._refused(routes, vrc.ProviderUnavailable, "malformed")
 
     def test_check_run_for_another_commit_is_refused(self) -> None:
         refusal = self._refused(_passing(_run(REQUIRED[0], 1, sha=OTHER_SHA)), vrc.CheckRunError, "stale-check-run")
@@ -326,7 +430,7 @@ class VerifyReleaseChecksTests(unittest.TestCase):
         self.assertEqual(self.router.paths, [REF, FIRST_PAGE])
         self._refused(routes, vrc.ProviderUnavailable, "inconsistent-listing")
         # An endless listing (the last page links back to the second) stops after exactly ten pages.
-        pages = [FIRST_PAGE, *[f"{CHECKS}?per_page=100&page={number}" for number in range(2, 13)]]
+        pages = [FIRST_PAGE, *[f"{CHECKS}?per_page=100&filter=all&page={number}" for number in range(2, 13)]]
         endless = {REF: _ref(), **{path: _page(total=0) for path in pages}}
         links = {path: f'<{vrc.API}{following}>; rel="next"' for path, following in pairwise([*pages, pages[1]])}
         self._refused(endless, vrc.ProviderUnavailable, "too-many-pages", links)
@@ -388,6 +492,54 @@ class VerifyReleaseChecksTests(unittest.TestCase):
         ):
             with self.subTest(link=link):
                 self._refused(routes, vrc.ProviderUnavailable, code, {FIRST_PAGE: link})
+
+    def test_next_link_must_continue_the_all_attempts_listing(self) -> None:
+        runs = [_run(name, number) for number, name in enumerate(REQUIRED, 1)]
+        routes = {
+            REF: _ref(),
+            FIRST_PAGE: _page(*runs[:2], total=len(runs)),
+            SECOND_PAGE: _page(*runs[2:], total=len(runs)),
+        }
+
+        def next_link(query: str | None) -> dict[str, str]:
+            # No route exists for any other query: a wrongly followed link fails the test with a KeyError.
+            return {FIRST_PAGE: f'<{vrc.API}{CHECKS}{"" if query is None else "?" + query}>; rel="next"'}
+
+        # The form GitHub sends is followed, whatever the parameter order or encoding, and asked for canonically.
+        for query in (
+            "per_page=100&filter=all&page=2",
+            "filter=all&page=2&per_page=100",
+            "page=2&per_page=100&filter=all",
+            "filter=%61ll&per_page=100&page=2",
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(len(self._verify(routes, next_link(query))["checkRuns"]), len(REQUIRED))
+                self.assertEqual(self.router.paths, [REF, FIRST_PAGE, SECOND_PAGE])
+        # A continuation that drops filter=all, narrows the listing or pads the page is refused before any request.
+        for query in (
+            None,  # no query at all
+            "per_page=100&page=2",  # filter omitted: GitHub then answers the default filter=latest, older attempts hidden
+            "per_page=100&filter=latest&page=2",
+            "per_page=100&filter=all&page=2&check_name=lint-and-types",
+            "per_page=100&filter=all&page=2&status=success",
+            "per_page=100&filter=all&page=2&app_id=15368",
+            "per_page=100&filter=all&page=2&check_suite_id=7",
+            "per_page=100&filter=all&page=2&created_after=2026-12-01",
+            "per_page=100&filter=all&page=2&check_name=",  # an empty value still is a parameter
+            "per_page=50&filter=all&page=2",
+            "per_page=100&filter=all",  # page omitted
+            "per_page=100&filter=all&page=two",
+            "per_page=100&filter=all&page=1.5",
+            "per_page=100&filter=all&page=-1",
+            "per_page=100&filter=all&page=+2",
+            "per_page=100&filter=all&page=02",
+            "per_page=100&filter=all&page=0",
+            "per_page=100&filter=all&filter=all&page=2",  # a repeated parameter
+        ):
+            with self.subTest(query=query):
+                refusal = self._refused(routes, vrc.ProviderUnavailable, "unexpected-next-page", next_link(query))
+                self.assertEqual(self.router.paths, [REF, FIRST_PAGE])
+                self.assertIs(refusal.proof["verified"], False)
 
     def test_non_json_and_oversized_responses_are_refused(self) -> None:
         for body, code in (
@@ -487,6 +639,19 @@ class VerifyReleaseChecksTests(unittest.TestCase):
         self.assertIs(proof["verified"], False)
         self.assertEqual((proof["error"]["code"], proof["sha"]), ("failed-check", SHA))
         self.assertTrue(proof["error"]["nextAction"])
+        self.assertEqual(self.step_output, "")
+
+    def test_cli_untrusted_app_refusal_writes_evidence_and_no_step_output(self) -> None:
+        routes = _passing(_run(REQUIRED[0], 1, app=OTHER_APP))
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence = Path(tmp) / "proof.json"
+            self.assertEqual(self._main(Path(tmp), routes, "--out", str(evidence)), 1)
+            proof = json.loads(evidence.read_text(encoding="utf-8"))
+        self.assertEqual((proof["verified"], proof["error"]["code"]), (False, "untrusted-check-app"))
+        self.assertIn("do not publish", proof["error"]["nextAction"])
+        self.assertEqual(
+            [run["app"] for run in proof["checkRuns"]], [OTHER_APP, *[GITHUB_ACTIONS] * (len(REQUIRED) - 1)]
+        )
         self.assertEqual(self.step_output, "")
 
     def test_cli_recheck_without_evidence_writes_nothing(self) -> None:
