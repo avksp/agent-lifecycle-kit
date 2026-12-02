@@ -48,6 +48,8 @@ jobs:
           uv pip install --python .venv/bin/python --no-deps --no-build-isolation -e .
           echo "CELL_VENV_PYTHON=$PWD/.venv/bin/python" >> "$GITHUB_ENV"
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Restore versioned release test fixture
+        run: '"$CELL_VENV_PYTHON" -m zipfile -e fixtures/release-2-16-tests.zip tasks/release-2-16'
       - name: Validate repository hygiene
         run: >-
           "$CELL_VENV_PYTHON" tools/release/validate_repository_hygiene.py
