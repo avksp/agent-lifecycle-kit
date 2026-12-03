@@ -33,6 +33,11 @@ CHECKS = f"/repos/{REPOSITORY}/commits/{SHA}/check-runs"
 # filter=all: the proof keeps every attempt, the older ones the default ``latest`` filter hides.
 FIRST_PAGE = f"{CHECKS}?per_page=100&filter=all"
 SECOND_PAGE = f"{CHECKS}?per_page=100&filter=all&page=2"
+# A continuation names the repository by number, not by owner/name; the number is what GitHub reports for it.
+REPOSITORY_INFO = f"/repos/{REPOSITORY}"
+REPOSITORY_ID = 65600975
+NUMERIC_CHECKS = f"/repositories/{REPOSITORY_ID}/commits/{SHA}/check-runs"
+NUMERIC_SECOND_PAGE = f"{NUMERIC_CHECKS}?per_page=100&filter=all&page=2"
 # Branch protection names a required check by (app id, context); the release checks are GitHub Actions jobs.
 GITHUB_ACTIONS = {"id": 15368, "slug": "github-actions"}
 OTHER_APP = {"id": 4242, "slug": "someone-else"}
@@ -110,6 +115,10 @@ def _ref(sha: str = SHA, kind: str = "commit") -> dict[str, Any]:
 
 def _tag_object(sha: str, kind: str) -> dict[str, Any]:
     return {"tag": TAG, "object": {"sha": sha, "type": kind}}
+
+
+def _repository(identifier: Any = REPOSITORY_ID) -> dict[str, Any]:
+    return {"id": identifier, "name": "octo-repo", "full_name": REPOSITORY, "private": False}
 
 
 def _passing(first: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -420,6 +429,7 @@ class VerifyReleaseChecksTests(unittest.TestCase):
         proof = self._verify(routes, links)
 
         self.assertEqual(len(proof["checkRuns"]), len(REQUIRED))
+        # A continuation on the original path is followed without asking GitHub for anything else.
         self.assertEqual(self.router.paths, [REF, FIRST_PAGE, SECOND_PAGE])
         self._refused(
             routes,
@@ -429,12 +439,13 @@ class VerifyReleaseChecksTests(unittest.TestCase):
         )
         self.assertEqual(self.router.paths, [REF, FIRST_PAGE])
         self._refused(routes, vrc.ProviderUnavailable, "inconsistent-listing")
-        # An endless listing (the last page links back to the second) stops after exactly ten pages.
+        # An endless listing (the last page links back to the second) stops after exactly ten pages, asked for on
+        # the original path only: no route exists for the repository, so a request for it fails with a KeyError.
         pages = [FIRST_PAGE, *[f"{CHECKS}?per_page=100&filter=all&page={number}" for number in range(2, 13)]]
         endless = {REF: _ref(), **{path: _page(total=0) for path in pages}}
         links = {path: f'<{vrc.API}{following}>; rel="next"' for path, following in pairwise([*pages, pages[1]])}
         self._refused(endless, vrc.ProviderUnavailable, "too-many-pages", links)
-        self.assertEqual(len(self.router.paths), 11)
+        self.assertEqual(self.router.paths, [REF, *pages[:10]])
 
     def test_listing_must_report_exactly_as_many_unique_runs_as_its_total(self) -> None:
         runs = [_run(name, number) for number, name in enumerate(REQUIRED, 1)]
@@ -540,6 +551,151 @@ class VerifyReleaseChecksTests(unittest.TestCase):
                 refusal = self._refused(routes, vrc.ProviderUnavailable, "unexpected-next-page", next_link(query))
                 self.assertEqual(self.router.paths, [REF, FIRST_PAGE])
                 self.assertIs(refusal.proof["verified"], False)
+
+    def test_next_link_naming_the_repository_by_number_is_followed_on_the_original_path(self) -> None:
+        # GitHub's rel="next" for a check run listing names the repository by number, not by owner/name.
+        runs = [_run(name, number) for number, name in enumerate(REQUIRED, 1)]
+        routes = {
+            REF: _ref(),
+            FIRST_PAGE: _page(*runs[:2], total=len(runs)),
+            SECOND_PAGE: _page(*runs[2:], total=len(runs)),
+            REPOSITORY_INFO: _repository(),
+        }
+        # No route exists for the numeric path: a request for it fails the test with a KeyError.
+        link = f'<{vrc.API}{NUMERIC_SECOND_PAGE}>; rel="next", <{vrc.API}{NUMERIC_SECOND_PAGE}>; rel="last"'
+
+        proof = self._verify(routes, {FIRST_PAGE: link})
+
+        self.assertIs(proof["verified"], True)
+        self.assertEqual(len(proof["checkRuns"]), len(REQUIRED))
+        self.assertEqual(self.router.paths, [REF, FIRST_PAGE, REPOSITORY_INFO, SECOND_PAGE])
+        # Its query is read exactly as strictly as on the original path: followed whatever the order or encoding...
+        for query in ("filter=all&page=2&per_page=100", "page=2&filter=%61ll&per_page=100"):
+            with self.subTest(query=query):
+                links = {FIRST_PAGE: f'<{vrc.API}{NUMERIC_CHECKS}?{query}>; rel="next"'}
+                self.assertEqual(len(self._verify(routes, links)["checkRuns"]), len(REQUIRED))
+                self.assertEqual(self.router.paths, [REF, FIRST_PAGE, REPOSITORY_INFO, SECOND_PAGE])
+        # ...and refused when it narrows the listing, before the repository's number is asked for.
+        for query in (
+            "per_page=100&page=2",
+            "per_page=100&filter=latest&page=2",
+            "per_page=100&filter=all&page=2&check_name=lint-and-types",
+        ):
+            with self.subTest(query=query):
+                links = {FIRST_PAGE: f'<{vrc.API}{NUMERIC_CHECKS}?{query}>; rel="next"'}
+                self._refused(routes, vrc.ProviderUnavailable, "unexpected-next-page", links)
+                self.assertEqual(self.router.paths, [REF, FIRST_PAGE])
+
+    def test_next_link_naming_another_repository_by_number_is_refused(self) -> None:
+        # A path of the right shape is the listing only with the repository's own number, which is asked for to tell.
+        runs = [_run(name, number) for number, name in enumerate(REQUIRED, 1)]
+        routes = {REF: _ref(), FIRST_PAGE: _page(*runs[:2], total=len(runs)), REPOSITORY_INFO: _repository()}
+        path = f"/repositories/{REPOSITORY_ID + 1}/commits/{SHA}/check-runs"
+        links = {FIRST_PAGE: f'<{vrc.API}{path}?per_page=100&filter=all&page=2>; rel="next"'}
+
+        refusal = self._refused(routes, vrc.ProviderUnavailable, "unexpected-next-page", links)
+
+        self.assertEqual(self.router.paths, [REF, FIRST_PAGE, REPOSITORY_INFO])
+        self.assertIs(refusal.proof["verified"], False)
+
+    def test_next_link_of_a_path_no_form_of_the_listing_takes_is_refused_without_the_lookup(self) -> None:
+        # Only a path shaped like the numeric listing of this commit is worth asking for the number: anything else
+        # is refused on sight. No route answers a request for the repository: one would fail the test with a KeyError.
+        runs = [_run(name, number) for number, name in enumerate(REQUIRED, 1)]
+        routes = {REF: _ref(), FIRST_PAGE: _page(*runs[:2], total=len(runs))}
+        for path in (
+            f"/repositories/{REPOSITORY_ID}/commits/{OTHER_SHA}/check-runs",  # numeric-looking, another commit's
+            f"/repositories/0/commits/{SHA}/check-runs",  # zero
+            f"/repositories/abc/commits/{SHA}/check-runs",  # not a number
+            f"/repositories/{REPOSITORY}/commits/{SHA}/check-runs",  # owner/name in the number's place
+            f"/repositories/0{REPOSITORY_ID}/commits/{SHA}/check-runs",  # padded: not how GitHub writes a number
+            f"/repositories/+{REPOSITORY_ID}/commits/{SHA}/check-runs",  # signed
+            f"/repositories/{REPOSITORY_ID}/issues",  # not the listing
+            f"/repos/someone-else/octo-repo/commits/{SHA}/check-runs",  # another repository by name
+        ):
+            with self.subTest(path=path):
+                links = {FIRST_PAGE: f'<{vrc.API}{path}?per_page=100&filter=all&page=2>; rel="next"'}
+                refusal = self._refused(routes, vrc.ProviderUnavailable, "unexpected-next-page", links)
+                self.assertEqual(self.router.paths, [REF, FIRST_PAGE])
+                self.assertIs(refusal.proof["verified"], False)
+
+    def test_next_link_on_the_original_path_never_asks_for_the_repository_number(self) -> None:
+        # Only a continuation written with the repository's number needs that number: one on the original path is
+        # followed whatever GitHub would answer about the repository, here a refusal.
+        runs = [_run(name, number) for number, name in enumerate(REQUIRED, 1)]
+        routes = {
+            REF: _ref(),
+            FIRST_PAGE: _page(*runs[:2], total=len(runs)),
+            SECOND_PAGE: _page(*runs[2:], total=len(runs)),
+            REPOSITORY_INFO: _http_error(REPOSITORY_INFO, 403, "Forbidden"),
+        }
+        links = {FIRST_PAGE: f'<{vrc.API}{SECOND_PAGE}>; rel="next", <{vrc.API}{SECOND_PAGE}>; rel="last"'}
+
+        proof = self._verify(routes, links)
+
+        self.assertIs(proof["verified"], True)
+        self.assertEqual(len(proof["checkRuns"]), len(REQUIRED))
+        self.assertEqual(self.router.paths, [REF, FIRST_PAGE, SECOND_PAGE])
+
+    def test_repository_number_must_be_a_positive_integer(self) -> None:
+        runs = [_run(name, number) for number, name in enumerate(REQUIRED, 1)]
+        links = {FIRST_PAGE: f'<{vrc.API}{NUMERIC_SECOND_PAGE}>; rel="next"'}
+        for label, body in (
+            ("string", _repository("65600975")),
+            ("float", _repository(65600975.0)),
+            ("bool", _repository(True)),
+            ("zero", _repository(0)),
+            ("negative", _repository(-1)),
+            ("missing", {"name": "octo-repo"}),
+            ("not an object", [REPOSITORY_ID]),
+            ("null", None),
+        ):
+            with self.subTest(id=label):
+                routes = {REF: _ref(), FIRST_PAGE: _page(*runs[:2], total=len(runs)), REPOSITORY_INFO: body}
+                self._refused(routes, vrc.ProviderUnavailable, "malformed", links)
+                self.assertEqual(self.router.paths, [REF, FIRST_PAGE, REPOSITORY_INFO])
+        # GitHub refusing to tell is a provider failure of its own.
+        routes = {
+            REF: _ref(),
+            FIRST_PAGE: _page(*runs[:2], total=len(runs)),
+            REPOSITORY_INFO: _http_error(REPOSITORY_INFO, 403, "Forbidden"),
+        }
+        self._refused(routes, vrc.ProviderUnavailable, "http-403", links)
+        self.assertEqual(self.router.paths, [REF, FIRST_PAGE, REPOSITORY_INFO])
+
+    def test_repository_number_is_looked_up_lazily_once_per_verify(self) -> None:
+        # A listing that ends on its first page never asks for the number, whatever Link header GitHub sends...
+        for links in (
+            None,
+            {FIRST_PAGE: f'<{vrc.API}{FIRST_PAGE}>; rel="first", <{vrc.API}{FIRST_PAGE}>; rel="last"'},
+        ):
+            with self.subTest(links=links):
+                self.assertIs(self._verify(_passing(), links)["verified"], True)
+                self.assertEqual(self.router.paths, [REF, FIRST_PAGE])
+        # ...nor does a continuation refused on sight, on its host or its query, before its path is examined.
+        for link in (
+            f'<https://evil.example{NUMERIC_SECOND_PAGE}>; rel="next"',
+            f'<{vrc.API}{NUMERIC_CHECKS}?per_page=100&page=2>; rel="next"',
+        ):
+            with self.subTest(link=link):
+                self._refused(_passing(), vrc.ProviderUnavailable, "unexpected-next-page", {FIRST_PAGE: link})
+                self.assertEqual(self.router.paths, [REF, FIRST_PAGE])
+        # Three pages consult the number once; every page is asked for on the original path.
+        runs = [_run(name, number) for number, name in enumerate(REQUIRED, 1)]
+        third = f"{CHECKS}?per_page=100&filter=all&page=3"
+        routes = {
+            REF: _ref(),
+            REPOSITORY_INFO: _repository(),
+            FIRST_PAGE: _page(*runs[:2], total=len(runs)),
+            SECOND_PAGE: _page(*runs[2:4], total=len(runs)),
+            third: _page(*runs[4:], total=len(runs)),
+        }
+        links = {
+            FIRST_PAGE: f'<{vrc.API}{NUMERIC_SECOND_PAGE}>; rel="next"',
+            SECOND_PAGE: f'<{vrc.API}{NUMERIC_CHECKS}?per_page=100&filter=all&page=3>; rel="next"',
+        }
+        self.assertEqual(len(self._verify(routes, links)["checkRuns"]), len(REQUIRED))
+        self.assertEqual(self.router.paths, [REF, FIRST_PAGE, REPOSITORY_INFO, SECOND_PAGE, third])
 
     def test_non_json_and_oversized_responses_are_refused(self) -> None:
         for body, code in (
