@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import http.client
 import json
 import os
@@ -11,6 +12,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -30,6 +32,9 @@ LINK_VALUE_RE = re.compile(r"<([^<>\s]+)>(.*)")
 # ``filter=all`` and ``per_page`` at their fixed values, ``page`` a positive integer without sign, padding or zero.
 LISTING_PARAMETERS = frozenset({"filter", "per_page", "page"})
 PAGE_RE = re.compile(r"[1-9][0-9]*")
+# GitHub writes the path of a continuation with the repository's number in place of owner/name: the number is
+# positive and unpadded, as GitHub writes it, and the commit is the one whose runs are listed.
+NUMERIC_PATH_RE = re.compile(r"/repositories/([1-9][0-9]*)/commits/([0-9a-f]{40})/check-runs")
 CHECK_RUN_FIELDS = ("id", "name", "status", "conclusion", "head_sha", "started_at", "completed_at", "html_url", "app")
 # Branch protection identifies a required check by (app id, context): the release checks are GitHub Actions
 # jobs, so a run of the same name from any other app is not the check that protects the branch.
@@ -180,16 +185,23 @@ def _next_targets(link: str | None) -> list[str]:
     return targets
 
 
-def _next_path(link: str | None, base: str) -> str | None:
+def _next_path(link: str | None, base: str, sha: str, repository_number: Callable[[], str]) -> str | None:
     """Return the single ``rel=next`` page, refusing any link that leaves the fixed API host, the listing path or the
     all-attempts listing: a continuation must carry exactly ``filter=all``, ``per_page`` and a positive ``page``, so
     no page can quietly narrow the listing (``filter=latest``, ``check_name``, ...) and hide attempts. Order and
-    encoding of the parameters do not matter; the page asked for is rebuilt in the canonical form."""
+    encoding of the parameters do not matter; the page asked for is rebuilt in the canonical form.
+
+    The path of a continuation is ``base``, which needs nothing else, or the same listing with the repository's
+    number in place of owner/name, which GitHub writes too. The latter is the listing only when it names this commit
+    and the number GitHub assigns to the repository, which ``repository_number()`` asks GitHub for. That request is
+    made last, and only for a path of exactly that shape: any other path is refused on sight, so a continuation on
+    ``base`` never depends on it. Either way the page is asked for on ``base``: the numeric path is compared, never
+    requested."""
     targets = _next_targets(link)
     if not targets:
         return None
     url = urllib.parse.urlsplit(targets[0])
-    if len(targets) > 1 or url.scheme != "https" or url.netloc != "api.github.com" or url.path != base:
+    if len(targets) > 1 or url.scheme != "https" or url.netloc != "api.github.com":
         raise ProviderUnavailable("unexpected-next-page", "pagination Link header leaves the check run listing")
     # keep_blank_values: a narrowing parameter with an empty value still is a parameter GitHub may act on.
     query = urllib.parse.parse_qsl(url.query, keep_blank_values=True)
@@ -205,6 +217,11 @@ def _next_path(link: str | None, base: str) -> str | None:
         raise ProviderUnavailable(
             "unexpected-next-page", f"pagination Link header does not continue the all-attempts listing: {url.query!r}"
         )
+    if url.path != base:
+        numeric = NUMERIC_PATH_RE.fullmatch(url.path)
+        # or short-circuits: the number is asked for only once the shape and the commit have matched.
+        if numeric is None or numeric[2] != sha or numeric[1] != repository_number():
+            raise ProviderUnavailable("unexpected-next-page", "pagination Link header leaves the check run listing")
     return f"{base}?per_page={PER_PAGE}&filter=all&page={page}"
 
 
@@ -226,9 +243,23 @@ def _check_run(row: Any, sha: str) -> dict[str, Any]:
     }
 
 
+def _repository_id(repository: str) -> int:
+    """Return the number GitHub assigns to ``repository``, which is how the path of a continuation names it."""
+    identifier = _fields(_get(f"/repos/{repository}")[0], "repository", "id")["id"]
+    if type(identifier) is not int or identifier <= 0:
+        raise ProviderUnavailable("malformed", f"GitHub repository {repository} has a malformed id")
+    return identifier
+
+
 def _check_runs(repository: str, sha: str) -> list[dict[str, Any]]:
     """List every check run on ``sha``: ``filter=all`` keeps every attempt, the older ones the default ``latest`` hides."""
     base = f"/repos/{repository}/commits/{sha}/check-runs"
+
+    # A continuation may name the repository by number: the number is asked for once, and only for such a link.
+    @functools.cache
+    def repository_number() -> str:
+        return str(_repository_id(repository))
+
     path, total = f"{base}?per_page={PER_PAGE}&filter=all", None
     runs: dict[int, dict[str, Any]] = {}
     for _ in range(MAX_PAGES):
@@ -245,7 +276,7 @@ def _check_runs(repository: str, sha: str) -> list[dict[str, Any]]:
             # A run repeated across pages is one run; a second, different row for its id is a lying listing.
             if runs.setdefault(run["id"], run) != run:
                 raise ProviderUnavailable("malformed", f"check run {run['id']} changed between pages")
-        following = _next_path(link, base)
+        following = _next_path(link, base, sha, repository_number)
         if following is None:
             break
         path = following
