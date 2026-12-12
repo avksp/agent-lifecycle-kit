@@ -19,7 +19,7 @@ from tests.cli.test_artifact_authoring_commands import _write_draft
 from tests.workflow.test_research_preflight import _declaration, _record, _seal
 
 
-def _research_draft(root: Path, *, pretty_record: bool = False) -> tuple[Path, dict]:
+def _research_draft(root: Path, *, crlf_record: bool = False) -> tuple[Path, dict]:
     path, manifest = _write_draft(root)
     manifest["author"] = {"id": "fixture-author", "runId": "fixture-author-run"}
     manifest["baseRevision"] = {"ref": "fixture", "sha": "f" * 40}
@@ -49,7 +49,7 @@ def _research_draft(root: Path, *, pretty_record: bool = False) -> tuple[Path, d
     manifest["planFiles"] = sorted([*manifest["planFiles"], "plan/decision.json"])
     _seal(manifest, workstream)
     record = _record(policy)
-    raw = json.dumps(record, indent=2).encode() + b"\n" if pretty_record else canonical_bytes(record) + b"\n"
+    raw = canonical_bytes(record) + (b"\r\n" if crlf_record else b"\n")
     (root / "plan/decision.json").write_bytes(raw)
     policy["record"]["sha256"] = hashlib.sha256(raw).hexdigest()
     path.write_bytes(canonical_bytes(manifest) + b"\n")
@@ -167,11 +167,15 @@ class DecisionResearchFreezeTests(unittest.TestCase):
             self.assertEqual(candidate["workstreams"], expected)
             self.assertNotIn("decisionResearch", candidate["workstreams"][0])
 
-    def test_changed_json_bytes_remain_stale_without_hash_normalization(self) -> None:
+    def test_normalized_json_bytes_remain_stale_against_original_hash(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            path, _ = _research_draft(root, pretty_record=True)
+            path, _ = _research_draft(root, crlf_record=True)
             candidate_path, candidate = _prepare(root, path)
+            original = (path.parent / "decision.json").read_bytes()
+            prepared = (candidate_path.parent / "decision.json").read_bytes()
+            self.assertEqual(prepared, original.replace(b"\r\n", b"\n"))
+            self.assertNotEqual(prepared, original)
             state = _adopt_reviewed_fixture(root, candidate_path, candidate)
             before = state.read_bytes(), (root / "events.jsonl").read_bytes()
             with self.assertRaises(LifecycleError) as caught:

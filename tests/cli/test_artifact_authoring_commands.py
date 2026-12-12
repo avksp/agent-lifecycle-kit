@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -26,6 +30,33 @@ def _write_draft(root):
     }
     manifest_path.write_bytes(canonical_bytes(manifest) + b"\n")
     return manifest_path, manifest
+
+
+def _freeze_prepare_cli(root):
+    source = Path(__file__).resolve().parents[2] / "src"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "agent_lifecycle",
+            "plan",
+            "freeze-prepare",
+            "--manifest",
+            "plan/plan.manifest.json",
+            "--out",
+            "candidates/first",
+            "--repository-root",
+            str(root),
+        ],
+        cwd=root,
+        env=dict(os.environ, PYTHONPATH=str(source)),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    return result.returncode, json.loads(result.stdout)
 
 
 class ArtifactAuthoringCliTests(unittest.TestCase):
@@ -134,6 +165,110 @@ class ArtifactAuthoringCliTests(unittest.TestCase):
                 )
                 self.assertEqual(code, 2)
                 self.assertFalse((root / "absent").exists())
+
+    def test_freeze_prepare_preserves_opaque_json_and_pins_exact_bytes(self):
+        fixtures = {
+            "first.json": b'{\n  "z" : "\\r\\n",\r  "a": 1\n}\n',
+            "second.json": b'{\n  "z": [2, 1],\n  "a": true\n}  ',
+        }
+        for ending in (b"\n", b"\r\n"):
+            with self.subTest(ending=ending), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path, manifest = _write_draft(root)
+                raw_fixtures = {name: raw.replace(b"\n", ending) for name, raw in fixtures.items()}
+                pins = {name: hashlib.sha256(raw).hexdigest() for name, raw in raw_fixtures.items()}
+                inputs = (
+                    '{\n  "second.json" : "' + pins["second.json"] + '",\n'
+                    '  "first.json" : "' + pins["first.json"] + '"\n}\n'
+                ).encode()
+                copied = {**fixtures, "inputs.json": inputs, "notes.txt": b"first\r\nsecond\r\n"}
+                draft = {**raw_fixtures, "inputs.json": inputs.replace(b"\n", ending), "notes.txt": copied["notes.txt"]}
+                for name, raw in draft.items():
+                    (path.parent / name).write_bytes(raw)
+                    manifest["planFiles"].append(f"plan/{name}")
+                path.write_bytes(json.dumps(manifest, indent=2).encode())
+                original = {file.name: file.read_bytes() for file in path.parent.iterdir()}
+
+                code, result = _freeze_prepare_cli(root)
+                self.assertEqual(code, 0, result)
+                receipt_raw = (root / result["artifact"]["path"]).read_bytes()
+                receipt = json.loads(receipt_raw)
+                self.assertEqual(receipt_raw, canonical_bytes(receipt) + b"\n")
+                self.assertEqual(result["artifact"]["digest"], canonical_digest(receipt))
+                candidate_dir = root / "candidates/first"
+                candidate_raw = (root / result["candidateManifest"]).read_bytes()
+                candidate = json.loads(candidate_raw)
+                review = "candidates/first/independent-plan-review.json"
+                self.assertEqual(
+                    candidate,
+                    {
+                        **manifest,
+                        "status": "FROZEN",
+                        "package": {**manifest["package"], "planArtifactRoot": "candidates/first"},
+                        "specification": {**manifest["specification"], "status": "FROZEN"},
+                        "planFiles": sorted(
+                            [review, *(name.replace("plan/", "candidates/first/") for name in manifest["planFiles"])]
+                        ),
+                        "planReview": {
+                            "required": True,
+                            "report": review,
+                            "reviewedRevision": manifest["planRevision"],
+                            "verdict": "READY_TO_FREEZE",
+                        },
+                    },
+                )
+                self.assertEqual(candidate_raw, canonical_bytes(candidate) + b"\n")
+                self.assertEqual(receipt["candidateDigest"], canonical_digest(candidate))
+                self.assertEqual(receipt["draftDigest"], canonical_digest(manifest))
+                self.assertEqual(original, {file.name: file.read_bytes() for file in path.parent.iterdir()})
+                actual = {file.name: file.read_bytes() for file in candidate_dir.iterdir()}
+                self.assertEqual(
+                    actual,
+                    {
+                        **copied,
+                        "plan.manifest.json": candidate_raw,
+                        "acceptance-criteria.md": original["acceptance-criteria.md"],
+                    },
+                )
+                for key, prefix, files in (
+                    ("inputs", "plan", original),
+                    ("candidateFiles", "candidates/first", actual),
+                ):
+                    self.assertEqual(
+                        receipt[key],
+                        [
+                            {"path": f"{prefix}/{name}", "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+                            for name, raw in sorted(files.items())
+                        ],
+                    )
+                candidate_pins = json.loads(actual["inputs.json"])
+                self.assertEqual(candidate_pins, pins)
+                for name, expected_pin in candidate_pins.items():
+                    candidate_pin = hashlib.sha256(actual[name]).hexdigest()
+                    self.assertEqual(candidate_pin == expected_pin, ending == b"\n")
+
+    def test_freeze_prepare_rejects_invalid_json_before_creating_outputs(self):
+        invalid = (
+            (b'{"z":\r\n}', "invalid-json"),
+            (b'{"z":{"a":1,"a":2}}', "invalid-json"),
+            (b'{"z":1e999}', "invalid-json"),
+            (b'{"z":"\xff"}', "invalid-json"),
+            (b'{"z":"\\ud800"}', "json-output-invalid"),
+            (b"[]", "invalid-json-object"),
+            (b"{}" + b"\r\n" * 524288, "json-input-too-large"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path, manifest = _write_draft(root)
+            manifest["planFiles"].append("plan/invalid.json")
+            path.write_bytes(canonical_bytes(manifest) + b"\n")
+            for raw, error in invalid:
+                with self.subTest(error=error, sample=raw[:24]):
+                    (path.parent / "invalid.json").write_bytes(raw)
+                    code, result = _freeze_prepare_cli(root)
+                    self.assertEqual(code, 2, result)
+                    self.assertEqual(result["code"], error)
+                    self.assertFalse((root / "candidates").exists())
 
     def test_freeze_candidate_collision_and_concurrent_creators(self):
         with tempfile.TemporaryDirectory() as tmp:

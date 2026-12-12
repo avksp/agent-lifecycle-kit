@@ -281,9 +281,27 @@ def _candidate_bytes(
         if name == old + "/plan.manifest.json":
             data = canonical_bytes(candidate) + b"\n"
         elif name.endswith(".json"):
-            data = canonical_bytes(load_json_object(data)) + b"\n"
+            _validate_candidate_json(data)
+            data = data.replace(b"\r\n", b"\n")
         prepared[output] = data
     return prepared
+
+
+def _validate_candidate_json(data: bytes) -> None:
+    pending: list[Any] = [load_json_object(data)]
+    # Keep rejecting lone surrogates, which the previous UTF-8 writer rejected.
+    try:
+        while pending:
+            value = pending.pop()
+            if isinstance(value, dict):
+                pending.extend(value)
+                pending.extend(value.values())
+            elif isinstance(value, list):
+                pending.extend(value)
+            elif isinstance(value, str):
+                value.encode("utf-8")
+    except UnicodeError as exc:
+        raise LifecycleError("json-output-invalid", "JSON output cannot be canonicalized") from exc
 
 
 def _preparation_receipt(
