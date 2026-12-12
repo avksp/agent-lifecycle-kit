@@ -1859,6 +1859,8 @@ class DevDispatchTests(unittest.TestCase):
         self.assertNotEqual(dev_dispatch.workspace_fingerprint(repo)[0], baseline)
         written, written_dirs = object_store()
         for extra in written - objects:
+            if os.name == "nt":
+                extra.chmod(extra.stat().st_mode | stat.S_IWRITE)
             extra.unlink()
         for extra in sorted(written_dirs - object_dirs, reverse=True):  # deepest first
             extra.rmdir()
@@ -2173,7 +2175,7 @@ class DevDispatchTests(unittest.TestCase):
         repo.mkdir()
         _init_git_repo(repo)
         (repo / "sub").mkdir()
-        (repo / "sub" / "inner.txt").write_text("inner\n", encoding="utf-8")
+        (repo / "sub" / "inner.txt").write_bytes(b"inner\n")
         git = ["git", "-C", str(repo)]
         subprocess.run([*git, "add", "sub"], check=True, capture_output=True)
         subprocess.run([*git, "commit", "-q", "-m", "sub"], check=True, capture_output=True)
@@ -2628,14 +2630,11 @@ class DevDispatchTests(unittest.TestCase):
         commit = subprocess.run(
             ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
         ).stdout
-        branch_ref = subprocess.run(
-            ["git", "-C", str(repo), "symbolic-ref", "HEAD"], check=True, capture_output=True, text=True
-        ).stdout
         head.write_text(commit, encoding="utf-8")
         detached, error = dev_dispatch.workspace_fingerprint(repo)
         self.assertIsNone(error)
         self.assertNotEqual(detached, born)
-        head.write_text(f"ref: {branch_ref}", encoding="utf-8")
+        head.write_bytes(sound_head)
         self.assertEqual(dev_dispatch.workspace_fingerprint(repo), (born, None))
 
     def test_workspace_fingerprint_fails_closed_for_a_head_that_is_no_branch_and_no_object(self) -> None:
