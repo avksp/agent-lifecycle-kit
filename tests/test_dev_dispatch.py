@@ -63,7 +63,7 @@ def _init_git_repo(path: Path) -> None:
     subprocess.run(["git", "init", "-q", str(path)], check=True)
     subprocess.run(["git", "-C", str(path), "config", "user.email", "test@example.com"], check=True)
     subprocess.run(["git", "-C", str(path), "config", "user.name", "Test"], check=True)
-    (path / "README.md").write_text("hello\n", encoding="utf-8")
+    (path / "README.md").write_bytes(b"hello\n")
     subprocess.run(["git", "-C", str(path), "add", "README.md"], check=True)
     subprocess.run(["git", "-C", str(path), "commit", "-q", "-m", "init"], check=True)
 
