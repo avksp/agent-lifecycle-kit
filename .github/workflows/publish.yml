@@ -1,5 +1,15 @@
 name: publish
 
+# Operator preflight before publishing the GitHub release:
+# Set RELEASE_TAG to the existing remote semver tag and CANDIDATE_SHA to the full intended commit SHA.
+# Wait for the scheduled matrix.yml or dispatch it manually on the candidate ref. Check the run's head SHA.
+# Use GH_TOKEN with repository Contents and Actions read access, and run from a checkout with the matrix gate:
+#   python tools/release/verify_release_checks.py --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY" \
+#     --source-sha "$CANDIDATE_SHA" --require-matrix --out preflight-proof.json \
+#     --required "lint-and-types,unit-and-security-fast,wheel-build-smoke,macos-latest / smoke,CodeQL / Python"
+# Set GITHUB_REPOSITORY to owner/name outside Actions. Keep the proof with the run and attempt IDs.
+# Use a fresh proof path on each retry. A tag-push matrix run is excluded from preflight.
+
 on:
   release:
     types: [published]
@@ -37,7 +47,7 @@ jobs:
           python tools/release/verify_release_checks.py --tag "$RELEASE_TAG"
           --repository "$GITHUB_REPOSITORY"
           --required "lint-and-types,unit-and-security-fast,wheel-build-smoke,macos-latest / smoke,CodeQL / Python"
-          --source-sha "$GITHUB_SHA"
+          --source-sha "$GITHUB_SHA" --require-matrix
           --out work/ci/publisher-main-proof.json
       - name: Retain publisher main proof
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -54,6 +64,7 @@ jobs:
     environment: pypi
     permissions:
       contents: read
+      actions: read
       id-token: write
     steps:
       - name: Set git line ending policy
@@ -97,7 +108,7 @@ jobs:
         run: >-
           python tools/release/verify_release_checks.py --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY"
           --required "lint-and-types,unit-and-security-fast,wheel-build-smoke,macos-latest / smoke,CodeQL / Python"
-          --source-sha "$VERIFIED_SHA"
+          --source-sha "$VERIFIED_SHA" --require-matrix
       - name: Build and smoke-test distribution
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
@@ -112,7 +123,7 @@ jobs:
         run: >-
           python tools/release/verify_release_checks.py --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY"
           --required "lint-and-types,unit-and-security-fast,wheel-build-smoke,macos-latest / smoke,CodeQL / Python"
-          --source-sha "$VERIFIED_SHA"
+          --source-sha "$VERIFIED_SHA" --require-matrix
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
 
@@ -122,6 +133,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
       - name: Set git line ending policy
         run: git config --global core.autocrlf false
@@ -154,7 +166,7 @@ jobs:
           PY
           )"
           ARCHIVE="/tmp/agent-lifecycle-kit-agent-plugin-${RELEASE_TAG}.zip"
-          python tools/release/verify_release_checks.py --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY" --required "lint-and-types,unit-and-security-fast,wheel-build-smoke,macos-latest / smoke,CodeQL / Python" --source-sha "$VERIFIED_SHA"
+          python tools/release/verify_release_checks.py --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY" --required "lint-and-types,unit-and-security-fast,wheel-build-smoke,macos-latest / smoke,CodeQL / Python" --source-sha "$VERIFIED_SHA" --require-matrix
           python tools/release/build_agent_plugin.py \
             --root . \
             --version "$VERSION" \
@@ -166,5 +178,5 @@ jobs:
             --archive "$ARCHIVE" \
             --version "$VERSION" \
             --evidence /tmp/agent-plugin-validation.json
-          python tools/release/verify_release_checks.py --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY" --required "lint-and-types,unit-and-security-fast,wheel-build-smoke,macos-latest / smoke,CodeQL / Python" --source-sha "$VERIFIED_SHA"
+          python tools/release/verify_release_checks.py --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY" --required "lint-and-types,unit-and-security-fast,wheel-build-smoke,macos-latest / smoke,CodeQL / Python" --source-sha "$VERIFIED_SHA" --require-matrix
           gh release upload "$RELEASE_TAG" "$ARCHIVE"

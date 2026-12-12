@@ -36,6 +36,19 @@ PAGE_RE = re.compile(r"[1-9][0-9]*")
 # positive and unpadded, as GitHub writes it, and the commit is the one whose runs are listed.
 NUMERIC_PATH_RE = re.compile(r"/repositories/([1-9][0-9]*)/commits/([0-9a-f]{40})/check-runs")
 CHECK_RUN_FIELDS = ("id", "name", "status", "conclusion", "head_sha", "started_at", "completed_at", "html_url", "app")
+MATRIX_PATH = ".github/workflows/matrix.yml"
+# The Actions API may append @ref to a workflow path. A ref may be short or fully qualified.
+INVALID_REF_RE = re.compile(r"\A[/-]|/\Z|\.\Z|(?:\A|/)\.|\.lock(?:/|\Z)|\.\.|//|@\{|\A@\Z|[~^:?*\[\\\x00-\x20\x7f]")
+MATRIX_EVENTS = ("schedule", "workflow_dispatch")
+MATRIX_RUN_ORDER = ("run_number", "run_attempt")
+MATRIX_RUN_FIELDS = ("id", *MATRIX_RUN_ORDER, "workflow_id", "path", "head_sha", "event", "status", "conclusion")
+MATRIX_PENDING_STATUSES = ("queued", "in_progress", "waiting", "pending", "requested")
+MATRIX_CONCLUSIONS = ("action_required", "cancelled", "failure", "neutral", "skipped", "stale", "success", "timed_out")
+MATRIX_LINK_RE = re.compile(
+    r'<([^<>\s]+)> *; *rel *= *(?P<quote>"?)(?P<rel>first|prev|next|last)(?P=quote)', re.IGNORECASE | re.ASCII
+)
+# GitHub caps filtered Actions listings at 1,000 results.
+MATRIX_SEARCH_CAP = 1_000
 # Branch protection identifies a required check by (app id, context): the release checks are GitHub Actions
 # jobs, so a run of the same name from any other app is not the check that protects the branch.
 GITHUB_ACTIONS_APP_ID = 15368
@@ -72,6 +85,12 @@ class CheckRunError(ReleaseCheckError):
     default_action = "wait for or re-run the required checks on this commit before publishing again"
 
 
+class MatrixRunError(ReleaseCheckError):
+    """The candidate lacks successful prepublication matrix evidence."""
+
+    default_action = "complete a successful scheduled or manually dispatched matrix.yml run on this exact commit"
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """urllib forwards every header, the credential included, to whatever a redirect points at."""
 
@@ -82,22 +101,60 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
-def _get(path: str) -> tuple[Any, str | None]:
+def _unique_json_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    members = dict(pairs)
+    if len(members) != len(pairs):
+        raise ValueError("duplicate JSON object member")
+    return members
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"{value} is outside the JSON number grammar")
+
+
+def _get(path: str, *, strict_listing: bool = False) -> tuple[Any, str | None]:
     """One authenticated GET below the fixed API base; returns the parsed JSON body and the ``Link`` header."""
     request = urllib.request.Request(
         API + path, headers={**_HEADERS, "Authorization": "Bearer " + os.environ["GH_TOKEN"]}
     )
+    content_lengths: list[str] = []
     try:
         with _OPENER.open(request, timeout=TIMEOUT_SECONDS) as response:
-            raw, link = response.read(MAX_RESPONSE_BYTES + 1), response.headers.get("Link")
+            link = response.headers.get("Link")
+            if strict_listing:
+                if response.status != 200 or "Content-Range" in response.headers:
+                    raise ProviderUnavailable(
+                        "incomplete-matrix-response", f"GitHub did not return a full matrix page: {path}"
+                    )
+                links = response.headers.get_all("Link")
+                link = ", ".join(links) if links is not None else None
+                content_lengths = response.headers.get_all("Content-Length", [])
+                transfer_codings = response.headers.get_all("Transfer-Encoding", [])
+                if transfer_codings and (
+                    content_lengths
+                    or len(transfer_codings) != 1
+                    or not transfer_codings[0].isascii()
+                    or transfer_codings[0].lower() != "chunked"
+                ):
+                    raise ProviderUnavailable(
+                        "incomplete-matrix-response", f"GitHub returned invalid transfer framing: {path}"
+                    )
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
         raise ProviderUnavailable(f"http-{exc.code}", f"GitHub answered {exc.code}: {path}", status=exc.code) from exc
     except (OSError, http.client.HTTPException) as exc:
         raise ProviderUnavailable("transport", f"GitHub request for {path} failed: {type(exc).__name__}") from exc
     if len(raw) > MAX_RESPONSE_BYTES:
         raise ProviderUnavailable("oversized", f"GitHub response for {path} exceeds {MAX_RESPONSE_BYTES} bytes")
+    if content_lengths and content_lengths != [str(len(raw))]:
+        raise ProviderUnavailable("incomplete-matrix-response", f"GitHub matrix page length does not match: {path}")
     try:
-        return json.loads(raw.decode("utf-8")), link
+        decoded = raw.decode("utf-8")
+        if strict_listing:
+            return json.loads(
+                decoded, object_pairs_hook=_unique_json_members, parse_constant=_reject_json_constant
+            ), link
+        return json.loads(decoded), link
     except (UnicodeError, ValueError, RecursionError) as exc:
         raise ProviderUnavailable("non-json", f"GitHub response for {path} is not JSON") from exc
 
@@ -319,7 +376,137 @@ def _require(runs: list[dict[str, Any]], required: list[str], sha: str) -> None:
             raise CheckRunError("failed-check", f"{name} concluded {latest['conclusion']} on {sha}")
 
 
-def verify(*, tag: str, repository: str, required: list[str], source_sha: str | None = None) -> dict[str, Any]:
+def _matrix_run(row: Any, repository: str, sha: str, event: str) -> dict[str, Any]:
+    run = _fields(row, "matrix workflow run", *MATRIX_RUN_FIELDS, "repository", "head_repository")
+    path, separator, ref = run["path"].partition("@") if isinstance(run["path"], str) else ("", "", "")
+    if (
+        run["head_sha"] != sha
+        or run["event"] != event
+        or path != MATRIX_PATH
+        or (separator and (not ref or INVALID_REF_RE.search(ref)))
+    ):
+        raise ProviderUnavailable("matrix-run-mismatch", f"GitHub returned a run outside matrix.yml/{event} on {sha}")
+    if any(type(run[field]) is not int or run[field] <= 0 for field in ("id", "workflow_id", *MATRIX_RUN_ORDER)):
+        raise ProviderUnavailable(
+            "malformed", "GitHub matrix run has an invalid id, workflow id, run number or attempt"
+        )
+    repo = _fields(run["repository"], "matrix run repository", "id", "full_name")
+    head_repo = _fields(run["head_repository"], "matrix run head repository", "id", "full_name")
+    for identity in (repo, head_repo):
+        if (
+            type(identity["id"]) is not int
+            or identity["id"] <= 0
+            or not isinstance(identity["full_name"], str)
+            or REPOSITORY_RE.fullmatch(identity["full_name"]) is None
+            or identity["full_name"].lower() != repository.lower()
+            or identity["id"] != repo["id"]
+        ):
+            raise ProviderUnavailable("matrix-run-mismatch", f"GitHub returned a matrix run outside {repository}")
+    status, conclusion = run["status"], run["conclusion"]
+    if status == "completed":
+        valid = conclusion in MATRIX_CONCLUSIONS
+    else:
+        valid = status in MATRIX_PENDING_STATUSES and conclusion is None
+    if not valid:
+        raise ProviderUnavailable("malformed", "GitHub matrix run has an invalid status or conclusion")
+    return {**{field: run[field] for field in MATRIX_RUN_FIELDS}, "repository_id": repo["id"]}
+
+
+def _matrix_page_links(link: str | None) -> dict[str, str]:
+    """Parse GitHub's pagination relations, including every Link field merged by _get."""
+    links: dict[str, str] = {}
+    if link is None:
+        return links
+    if any(not 0x20 <= ord(character) <= 0x7E for character in link):
+        raise ProviderUnavailable("inconsistent-matrix-listing", "GitHub matrix run Link header is malformed")
+    for value in _split_outside(link, ","):
+        match = MATRIX_LINK_RE.fullmatch(value.strip(" "))
+        if match is None or match["rel"].lower() in links:
+            raise ProviderUnavailable("inconsistent-matrix-listing", "GitHub matrix run Link header is malformed")
+        links[match["rel"].lower()] = match[1]
+    return links
+
+
+def _matrix_page_link_matches(
+    target: str, base: str, repository_id: int, parameters: dict[str, str], page: int
+) -> bool:
+    # urlsplit silently removes some raw controls before parsing.
+    if any(not 0x21 <= ord(character) <= 0x7E for character in target):
+        return False
+    try:
+        url = urllib.parse.urlsplit(target)
+    except ValueError:
+        return False
+    numeric = f"/repositories/{repository_id}/actions/workflows/matrix.yml/runs"
+    expected = {**parameters, "page": str(page)}
+    return (
+        url.scheme == "https"
+        and url.netloc == "api.github.com"
+        and not url.fragment
+        and url.path in (base, numeric)
+        and sorted(urllib.parse.parse_qsl(url.query, keep_blank_values=True)) == sorted(expected.items())
+    )
+
+
+def _matrix_event_runs(repository: str, sha: str, event: str) -> list[dict[str, Any]]:
+    base = f"/repos/{repository}/actions/workflows/matrix.yml/runs"
+    parameters = {"head_sha": sha, "event": event, "per_page": str(PER_PAGE)}
+    query = urllib.parse.urlencode(parameters)
+    total = None
+    runs = []
+    for page in range(1, MAX_PAGES + 1):
+        # Construct consecutive requests from the original filters. Link URLs never become request targets.
+        payload, link = _get(f"{base}?{query}&page={page}", strict_listing=True)
+        payload = _fields(payload, "matrix run page", "total_count", "workflow_runs")
+        count, rows = payload["total_count"], payload["workflow_runs"]
+        if type(count) is not int or count < 0 or not isinstance(rows, list):
+            raise ProviderUnavailable("malformed", "GitHub matrix run listing is malformed")
+        if count >= MATRIX_SEARCH_CAP or count > MAX_PAGES * PER_PAGE:
+            raise ProviderUnavailable(
+                "too-many-matrix-runs", f"matrix.yml/{event} listing on {sha} exceeds the search bound"
+            )
+        if total is not None and total != count:
+            raise ProviderUnavailable("inconsistent-matrix-listing", "GitHub matrix run total changed while paging")
+        total = count
+        remaining = count - len(runs)
+        has_more = remaining > PER_PAGE
+        links = _matrix_page_links(link)
+        if len(rows) != min(remaining, PER_PAGE) or ("next" in links) != has_more:
+            raise ProviderUnavailable("inconsistent-matrix-listing", "GitHub matrix run pagination is inconsistent")
+        runs.extend(_matrix_run(row, repository, sha, event) for row in rows)
+        last_page = (count + PER_PAGE - 1) // PER_PAGE
+        relation_pages = {"first": 1, "prev": page - 1, "next": page + 1, "last": last_page}
+        for relation, target in links.items():
+            linked_page = relation_pages[relation]
+            if not 1 <= linked_page <= last_page or not _matrix_page_link_matches(
+                target, base, runs[0]["repository_id"], parameters, linked_page
+            ):
+                raise ProviderUnavailable(
+                    "inconsistent-matrix-listing", "GitHub matrix run pagination changes the listing"
+                )
+        if not has_more:
+            return runs
+    raise ProviderUnavailable("too-many-matrix-runs", f"matrix.yml/{event} listing on {sha} exceeds the page bound")
+
+
+def _latest_matrix_run(repository: str, sha: str) -> dict[str, Any]:
+    runs = [run for event in MATRIX_EVENTS for run in _matrix_event_runs(repository, sha, event)]
+    if not runs:
+        raise MatrixRunError("missing-matrix-run", f"matrix.yml has no scheduled or manually dispatched run on {sha}")
+    if len({(run["repository_id"], run["workflow_id"]) for run in runs}) != 1:
+        raise ProviderUnavailable(
+            "inconsistent-matrix-listing", "GitHub matrix run listing changes repository or workflow"
+        )
+    # GitHub lists one current attempt per run. A repeated id or run number makes the listing ambiguous.
+    for field in ("id", "run_number"):
+        if len({run[field] for run in runs}) != len(runs):
+            raise ProviderUnavailable("inconsistent-matrix-listing", f"GitHub matrix run listing repeats {field}")
+    return max(runs, key=lambda run: (run["run_number"], run["run_attempt"]))
+
+
+def verify(
+    *, tag: str, repository: str, required: list[str], source_sha: str | None = None, require_matrix: bool = False
+) -> dict[str, Any]:
     """Return the release checks proof for ``tag`` or raise a typed error that carries the unverified proof."""
     if (
         not TAG_RE.fullmatch(tag)
@@ -341,12 +528,22 @@ def verify(*, tag: str, repository: str, required: list[str], source_sha: str | 
         "checkRuns": [],
         "generatedAt": datetime.now(UTC).isoformat(timespec="seconds"),
     }
+    if require_matrix:
+        proof["matrixRun"] = None
     try:
         proof["sha"] = _resolve_tag(repository, tag)
         if source_sha is not None and source_sha != proof["sha"]:
             raise TagResolutionError("source-mismatch", f"{tag} now resolves to {proof['sha']}, not {source_sha}")
         proof["checkRuns"] = _check_runs(repository, proof["sha"])
         _require(proof["checkRuns"], required, proof["sha"])
+        if require_matrix:
+            run = _latest_matrix_run(repository, proof["sha"])
+            proof["matrixRun"] = run
+            description = f"matrix.yml run {run['id']} attempt {run['run_attempt']} on {proof['sha']}"
+            if run["status"] != "completed":
+                raise MatrixRunError("pending-matrix-run", f"{description} is {run['status']}")
+            if run["conclusion"] != "success":
+                raise MatrixRunError("failed-matrix-run", f"{description} concluded {run['conclusion']}")
     except ReleaseCheckError as exc:
         error = {"code": exc.code, "message": str(exc), "nextAction": exc.next_action}
         exc.proof = {**proof, "verified": False, "error": error}
@@ -385,13 +582,22 @@ def main() -> int:
         "or pass one comma-separated list",
     )
     parser.add_argument("--source-sha", help="refuse unless the tag resolves to this commit")
+    parser.add_argument(
+        "--require-matrix", action="store_true", help="require the latest scheduled or manual matrix.yml run to succeed"
+    )
     parser.add_argument("--out", type=Path, help="write the proof here (mode 0600)")
     args = parser.parse_args()
     # A lone value keeps the comma-separated form; repeated options each name one check as written.
     names = args.required[0].split(",") if len(args.required) == 1 else args.required
     required = [name.strip() for name in names if name.strip()]
     try:
-        proof = verify(tag=args.tag, repository=args.repository, required=required, source_sha=args.source_sha)
+        proof = verify(
+            tag=args.tag,
+            repository=args.repository,
+            required=required,
+            source_sha=args.source_sha,
+            require_matrix=args.require_matrix,
+        )
     except ReleaseCheckError as exc:
         if args.out is not None and exc.proof is not None:
             _write(args.out, exc.proof)

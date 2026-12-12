@@ -4,16 +4,17 @@ import re
 import unittest
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[2]
-# PR-0.2b: publish.yml reads GitHub check runs directly instead of the PR qualification graph.
 VERIFY_TOOL = "tools/release/verify_release_checks.py"
 REQUIRED_CHECKS = "lint-and-types,unit-and-security-fast,wheel-build-smoke,macos-latest / smoke,CodeQL / Python"
 MAIN_PROOF = (
     f'{VERIFY_TOOL} --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY" --required "{REQUIRED_CHECKS}"'
-    ' --source-sha "$GITHUB_SHA" --out work/ci/publisher-main-proof.json'
+    ' --source-sha "$GITHUB_SHA" --require-matrix --out work/ci/publisher-main-proof.json'
 )
-RECHECK = f'{VERIFY_TOOL} --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY" --required "{REQUIRED_CHECKS}" --source-sha "$VERIFIED_SHA"'
+RECHECK = (
+    f'{VERIFY_TOOL} --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY" --required "{REQUIRED_CHECKS}"'
+    ' --source-sha "$VERIFIED_SHA" --require-matrix'
+)
 
 
 class AgentPluginPublicationTests(unittest.TestCase):
@@ -39,12 +40,20 @@ class AgentPluginPublicationTests(unittest.TestCase):
         self.assertNotIn("VERIFIED_SHA", proof_job)
         self.assertIn("id: verify\n", proof_job)
         self.assertIn("ref: refs/heads/main", proof_job)
+        self.assertIn("path: work/ci/publisher-main-proof.json", proof_job)
+        self.assertEqual(proof_job.count(VERIFY_TOOL), 1)
         for publisher, rechecks in ((publish_job, 2), (plugin_job, 2)):
             self.assertIn("needs: main-proof", publisher)
             self.assertIn("ref: ${{ needs.main-proof.outputs.verified_sha }}", publisher)
             self.assertNotIn("ref: ${{ github.event.release.tag_name }}", publisher)
             self.assertEqual(_one_line(publisher).count(RECHECK), rechecks)
+            self.assertEqual(publisher.count(VERIFY_TOOL), rechecks)
             self.assertNotIn("verify-release", publisher)
+        self.assertRegex(proof_job, r"permissions:\n      contents: read\n      actions: read\n    outputs:")
+        self.assertRegex(
+            publish_job, r"permissions:\n      contents: read\n      actions: read\n      id-token: write\n    steps:"
+        )
+        self.assertRegex(plugin_job, r"permissions:\n      contents: write\n      actions: read\n    steps:")
         # Only the recheck steps see the token; the smoke test hands its environment to third-party builds.
         self.assertEqual(publish_job.count("GH_TOKEN: ${{ github.token }}"), 2)
         smoke = publish_job.split("- name: Build and smoke-test distribution\n", 1)[1].split("\n      - name:", 1)[0]
