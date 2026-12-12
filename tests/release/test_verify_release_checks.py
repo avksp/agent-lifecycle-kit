@@ -175,6 +175,14 @@ class VerifyReleaseChecksTests(unittest.TestCase):
         self.step_output = output.read_text(encoding="utf-8") if output.exists() else ""
         return code
 
+    def _assert_private_evidence(self, path: Path) -> None:
+        if os.name == "nt":
+            from agent_lifecycle.contracts.private_storage import private_fingerprint
+
+            self.assertTrue(private_fingerprint(path))
+        else:
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
     def test_every_required_check_succeeded(self) -> None:
         proof = self._verify(_passing())
 
@@ -744,7 +752,7 @@ class VerifyReleaseChecksTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             evidence = Path(tmp) / "work" / "proof.json"
             self.assertEqual(self._main(Path(tmp), _passing(), "--out", str(evidence), "--source-sha", SHA), 0)
-            self.assertEqual(stat.S_IMODE(evidence.stat().st_mode), 0o600)
+            self._assert_private_evidence(evidence)
             proof = json.loads(evidence.read_text(encoding="utf-8"))
             with self.assertRaises(FileExistsError), redirect_stderr(io.StringIO()):
                 self._main(Path(tmp), _passing(), "--out", str(evidence))
@@ -787,7 +795,7 @@ class VerifyReleaseChecksTests(unittest.TestCase):
             evidence = Path(tmp) / "proof.json"
             failing = _passing(_run(REQUIRED[0], 1, conclusion="failure"))
             self.assertEqual(self._main(Path(tmp), failing, "--out", str(evidence)), 1)
-            self.assertEqual(stat.S_IMODE(evidence.stat().st_mode), 0o600)
+            self._assert_private_evidence(evidence)
             proof = json.loads(evidence.read_text(encoding="utf-8"))
             # A lone empty value is an empty list: refused before any request, so no evidence is written.
             self.assertEqual(self._main(Path(tmp), failing, "--out", str(Path(tmp) / "never.json"), required=[""]), 1)

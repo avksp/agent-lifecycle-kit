@@ -355,9 +355,18 @@ def verify(*, tag: str, repository: str, required: list[str], source_sha: str | 
 
 
 def _write(path: Path, body: dict[str, Any]) -> None:
-    """Create the proof exclusively with mode 0600, like the repository's other authority writes."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Create the proof exclusively with a private ACL on Windows or mode 0600 on POSIX."""
     raw = (json.dumps(body, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if os.name == "nt":
+        src = str(Path(__file__).resolve().parents[2] / "src")
+        if src not in sys.path:
+            sys.path.insert(0, src)
+        from agent_lifecycle.contracts.authority_io import create_authority_bytes
+
+        create_authority_bytes(path, raw, private=True)
+        return
+
+    path.parent.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(descriptor, "wb") as stream:
         stream.write(raw)
