@@ -629,7 +629,9 @@ class DevDispatchTests(unittest.TestCase):
             "import subprocess, sys, time\n"
             "from pathlib import Path\n"
             "descendant = subprocess.Popen(\n"
-            "    [sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True\n"
+            "    [sys.executable, '-c', 'import time; time.sleep(30)'],\n"
+            "    cwd=Path(sys.argv[1]).parent.parent,\n"
+            "    start_new_session=True,\n"
             ")\n"
             "Path(sys.argv[1]).write_text(str(descendant.pid), encoding='utf-8')\n"
             "time.sleep(30)\n"
@@ -2348,7 +2350,7 @@ class DevDispatchTests(unittest.TestCase):
         git = ["git", "-C", str(repo)]
         for key, value in (("user.email", "test@example.com"), ("user.name", "Test")):
             subprocess.run([*git, "config", key, value], check=True, capture_output=True)
-        (repo / "README.md").write_text("hello\n", encoding="utf-8")
+        (repo / "README.md").write_bytes(b"hello\n")
         subprocess.run([*git, "add", "README.md"], check=True, capture_output=True)
         subprocess.run([*git, "commit", "-q", "-m", "init"], check=True, capture_output=True)
         index = repo / ".git" / "index"
@@ -2373,7 +2375,7 @@ class DevDispatchTests(unittest.TestCase):
         repo.mkdir()
         _init_git_repo(repo)
         git = ["git", "-C", str(repo)]
-        (repo / "plain.txt").write_text("plain\n", encoding="utf-8")
+        (repo / "plain.txt").write_bytes(b"plain\n")
         subprocess.run([*git, "add", "plain.txt"], check=True, capture_output=True)
         subprocess.run([*git, "commit", "-q", "-m", "plain"], check=True, capture_output=True)
         index = repo / ".git" / "index"
