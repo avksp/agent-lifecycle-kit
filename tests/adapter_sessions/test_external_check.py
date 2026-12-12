@@ -157,10 +157,11 @@ class ExternalCheckAdapterTests(unittest.TestCase):
     def test_profile_listed_locale_xdg_and_non_ascii_proxy_names_stay_excluded(self) -> None:
         # F-3: LC_/XDG_ are explicit allowlists and proxy names fold ASCII case only, so even a
         # profile that lists LC_PROBE, XDG_SECRET or "HTTP\u017f_PROXY" cannot widen the child env.
+        proxy_name = "HTTP_PROXY" if os.name == "nt" else "http_proxy"
         profile = json.loads((FIXTURES / "json-check.v1.json").read_text(encoding="utf-8"))
         profile["executable"] = sys.executable
         profile["argv"] = [sys.executable, "-c", "pass"]
-        profile["environment"]["allow"] = ["PATH", "LC_PROBE", "XDG_SECRET", "HTTP\u017f_PROXY", "LC_ALL", "XDG_RUNTIME_DIR", "http_proxy"]
+        profile["environment"]["allow"] = ["PATH", "LC_PROBE", "XDG_SECRET", "HTTP\u017f_PROXY", "LC_ALL", "XDG_RUNTIME_DIR", proxy_name]
         runner = Mock(
             return_value={
                 "status": "PASS",
@@ -199,7 +200,7 @@ class ExternalCheckAdapterTests(unittest.TestCase):
         runner.assert_called_once()
         self.assertEqual(
             runner.call_args.kwargs["env"],
-            {"PATH": inherited["PATH"], "LC_ALL": "C", "XDG_RUNTIME_DIR": "/run/user/1000", "http_proxy": "http://proxy:3128"},
+            {"PATH": inherited["PATH"], "LC_ALL": "C", "XDG_RUNTIME_DIR": "/run/user/1000", proxy_name: inherited["http_proxy"]},
         )
 
 
