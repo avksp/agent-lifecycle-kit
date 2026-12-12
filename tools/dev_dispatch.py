@@ -874,8 +874,9 @@ def _make_state_tree_by_name(tree: StateTree) -> None:
     base = tree.base
     try:
         for path in (*reversed(base.parents), base):
-            with suppress(FileExistsError):
-                os.mkdir(path, STATE_DIR_MODE if path == base else STATE_PARENT_MODE)  # noqa: PTH102 -- judged below
+            if path != path.parent:  # The filesystem anchor already exists.
+                with suppress(FileExistsError):
+                    os.mkdir(path, STATE_DIR_MODE if path == base else STATE_PARENT_MODE)  # noqa: PTH102 -- judged below
             _directory_identity(path)
         for relative in STATE_TREE:
             path = base / relative
