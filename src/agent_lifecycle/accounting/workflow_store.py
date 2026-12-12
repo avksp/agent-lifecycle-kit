@@ -98,7 +98,10 @@ def _apply(state: dict | None, kind: str, payload: dict, *, revision: int | None
         return copy.deepcopy(payload["after"])
     if kind == "OPEN":
         return _initial(payload)
-    assert state is not None
+    if state is None:
+        raise JournalUnavailable(
+            "Accounting journal replay requires an opening state. Reconcile the journal before retrying."
+        )
     if kind == "CLOSING_POLICY_APPLIED":
         return _apply_closing_policy(state, payload, revision)
     if kind == "CONFLICT":
@@ -140,44 +143,48 @@ def _apply(state: dict | None, kind: str, payload: dict, *, revision: int | None
             state["gate"] = "BOUND_BROKEN"
         op["state"] = "UNAVAILABLE"
     elif kind in {"SETTLE", "CANCEL"}:
-        amount = payload["receipt"]["reported_tokens"] if kind == "SETTLE" else 0
-        binding = op["binding"]
-        if kind == "SETTLE":
-            task = binding["task_id"]
-            if task is None:
-                if state["overhead"] is None:
-                    state.setdefault("known_partials", {})[""] = state.get("known_partials", {}).get("", 0) + amount
-                else:
-                    state["overhead"] += amount
-            else:
-                if state["task_spent"][task] is None:
-                    state.setdefault("known_partials", {})[task] = state.get("known_partials", {}).get(task, 0) + amount
-                else:
-                    state["task_spent"][task] += amount
-            op["actual"] = amount
-            op["state"] = "SETTLED"
-        else:
-            op["state"] = "CANCELLED_WITH_NO_DISPATCH_PROOF"
-        if (
-            binding["operation_class"] == "CLOSEOUT"
-            and state["protected"].get(binding["closeout_allocation_id"]) is not None
-        ):
-            state["protected"][binding["closeout_allocation_id"]] += max(binding["upper_bound_tokens"] - amount, 0)
-        op["reservation"] = 0
-        if amount > binding["upper_bound_tokens"]:
-            if state["gate"] not in {"CONFLICT", "CLOSED"}:
-                state["gate"] = "BOUND_BROKEN"
-        elif (
-            state["qualified"]
-            and state["gate"] == "INCOMPLETE"
-            and not any(x["state"] == "UNAVAILABLE" for x in state["operations"].values())
-        ):
-            state["gate"] = "READY"
-            if state.get("mode") == "COVERAGE_V2":
-                state["input_unavailable"] = False
+        _apply_operation_settlement(state, op, kind, payload)
     else:
         raise JournalUnavailable("Unknown journal event")
     return _refresh_v2(state)
+
+
+def _apply_operation_settlement(state: dict, op: dict, kind: str, payload: dict) -> None:
+    amount = payload["receipt"]["reported_tokens"] if kind == "SETTLE" else 0
+    binding = op["binding"]
+    if kind == "SETTLE":
+        task = binding["task_id"]
+        if task is None:
+            if state["overhead"] is None:
+                state.setdefault("known_partials", {})[""] = state.get("known_partials", {}).get("", 0) + amount
+            else:
+                state["overhead"] += amount
+        else:
+            if state["task_spent"][task] is None:
+                state.setdefault("known_partials", {})[task] = state.get("known_partials", {}).get(task, 0) + amount
+            else:
+                state["task_spent"][task] += amount
+        op["actual"] = amount
+        op["state"] = "SETTLED"
+    else:
+        op["state"] = "CANCELLED_WITH_NO_DISPATCH_PROOF"
+    if (
+        binding["operation_class"] == "CLOSEOUT"
+        and state["protected"].get(binding["closeout_allocation_id"]) is not None
+    ):
+        state["protected"][binding["closeout_allocation_id"]] += max(binding["upper_bound_tokens"] - amount, 0)
+    op["reservation"] = 0
+    if amount > binding["upper_bound_tokens"]:
+        if state["gate"] not in {"CONFLICT", "CLOSED"}:
+            state["gate"] = "BOUND_BROKEN"
+    elif (
+        state["qualified"]
+        and state["gate"] == "INCOMPLETE"
+        and not any(x["state"] == "UNAVAILABLE" for x in state["operations"].values())
+    ):
+        state["gate"] = "READY"
+        if state.get("mode") == "COVERAGE_V2":
+            state["input_unavailable"] = False
 
 
 BASE_STATEMENTS = [

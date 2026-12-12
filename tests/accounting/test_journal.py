@@ -1171,6 +1171,12 @@ class BoundedPrefixTests(unittest.TestCase):
 
 
 class StateDeltaTests(unittest.TestCase):
+    def test_accounting_replay_requires_an_opening_state(self):
+        with self.assertRaisesRegex(JournalUnavailable, "requires an opening state") as refusal:
+            _apply(None, "CONFLICT", {})
+
+        self.assertEqual(refusal.exception.write_outcome, "RECONCILE_REQUIRED")
+
     def test_storage_encoded_replay_preserves_typed_bytes_and_isolation(self):
         before = {"kept": {"array": [True, 1]}, "value": True}
         after = {"kept": {"array": [True, 1]}, "value": 1, "é": ['\\"\n', None]}
