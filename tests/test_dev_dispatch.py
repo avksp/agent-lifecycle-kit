@@ -5407,6 +5407,7 @@ class DevDispatchTests(unittest.TestCase):
         # A link in place of a git file is the link it is, never followed into: it counts against the absent file,
         # and what it points at does not.
         target = self.tmp_path / "elsewhere"
+        target.write_bytes(b"")
         exclude.symlink_to(target)
         linked = _fingerprint_records(dev_dispatch, repo)
         self.assertIsNone(linked.error)
@@ -5945,15 +5946,27 @@ class DevDispatchTests(unittest.TestCase):
             # on every platform, so that the refusals are its own.
             real_open, real_stat = os.open, os.stat
             swapped_path = os.fsencode(swapped.resolve())
+            rename_denial: PermissionError | None = None
 
             def is_swapped(path: str | bytes | int) -> bool:
                 return not isinstance(path, int) and os.fsencode(path) == swapped_path
 
             def replace_after_open(path: str | bytes | int, *args: int, **kwargs: int) -> int:
+                nonlocal rename_denial
                 fd = real_open(path, *args, **kwargs)
                 if is_swapped(path):
-                    replacement.write_bytes(b"another file under the same name\n")
-                    replacement.replace(swapped)
+                    try:
+                        replacement.write_bytes(b"another file under the same name\n")
+                        try:
+                            replacement.replace(swapped)
+                        except PermissionError as exc:
+                            # Windows can refuse the rename while the original is open.
+                            if os.name == "nt" and exc.winerror in (5, 32):
+                                rename_denial = exc
+                            raise
+                    except BaseException:
+                        os.close(fd)  # the walker never received this descriptor
+                        raise
                 return fd
 
             def recording_open(path: str | bytes | int, *args: int, **kwargs: int) -> int:
@@ -5973,7 +5986,12 @@ class DevDispatchTests(unittest.TestCase):
 
             with patch.object(dev_dispatch, "HAS_DIR_FD", False):
                 with patch.object(dev_dispatch.os, "open", side_effect=replace_after_open):
-                    self.assertEqual(dev_dispatch.workspace_fingerprint(repo), refused)
+                    replaced = dev_dispatch.workspace_fingerprint(repo)
+                if rename_denial is not None:
+                    self.assertEqual(replaced, (None, f"walk_failed:swapped.txt:{rename_denial}"))
+                    self.assertEqual(swapped.read_bytes(), original)
+                else:
+                    self.assertEqual(replaced, refused)
                 assert_restored()
                 with (
                     patch.object(dev_dispatch.os, "open", side_effect=recording_open),
