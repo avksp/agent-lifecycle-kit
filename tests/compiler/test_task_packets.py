@@ -16,6 +16,52 @@ from agent_lifecycle.contracts.authority_io import create_authority_bytes  # noq
 
 
 class TaskPacketCompilerTests(unittest.TestCase):
+    def test_task_compile_path_list_contract_for_legacy_and_canonical_plans(self) -> None:
+        from contextlib import chdir
+
+        from tests.cli.helpers import _run_cli
+
+        for canonical in (False, True):
+            for presence in ("absent", "empty", "malformed", "mixed"):
+                with self.subTest(canonical=canonical, presence=presence), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    manifest = _manifest(nested_acceptance=canonical)
+                    if canonical:
+                        manifest["schemaVersion"] = "agent-plan-manifest.v1"
+                    if presence == "absent":
+                        del manifest["readOnly"], manifest["forbiddenWrites"]
+                    else:
+                        manifest["planFiles"] = []
+                        manifest["workstreams"][0].update(readOnly=[], forbiddenWrites=[])
+                    if presence == "malformed":
+                        manifest["readOnly"] = False
+                    if presence == "mixed":
+                        manifest["readOnly"] = ["src", False]
+                    manifest_path = _write_bundle(root, manifest=manifest)
+                    before = _file_inventory(root)
+                    with chdir(root):
+                        code, payload = _run_cli(["task", "compile", "--manifest", str(manifest_path), "--write"])
+
+                    if presence in {"malformed", "mixed"}:
+                        self.assertEqual(code, 2, payload)
+                        self.assertEqual(payload["code"], "plan-manifest-contract-failed")
+                        [blocker] = payload["details"]["validation"]["blockers"]
+                        self.assertEqual(
+                            blocker["context"],
+                            {
+                                "field": "readOnly",
+                                "locus": "readOnly[1]" if presence == "mixed" else "readOnly",
+                                "expected": "string" if presence == "mixed" else "array",
+                                "actual": "boolean",
+                            },
+                        )
+                        self.assertEqual(blocker["correctiveAction"]["kind"], "CREATE_NEW_PLAN_REVISION")
+                        self.assertEqual(_file_inventory(root), before)
+                    else:
+                        self.assertEqual(code, 0, payload)
+                        self.assertEqual(payload["packets"][0]["ownership"]["readOnly"], [])
+                        self.assertTrue((root / "plans/p/workflow/task-packets/WS-01.task-packet.json").is_file())
+
     def test_safe_standard_and_compact_bytes_match_release_2_14(self) -> None:
         import hashlib
         import json

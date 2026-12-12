@@ -29,6 +29,7 @@ from agent_lifecycle.freeze.package_integrity import (
     build_reviewed_plan_lock_v2,
     verify_plan_package_integrity,
 )
+from agent_lifecycle.planning.manifest_contract import require_plan_manifest_path_lists
 from agent_lifecycle.planning.preparation_budget import evaluate_preparation_budget
 from agent_lifecycle.planning.verification import build_plan_verification, require_manifest_package_location
 
@@ -51,6 +52,7 @@ def create_reviewed_plan_lock(
 
     review_rel, review_data = _read_repository_json(root, review_path, label="plan review")
     review = load_json_object(review_data, label="plan review")
+    require_plan_manifest_path_lists(manifest)
     if review_preflight_path is not None:
         _require_review_preflight(root, manifest_rel, review, review_preflight_path)
     lock = build_reviewed_plan_lock_v2(
@@ -121,6 +123,7 @@ def prepare_freeze_candidate(
         raise LifecycleError("plan-lock-v2-required", "Freeze preparation requires package integrity")
     if (root / old / "plan.lock.json").exists():
         raise LifecycleError("freeze-prepare-locked-input", "A locked package cannot be prepared again")
+    require_plan_manifest_path_lists(manifest)
     target = repository_authority_name(root / output_path, root)
     receipt = target + ".preparation.json"
     reservation = target + ".reservation.json"
@@ -457,6 +460,7 @@ def _build_review_preflight(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     manifest_binding, raw = _review_input(root, manifest_path, MAX_JSON_INPUT_BYTES)
     manifest = load_json_object(raw, label="prepared manifest")
+    require_plan_manifest_path_lists(manifest)
     plan_root = require_manifest_package_location(manifest, root / manifest_binding["path"], root)
     preparation, raw = _review_input(root, preparation_path, MAX_JSON_INPUT_BYTES)
     if preparation["path"] != f"{plan_root}.preparation.json":

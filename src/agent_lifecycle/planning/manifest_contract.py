@@ -196,13 +196,24 @@ _AUTHORITY_MARKERS = {
     "authority",
 }
 
+_JSON_TYPE_NAMES = {
+    type(None): "null",
+    bool: "boolean",
+    dict: "object",
+    list: "array",
+    str: "string",
+    int: "integer",
+    float: "number",
+}
+
 
 def validate_plan_manifest_contract(manifest: dict[str, Any]) -> dict[str, Any]:
     """Validate the manifest envelope without executing any plan command."""
 
-    blockers: list[dict[str, Any]] = []
     if not isinstance(manifest, dict):
-        blockers.append(_blocker("plan-manifest-object-required", "plan manifest must be an object"))
+        return _result(manifest, [_blocker("plan-manifest-object-required", "plan manifest must be an object")])
+    blockers = _path_list_blockers(manifest)
+    if blockers:
         return _result(manifest, blockers)
     require_manifest_text(manifest)
     require_manifest_authority_paths(manifest)
@@ -252,6 +263,64 @@ def require_plan_manifest_contract(manifest: dict[str, Any]) -> dict[str, Any]:
             "plan-manifest-contract-failed", "canonical plan manifest contract failed", {"validation": result}
         )
     return result
+
+
+def require_plan_manifest_path_lists(manifest: dict[str, Any]) -> None:
+    """Check path list types before any inventory or ownership projection."""
+    blockers = _path_list_blockers(manifest)
+    if blockers:
+        raise LifecycleError(
+            "plan-manifest-contract-failed",
+            "plan manifest path list contract failed",
+            {"validation": _result(manifest, blockers)},
+        )
+
+
+def _path_list_blockers(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    # One exact error is enough to refuse the manifest and keeps the receipt bounded.
+    blocker = _first_path_list_type_blocker(manifest, ("readOnly", "forbiddenWrites", "planFiles"), "")
+    workstreams = manifest.get("workstreams")
+    if blocker is None and isinstance(workstreams, list):
+        for index, workstream in enumerate(workstreams):
+            if isinstance(workstream, dict):
+                blocker = _first_path_list_type_blocker(
+                    workstream, ("writes", "readOnly", "forbiddenWrites"), f"workstreams[{index}]."
+                )
+                if blocker is not None:
+                    break
+    if blocker is None:
+        return []
+    if manifest.get("status") == "FROZEN":
+        blocker["correctiveAction"] = {
+            "kind": "CREATE_NEW_PLAN_REVISION",
+            "message": "Correct the path list in a new revision and follow its review and freeze requirements.",
+        }
+    return [blocker]
+
+
+def _first_path_list_type_blocker(
+    container: dict[str, Any], fields: tuple[str, ...], prefix: str
+) -> dict[str, Any] | None:
+    for field in fields:
+        if field not in container:
+            continue
+        value = container[field]
+        locus = prefix + field
+        if not isinstance(value, list):
+            return _path_list_type_blocker(field, locus, "array", value)
+        for index, item in enumerate(value):
+            if not isinstance(item, str):
+                return _path_list_type_blocker(field, f"{locus}[{index}]", "string", item)
+    return None
+
+
+def _path_list_type_blocker(field: str, locus: str, expected: str, value: Any) -> dict[str, Any]:
+    actual = _JSON_TYPE_NAMES.get(type(value), type(value).__name__)
+    return _blocker(
+        "plan-manifest-path-list-type",
+        f"{locus} expected {expected}, got {actual}",
+        {"field": field, "locus": locus, "expected": expected, "actual": actual},
+    )
 
 
 def require_plan_artifact_paths(manifest: dict[str, Any]) -> None:
@@ -688,4 +757,4 @@ def _result(manifest: Any, blockers: list[dict[str, Any]]) -> dict[str, Any]:
     return {**body, "validationDigest": canonical_digest(body)}
 
 
-__all__ = ["require_plan_manifest_contract", "validate_plan_manifest_contract"]
+__all__ = ["require_plan_manifest_contract", "require_plan_manifest_path_lists", "validate_plan_manifest_contract"]

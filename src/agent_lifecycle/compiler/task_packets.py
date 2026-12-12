@@ -29,6 +29,7 @@ from agent_lifecycle.contracts.ownership_paths import (
 )
 from agent_lifecycle.contracts.process_lock import exclusive_process_lock
 from agent_lifecycle.freeze import verify_plan_package_integrity
+from agent_lifecycle.planning.manifest_contract import require_plan_manifest_path_lists
 from agent_lifecycle.planning.validation import validate_plan_manifest
 from agent_lifecycle.policy.execution_strategy import validate_execution_strategy
 
@@ -68,6 +69,7 @@ def compile_task_packets(
     root = repository_root if repository_root is not None else Path.cwd()
     manifest_path = root / repository_authority_name(root / manifest_path, root)
     manifest = read_json_object(manifest_path, label="plan manifest")
+    require_plan_manifest_path_lists(manifest)
     require_manifest_text(manifest)
     require_manifest_authority_paths(manifest, operation_root=root)
     plan_digest = _verify_manifest(root, manifest)
