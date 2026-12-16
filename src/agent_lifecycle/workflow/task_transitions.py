@@ -52,7 +52,7 @@ from agent_lifecycle.workflow.reviews import (
 )
 from agent_lifecycle.workflow.risk_execution_gate import validate_attempt_risk_usage
 from agent_lifecycle.workflow.selectors import find_task, ready_tasks, unlock_ready_tasks
-from agent_lifecycle.workflow.state import now_iso
+from agent_lifecycle.workflow.state import now_iso, require_git_meta_pins
 from agent_lifecycle.workflow.task_start import (
     _current_plan_envelope,
     clear_active_attempt_references,
@@ -105,6 +105,7 @@ def commit_task_result(
     if normalize_repo_path(result_path) != expected_path:
         raise LifecycleError("artifact-path-mismatch", "task result path does not match frozen template")
     root = package_root(state_path, state)
+    require_git_meta_pins(task, root)
     result = read_json_object(root / expected_path, label="task result")
     identity = artifact_identity(root, expected_path, result)
     freshness = validate_task_result(

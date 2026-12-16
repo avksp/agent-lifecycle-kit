@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from agent_lifecycle.changesets.git_meta import GIT_META_PIN_PATHS, capture_git_meta_pins
 from agent_lifecycle.contracts import LifecycleError
 from agent_lifecycle.contracts.canonical import canonical_bytes, canonical_digest, prepare_json_object
 from agent_lifecycle.contracts.persistence import replace_private_json as write_json_replace_private
@@ -147,6 +149,53 @@ def deadline_after(started_at: str, seconds: int) -> str:
     except ValueError as exc:
         raise LifecycleError("invalid-timestamp", f"invalid timestamp: {started_at}") from exc
     return (start + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
+
+
+GIT_META_PINS_FIELD = "gitMetaPins"
+GIT_META_PINS_CHANGED_NEXT_ACTION = "restore the original git metadata or re-run start"
+_GIT_META_PIN_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+def record_git_meta_pins(task: dict[str, Any], repository_root: Path) -> dict[str, str | None]:
+    """Pin the repository-local Git metadata that shapes Git reports on the task's state."""
+
+    pins = capture_git_meta_pins(repository_root)
+    task[GIT_META_PINS_FIELD] = dict(pins)
+    return pins
+
+
+def require_git_meta_pins(task: dict[str, Any], repository_root: Path) -> None:
+    """Refuse a task result when Git metadata pinned at task start no longer matches.
+
+    An attempt without pins started before pinning was available and is not
+    checked; once a task carries pins every pinned path must still hash to the
+    recorded value (``None`` records an absent file).
+    """
+
+    if GIT_META_PINS_FIELD not in task:
+        return
+    pinned = task[GIT_META_PINS_FIELD]
+    if (
+        not isinstance(pinned, dict)
+        or pinned.keys() != set(GIT_META_PIN_PATHS)
+        or any(
+            value is not None and (not isinstance(value, str) or _GIT_META_PIN_DIGEST.fullmatch(value) is None)
+            for value in pinned.values()
+        )
+    ):
+        raise LifecycleError(
+            "git-meta-pins-invalid",
+            "the task has a malformed Git metadata pin record",
+            {"taskId": task.get("id")},
+        )
+    current = capture_git_meta_pins(repository_root)
+    changed = sorted(path for path in GIT_META_PIN_PATHS if pinned[path] != current[path])
+    if changed:
+        raise LifecycleError(
+            "git-meta-pins-changed",
+            "Git metadata that shapes Git reports changed since the task started",
+            {"taskId": task.get("id"), "changed": changed, "nextAction": GIT_META_PINS_CHANGED_NEXT_ACTION},
+        )
 
 
 def write_state_replace(path: Path, state: dict[str, Any]) -> None:
