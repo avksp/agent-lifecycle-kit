@@ -163,6 +163,7 @@ class BoundedProcess:
         max_stdout_bytes: int,
         max_stderr_bytes: int = 65536,
         writable: bool = False,
+        isolate_git_environment: bool = False,
     ) -> None:
         if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline <= time.monotonic():
             raise LifecycleError("bounded-process-timeout", "Process deadline is invalid or expired")
@@ -179,6 +180,9 @@ class BoundedProcess:
         self.writes: queue.Queue[tuple[bytes | None, threading.Event]] = queue.Queue(maxsize=1)
         env = dict(os.environ)
         if Path(argv[0]).stem.lower() == "git":
+            if isolate_git_environment:
+                # The metadata probe must see on-disk Git selection independently.
+                env = {name: value for name, value in env.items() if not name.upper().startswith("GIT_")}
             env.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
         self.process = subprocess.Popen(
             argv,
@@ -349,6 +353,7 @@ def run_bounded_command(
     timeout_seconds: float,
     max_stdout_bytes: int,
     max_stderr_bytes: int = 65536,
+    isolate_git_environment: bool = False,
 ) -> subprocess.CompletedProcess[bytes]:
     """Capture a bounded command without allowing communicate() to grow unbounded."""
     if type(timeout_seconds) not in (int, float) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
@@ -359,6 +364,7 @@ def run_bounded_command(
         deadline=time.monotonic() + timeout_seconds,
         max_stdout_bytes=max_stdout_bytes,
         max_stderr_bytes=max_stderr_bytes,
+        isolate_git_environment=isolate_git_environment,
     ) as transport:
         stdout = transport.stdout.read_all()
         returncode = transport.wait()

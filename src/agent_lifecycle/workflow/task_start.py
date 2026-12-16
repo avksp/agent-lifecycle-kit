@@ -38,7 +38,7 @@ from agent_lifecycle.workflow.risk_execution_gate import (
     load_task_risk_profile,
 )
 from agent_lifecycle.workflow.selectors import find_task
-from agent_lifecycle.workflow.state import deadline_after
+from agent_lifecycle.workflow.state import GIT_META_PINS_FIELD, deadline_after, record_git_meta_pins
 from agent_lifecycle.workflow.transactions import workflow_transaction
 
 
@@ -148,6 +148,7 @@ def start_task(
         attempt=attempt,
     )
     _mark_task_running(state, task, attempt, reason)
+    _pin_start_git_metadata(task, root)
     if a5_decision is not None:
         task["immutableInputAdmission"] = a5_decision
     record_gate_receipts(task, gate_receipts)
@@ -170,6 +171,21 @@ def start_task(
         payload=payload,
     )
     return status(state_path)
+
+
+def _pin_start_git_metadata(task: dict[str, Any], root: Path) -> None:
+    marker = root / ".git"
+    code = "git-meta-pins-unavailable"
+    try:
+        marker.lstat()
+    except FileNotFoundError:
+        if GIT_META_PINS_FIELD in task:
+            raise LifecycleError(code, "the project root has lost its Git directory") from None
+        return
+    except OSError as exc:
+        raise LifecycleError(code, "the project Git directory could not be inspected") from exc
+
+    record_git_meta_pins(task, root)
 
 
 def _load_task_execution_strategy(
