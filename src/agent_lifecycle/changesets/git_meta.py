@@ -95,12 +95,19 @@ def _hold_git_directories(root: _HeldDirectory) -> Iterator[tuple[_HeldDirectory
 
 
 def _require_worktree_registration(
-    stack: ExitStack, root: _HeldDirectory, marker: os.stat_result,
-    git_dir: _HeldDirectory, common_dir: _HeldDirectory,
+    stack: ExitStack,
+    root: _HeldDirectory,
+    marker: os.stat_result,
+    git_dir: _HeldDirectory,
+    common_dir: _HeldDirectory,
 ) -> None:
-    registry = stack.enter_context(hold_authority_directory(
-        common_dir.path / "worktrees", root=common_dir.path, runtime_aliases=False,
-    ))
+    registry = stack.enter_context(
+        hold_authority_directory(
+            common_dir.path / "worktrees",
+            root=common_dir.path,
+            runtime_aliases=False,
+        )
+    )
     entry = registry.path / git_dir.path.name
     registered = stack.enter_context(hold_authority_directory(entry, root=registry.path, runtime_aliases=False))
     if (
@@ -117,9 +124,8 @@ def _require_worktree_registration(
     checkout = _hold_observed_directory(stack, root, checkout_marker.parent)
     # Compare the parent as well as the marker so a hard link in another
     # checkout cannot make its marker the registered one.
-    if (
-        not _same_identity(root.stat_child("."), checkout.stat_child("."))
-        or not _same_identity(marker, checkout.stat_child(checkout_marker.name))
+    if not _same_identity(root.stat_child("."), checkout.stat_child(".")) or not _same_identity(
+        marker, checkout.stat_child(checkout_marker.name)
     ):
         raise LifecycleError(_UNAVAILABLE, "the linked Git directory is registered to a different checkout")
 
