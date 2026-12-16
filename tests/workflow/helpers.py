@@ -8,8 +8,8 @@ from pathlib import Path
 
 from agent_lifecycle.contracts import LifecycleError  # noqa: E402
 from agent_lifecycle.contracts import canonical_bytes, canonical_digest, write_json_create  # noqa: E402
-from agent_lifecycle.contracts.operator_signature_schemas import operator_authority_marker  # noqa: E402
-from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3, WORKFLOW_STATE_V7  # noqa: E402
+from agent_lifecycle.contracts.operator_signature_schemas import operator_authority_marker
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3, WORKFLOW_STATE_V7
 from agent_lifecycle.workflow import (  # noqa: E402
     accept_task,
     adopt_plan,
