@@ -150,6 +150,14 @@ def workflow_authority_operation(
 def read_workflow_authority(
     path: Path, *, root: Path | None = None, operation: StorageOperation | None = None
 ) -> dict[str, Any]:
+    state, _ = read_workflow_authority_with_bytes(path, root=root, operation=operation)
+    return state
+
+
+def read_workflow_authority_with_bytes(
+    path: Path, *, root: Path | None = None, operation: StorageOperation | None = None
+) -> tuple[dict[str, Any], bytes]:
+    """Return the validated state and the exact bytes used to decode it."""
     if operation is not None:
         selected, _ = choose_operation(root or operation.root, operation)
         return _read_authority_state(path, root or selected.root, selected)
@@ -158,7 +166,7 @@ def read_workflow_authority(
         return _read_authority_state(path, root or operation.root, operation)
 
 
-def _read_authority_state(path: Path, root: Path, operation: StorageOperation) -> dict[str, Any]:
+def _read_authority_state(path: Path, root: Path, operation: StorageOperation) -> tuple[dict[str, Any], bytes]:
     operation.check()
     anchor, name = authority_location(path)
     canonical_path = anchor / name
@@ -168,7 +176,8 @@ def _read_authority_state(path: Path, root: Path, operation: StorageOperation) -
     operation.bind_path(canonical_path)
     raw = read_authority_bytes(canonical_path, root=selected_root, max_bytes=MAX_JSON_INPUT_BYTES)
     operation.check()
-    return decode_workflow_authority(raw, root=selected_root, state_path=canonical_path, operation=operation)
+    state = decode_workflow_authority(raw, root=selected_root, state_path=canonical_path, operation=operation)
+    return state, raw
 
 
 def historical_snapshots(state: dict[str, Any], *, root: Path | None = None) -> Iterator[dict[str, Any]]:

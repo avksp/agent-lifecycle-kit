@@ -16,6 +16,18 @@ state revision. It also binds write scope, acceptance, evidence and active
 blockers with canonical digests. The rendered envelope is limited to 64 KiB.
 Required facts are never dropped to satisfy that limit.
 
+## Verify artifact digests
+
+A task result's `taskPacketHash` is the SHA-256 of the referenced task packet
+encoded as ALK canonical UTF-8 JSON without a terminating LF. The
+`TASK_AUDIT` payload's `resultDigest` uses that same encoding for the committed
+task result. To verify either binding, parse the referenced JSON and hash
+`canonical_bytes` of the parsed value.
+
+To verify an exact file copy, compute SHA-256 directly over the file bytes
+(for example, with `shasum -a 256`) and compare it with a recorded file digest.
+This includes whitespace and any terminating LF.
+
 ## Create packets
 
 Planning handoff keeps its existing output and writes the optional packet to a

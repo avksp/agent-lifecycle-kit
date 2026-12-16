@@ -977,11 +977,25 @@ Enabled `contextCheckpointPolicy` is unsupported by the composed route and
 refused before writes; use the existing explicit compile/init/adopt commands.
 Without `--manifest`, `workflow init` retains its existing unbound-state behavior.
 
+The default `workflow status --state <state>` summary gives two representations
+of the same validated state revision. Each has a SHA-256 digest and byte count.
+
+| Field | Bytes represented |
+| --- | --- |
+| `identity.canonicalJson` | ALK canonical UTF-8 JSON without a terminating LF. |
+| `identity.file` | The exact file bytes read during authority validation, including any whitespace and line endings. |
+
+Use the `sha256` and `bytes` from the same pair when comparing identities.
+The legacy `identity.sha256` equals `identity.canonicalJson.sha256`.
+The legacy `identity.bytes` is the canonical JSON length plus one LF byte,
+even when a legacy file uses different formatting.
+
 `workflow status --state <state> --full --digest-prefix-length 12` returns a
 separate display view: `data` contains the complete original status, while
 `displayIdentities` pairs each full SHA-256 with its display prefix. Collisions
 expand within the rendered set. Prefix lengths range from 4 to 64. Prefixes
 never replace persisted identities or become accepted authority inputs.
+With the default summary, both byte-count pairs are available under `data.identity`.
 
 Both `workflow status` and `workflow status --full` include a separate
 `validationAccounting` object. It describes the limits of validation accounting:

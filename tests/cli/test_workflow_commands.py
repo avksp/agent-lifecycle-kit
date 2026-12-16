@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from hashlib import sha256
 from itertools import combinations
 from pathlib import Path
 from unittest.mock import patch
@@ -25,6 +26,7 @@ from agent_lifecycle.audit.proof_integrity import (  # noqa: E402
     build_root_cause_evidence,
 )
 from agent_lifecycle.compiler import validate_phase_packet  # noqa: E402
+from agent_lifecycle.contracts.canonical import canonical_bytes
 
 
 def _cli_risk_profile(*, operation_id: str) -> dict:
@@ -103,6 +105,49 @@ class CliWorkflowCommandTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(payload["schemaVersion"], "agent-workflow-status.v1")
             self.assertEqual(payload["nextAction"]["type"], "launch-tasks")
+
+    def test_workflow_status_labels_legacy_file_bytes_and_preserves_digest_display(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = _write_state(root)
+            state = json.loads(state_path.read_bytes())
+            canonical = canonical_bytes(state)
+            raw = json.dumps(state, indent=2).encode("utf-8")
+            state_path.write_bytes(raw)
+            journal_path = root / state["eventLog"]
+            journal = b'{"marker":"retain-existing-bytes"}\n'
+            journal_path.write_bytes(journal)
+            entries = set(root.iterdir())
+            args = ["workflow", "status", "--state", str(state_path)]
+
+            code, summary = _run_cli(args)
+            self.assertEqual(code, 0)
+            canonical_digest_hex = sha256(canonical).hexdigest()
+            file_digest = sha256(raw).hexdigest()
+            self.assertEqual(
+                summary["identity"],
+                {
+                    "path": state_path.as_posix(),
+                    "stateRevision": state["stateRevision"],
+                    "sha256": canonical_digest_hex,
+                    "bytes": len(canonical) + 1,
+                    "canonicalJson": {"sha256": canonical_digest_hex, "bytes": len(canonical)},
+                    "file": {"sha256": file_digest, "bytes": len(raw)},
+                },
+            )
+            self.assertNotEqual(len(raw), len(canonical) + 1)
+
+            code, view = _run_cli([*args, "--digest-prefix-length", "12"])
+            self.assertEqual(code, 0)
+            self.assertEqual(view["schemaVersion"], "agent-digest-display-view.v1")
+            self.assertEqual(view["data"], summary)
+            prefixes = {entry["fullDigest"]: entry["displayPrefix"] for entry in view["displayIdentities"]}
+            for digest in (canonical_digest_hex, file_digest):
+                self.assertGreaterEqual(len(prefixes[digest]), 12)
+                self.assertTrue(digest.startswith(prefixes[digest]))
+            self.assertEqual(state_path.read_bytes(), raw)
+            self.assertEqual(journal_path.read_bytes(), journal)
+            self.assertEqual(set(root.iterdir()), entries)
 
     def test_workflow_status_validation_accounting_is_read_only(self) -> None:
         cases = (
