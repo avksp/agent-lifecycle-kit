@@ -7,7 +7,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from agent_lifecycle.contracts import LifecycleError  # noqa: E402
-from agent_lifecycle.contracts import canonical_digest, write_json_create  # noqa: E402
+from agent_lifecycle.contracts import canonical_bytes, canonical_digest, write_json_create  # noqa: E402
+from agent_lifecycle.contracts.operator_signature_schemas import operator_authority_marker
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3, WORKFLOW_STATE_V7
 from agent_lifecycle.workflow import (  # noqa: E402
     accept_task,
     adopt_plan,
@@ -29,64 +31,127 @@ from agent_lifecycle.workflow import (  # noqa: E402
 )
 
 
+def _write_canonical_fixture(path: Path, value: dict) -> None:
+    """Write the canonical JSON bytes required by reference-storage fixtures."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(canonical_bytes(value) + b"\n")
+
+
 def _write_state(
     root: Path,
     *,
     phase: str,
     blocker: dict | None = None,
     max_attempts: int = 1,
+    schema_version: str = WORKFLOW_STATE_V3,
 ) -> Path:
+    """Write a legacy fixture by default. Explicit v7 blockers must be typed."""
+
+    if schema_version not in {WORKFLOW_STATE_V3, WORKFLOW_STATE_V7}:
+        raise ValueError(f"unsupported fixture schema_version: {schema_version}")
+
     path = root / "run.state.json"
-    path.write_text(
-        json.dumps(
+    state = {
+        "schemaVersion": schema_version,
+        "runId": "run",
+        "packageId": "package",
+        "planRevision": 1,
+        "planDigest": "0" * 64,
+        "sourceRevision": "source",
+        "stateRevision": 1,
+        "phase": phase,
+        "runStartedAt": "2026-07-22T00:00:00Z",
+        "authorization": {"required": False, "granted": True},
+        "budgets": {
+            "maxParallelTasks": 1,
+            "maxTaskAttempts": max_attempts,
+            "maxTaskWallSeconds": 3600,
+        },
+        "tasks": [
             {
-                "schemaVersion": "agent-workflow-state.v3",
-                "runId": "run",
-                "packageId": "package",
-                "planRevision": 1,
-                "planDigest": "0" * 64,
-                "sourceRevision": "source",
-                "stateRevision": 1,
-                "phase": phase,
-                "runStartedAt": "2026-07-22T00:00:00Z",
-                "authorization": {"required": False, "granted": True},
-                "budgets": {
-                    "maxParallelTasks": 1,
-                    "maxTaskAttempts": max_attempts,
-                    "maxTaskWallSeconds": 3600,
+                "id": "WS-01",
+                "title": "Task",
+                "owner": "worker",
+                "status": "READY",
+                "attempt": 0,
+                "dependsOn": [],
+                "writes": ["src"],
+                "reviewer": "reviewer",
+                "launchGate": "ready",
+                "capabilityHints": [],
+                "requiredTools": [],
+                "contextRefs": [],
+                "evidenceIds": [],
+                "executionPolicy": {"network": "denied", "approvals": "none"},
+                "required": True,
+                "artifactPaths": {
+                    "result": "work/WS-01/attempt-{attempt}/task-result.json",
+                    "review": "work/WS-01/attempt-{attempt}/task-review.json",
                 },
-                "tasks": [
-                    {
-                        "id": "WS-01",
-                        "title": "Task",
-                        "owner": "worker",
-                        "status": "READY",
-                        "attempt": 0,
-                        "dependsOn": [],
-                        "writes": ["src"],
-                        "reviewer": "reviewer",
-                        "launchGate": "ready",
-                        "capabilityHints": [],
-                        "requiredTools": [],
-                        "contextRefs": [],
-                        "evidenceIds": [],
-                        "executionPolicy": {"network": "denied", "approvals": "none"},
-                        "required": True,
-                        "artifactPaths": {
-                            "result": "work/WS-01/attempt-{attempt}/task-result.json",
-                            "review": "work/WS-01/attempt-{attempt}/task-review.json",
-                        },
-                        "packet": {
-                            "sha256": "1" * 64,
-                        },
-                    }
-                ],
-                "eventLog": "events.jsonl",
-                "blocker": blocker,
+                "packet": {
+                    "sha256": "1" * 64,
+                },
             }
-        ),
-        encoding="utf-8",
+        ],
+        "eventLog": "events.jsonl",
+        "blocker": blocker,
+    }
+    if schema_version == WORKFLOW_STATE_V3:
+        path.write_text(json.dumps(state), encoding="utf-8")
+        return path
+
+    policy = _operator_policy()
+    state.update(
+        {
+            "startMode": "plan-only" if phase == "PLAN_ONLY" else "approval-required",
+            "packageRoot": ".",
+            "operationLedger": {},
+            "priorSnapshots": [],
+            "storage": {"schemaVersion": "agent-workflow-storage.v1", "root": "run.state.json.storage"},
+            "operatorSignaturePolicy": policy,
+            "operatorSignatureAuthority": operator_authority_marker(policy),
+        }
     )
+    task = state["tasks"][0]
+    if phase == "PLAN_ONLY":
+        state["authorization"]["granted"] = False
+    elif phase in {"FINAL_AUDIT", "COMPLETE"}:
+        task["status"] = "ACCEPTED"
+    elif phase in {"WAITING_FOR_BUDGET_DECISION", "WAITING_FOR_EXTERNAL_ACTION"}:
+        task.update(
+            status="RUNNING",
+            attempt=1,
+            attemptStartedAt=state["runStartedAt"],
+            attemptBaseRevision=state["sourceRevision"],
+            attemptDeadlineAt="2026-07-22T01:00:00Z",
+        )
+
+    if phase == "BLOCKED" and blocker is None:
+        state["blocker"] = {
+            "code": "fixture-blocked",
+            "reason": "fixture blocked run",
+            "scope": "run",
+            "recoveryRoute": "resolve-run",
+        }
+    elif phase == "WAITING_FOR_BUDGET_DECISION" and blocker is None:
+        state["blocker"] = {
+            "code": "budget-exceeded",
+            "reason": "fixture budget decision",
+            "scope": "task",
+            "recoveryRoute": "budget-decision",
+            "taskId": task["id"],
+            "attempt": task["attempt"],
+        }
+    elif phase == "WAITING_FOR_EXTERNAL_ACTION":
+        state["externalAction"] = {
+            "actionId": "external-1",
+            "reason": "fixture external action",
+            "resumePhase": "RUNNING",
+            "expectedReceiptPath": "external/receipt.json",
+        }
+
+    _write_canonical_fixture(path, state)
     return path
 
 
@@ -145,7 +210,10 @@ def _initialize_managed_git_state(root: Path, state_path: Path, *, max_attempts:
     }
     state["tasks"][0].setdefault("attemptHistory", [])
     state["tasks"][0].setdefault("remediationFindingIds", [])
-    state_path.write_text(json.dumps(state), encoding="utf-8")
+    if state["schemaVersion"] == WORKFLOW_STATE_V7:
+        _write_canonical_fixture(state_path, state)
+    else:
+        state_path.write_text(json.dumps(state), encoding="utf-8")
     return revision
 
 
@@ -177,7 +245,10 @@ def _add_gate(state_path: Path, gate: dict) -> None:
 def _set_task_model_route(state_path: Path, route: dict) -> None:
     state = json.loads(state_path.read_text(encoding="utf-8"))
     state["tasks"][0]["modelRoute"] = route
-    state_path.write_text(json.dumps(state), encoding="utf-8")
+    if state["schemaVersion"] == WORKFLOW_STATE_V7:
+        _write_canonical_fixture(state_path, state)
+    else:
+        state_path.write_text(json.dumps(state), encoding="utf-8")
 
 
 def _gate(gate_id: str, phases: list[str]) -> dict:
@@ -240,9 +311,9 @@ def _gate_receipt(gate: dict, *, phase: str, operation_id: str, attempt: int) ->
 
 
 try:
-    from .plan_helpers import _plan_manifest, _plan_review_block, _write_plan_bundle
+    from .plan_helpers import _operator_policy, _plan_manifest, _plan_review_block, _write_plan_bundle
 except ImportError:
-    from plan_helpers import _plan_manifest, _plan_review_block, _write_plan_bundle
+    from plan_helpers import _operator_policy, _plan_manifest, _plan_review_block, _write_plan_bundle
 
 
 def _model_route() -> dict:
