@@ -32,8 +32,8 @@ EXECUTION_PHASES = {"RUNNING", "STEP_REVIEW", "REMEDIATING"}
 EXTERNAL_ACTION_PHASES = {"RUNNING", "FINAL_AUDIT", "STEP_REVIEW", "REMEDIATING"}
 
 
-def now_iso() -> str:
-    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+def now_iso(*, timespec: str = "seconds") -> str:
+    return datetime.now(UTC).isoformat(timespec=timespec).replace("+00:00", "Z")
 
 
 _AUTHORIZATION_REFUSALS = {
@@ -139,7 +139,7 @@ def record_operation(state: dict[str, Any], *, operation_id: str, event_type: st
     ledger[operation_id] = {
         "stateRevision": state["stateRevision"],
         "eventType": event_type,
-        "recordedAt": now_iso(),
+        "recordedAt": now_iso(timespec="microseconds"),
     }
 
 
