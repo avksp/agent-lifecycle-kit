@@ -67,6 +67,8 @@ from agent_lifecycle.contracts.workflow_storage_schemas import (
 )
 
 _FINANCIAL_ROLE = "HISTORICAL_ALREADY_INCLUDED_IN_CUMULATIVE_ACCOUNTING"
+_A5_HOLD_CODE = "a5-policy-incompatible"
+_HOLD_FIELD = "unresolvedPlanIncompatibilities"
 _BODY_SCHEMAS = {
     "ownership-receipt": "agent-task-ownership-receipt.v1",
     "result-change-set-evidence": "agent-task-change-set-evidence.v1",
@@ -123,7 +125,7 @@ def _task_lineage(
                 if original.get(key) is not None:
                     result[key] = original[key]
     digest = result["planDigest"]
-    if digest not in revisions:
+    if not isinstance(digest, str) or digest not in revisions:
         raise storage_error("Original evidence plan lineage is unavailable")
     if is_storage_reference(
         receipt,
@@ -140,7 +142,10 @@ def _plan_revisions(state: dict[str, Any]) -> dict[str, int]:
             raise storage_error("Plan snapshot must be an object")
         identity = snapshot
         if is_storage_reference(snapshot):
-            identity = snapshot["lineage"]
+            lineage = snapshot.get("lineage")
+            if not isinstance(lineage, dict):
+                raise storage_error("Plan snapshot lineage must be an object")
+            identity = lineage
         digest = identity.get("planDigest")
         revision = identity.get("planRevision")
         if not isinstance(digest, str) or type(revision) is not int:
@@ -179,15 +184,86 @@ def _task_slots(
     for task in tasks:
         if not isinstance(task, dict):
             raise storage_error("Task must be an object")
-        for record in _task_records(task):
-            lineage = _task_lineage(
-                context,
-                {"id": task.get("id"), **record},
-                revisions,
-            )
-            for field, kind in LEAF_KINDS.items():
-                if field in record:
-                    yield record, field, kind, lineage
+        yield from _record_slots(context, task, revisions)
+
+
+def _record_slots(
+    context: dict[str, Any],
+    task: dict[str, Any],
+    revisions: dict[str, int],
+) -> Iterator[tuple[dict[str, Any], str, str, dict[str, Any]]]:
+    for record in _task_records(task):
+        lineage = _task_lineage(context, {"id": task.get("id"), **record}, revisions)
+        for field, kind in LEAF_KINDS.items():
+            if field in record:
+                yield record, field, kind, lineage
+
+
+def _unresolved_holds(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    entries = state.get(_HOLD_FIELD, [])
+    if not isinstance(entries, list):
+        raise storage_error("Unresolved plan holds must be an array")
+    holds = {}
+    for hold in entries:
+        if not isinstance(hold, dict) or set(hold) - {"cumulativeUsageTotals"} != {
+            "taskId",
+            "code",
+            "previousPlanDigest",
+            "previousAttempt",
+            "originalEvidenceArchived",
+            "automaticRetryAuthorized",
+            "financialObligations",
+        }:
+            raise storage_error("Unresolved plan hold shape is invalid")
+        task_id, task = hold["taskId"], hold["financialObligations"]
+        if (
+            not isinstance(task_id, str)
+            or not task_id
+            or task_id in holds
+            or hold["code"] != _A5_HOLD_CODE
+            or not isinstance(hold["previousPlanDigest"], str)
+            or not hold["previousPlanDigest"]
+            or type(hold["previousAttempt"]) is not int
+            or hold["previousAttempt"] < 0
+            or hold["originalEvidenceArchived"] is not True
+            or hold["automaticRetryAuthorized"] is not False
+            or not isinstance(task, dict)
+            or task.get("status") != "ACCEPTED"
+            or task.get("id") != task_id
+            or type(task.get("attempt")) is not int
+            or task["attempt"] != hold["previousAttempt"]
+        ):
+            raise storage_error("Unresolved plan hold identity or accounting is invalid")
+        _require_hold_usage(hold, task)
+        holds[task_id] = hold
+    return holds
+
+
+def _require_hold_usage(hold: dict[str, Any], task: dict[str, Any]) -> None:
+    # Compare presence separately so UNKNOWN stays distinct from a missing total.
+    if ("cumulativeUsageTotals" in hold) != ("usageTotals" in task) or canonical_bytes(
+        hold.get("cumulativeUsageTotals")
+    ) != canonical_bytes(task.get("usageTotals")):
+        raise storage_error("Unresolved plan hold identity or accounting is invalid")
+
+
+def _holds_from_snapshot(
+    snapshot: dict[str, Any],
+    holds: dict[str, dict[str, Any]],
+) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+    for task in snapshot["tasks"]:
+        if not isinstance(task, dict):
+            raise storage_error("Task must be an object")
+        task_id = task.get("id")
+        hold = holds.get(task_id) if isinstance(task_id, str) else None
+        if (
+            hold is not None
+            and hold["previousPlanDigest"] == snapshot.get("planDigest")
+            and task.get("status") == "ACCEPTED"
+            and type(task.get("attempt")) is int
+            and task["attempt"] == hold["previousAttempt"]
+        ):
+            yield hold, task
 
 
 def _forbid_nested_references(
@@ -205,9 +281,9 @@ def _forbid_nested_references(
                 raise storage_error("Initial snapshot contains task evidence")
             reference_schema = "agent-workflow-storage-reference."
             if isinstance(schema, str) and schema.startswith(reference_schema):
-                validate_storage_reference(item)
                 if id(item) not in allowed:
                     raise storage_error("Reference outside a permitted slot")
+                validate_storage_reference(item)
                 continue
             pending.extend(item.values())
         elif isinstance(item, list):
@@ -236,9 +312,7 @@ def _prepare_reference(
     objects: dict[str, bytes],
 ) -> dict[str, Any]:
     if is_storage_reference(value):
-        reference = validate_storage_reference(value)
-        _require_reference_context(reference, kind, lineage)
-        return reference
+        return _reference_at(value, kind, lineage)
     if not isinstance(value, dict):
         raise storage_error("Immutable body must be an object")
     _validate_body_kind(value, kind)
@@ -313,13 +387,12 @@ def prepare_storage(
     compact["storage"] = metadata
     objects: dict[str, bytes] = {}
     revisions = _plan_revisions(compact)
+    holds = _unresolved_holds(compact)
     _compact_tasks(compact, objects, revisions)
     snapshots = compact.get("priorSnapshots", [])
     for index, snapshot in enumerate(snapshots):
         if is_storage_reference(snapshot):
-            validate_storage_reference(snapshot)
-            if snapshot["kind"] != SNAPSHOT_KIND:
-                raise storage_error("Historical slot requires a snapshot")
+            _reference_at(snapshot, SNAPSHOT_KIND)
             _require_initial_snapshot_context(snapshot["lineage"], compact)
             continue
         if not isinstance(snapshot, dict):
@@ -327,7 +400,17 @@ def prepare_storage(
         if snapshot.get("priorSnapshots"):
             raise storage_error("Recursive snapshots are forbidden")
         _require_initial_snapshot_context(_lineage(snapshot), compact)
+        matching_holds = []
+        if holds:
+            _validate_body_kind(snapshot, SNAPSHOT_KIND)
+            matching_holds = [
+                (hold, task)
+                for hold, task in _holds_from_snapshot(snapshot, holds)
+                if canonical_bytes(hold["financialObligations"]) == canonical_bytes(task)
+            ]
         _compact_tasks(snapshot, objects, revisions)
+        for hold, task in matching_holds:
+            hold["financialObligations"] = deepcopy(task)
         snapshots[index] = _prepare_reference(
             snapshot,
             SNAPSHOT_KIND,
@@ -352,13 +435,18 @@ def prepare_storage(
     return PreparedStorage(compact, objects)
 
 
-def _require_reference_context(
-    reference: dict[str, Any],
+def _reference_at(
+    reference: Any,
     kind: str,
-    lineage: dict[str, Any],
-) -> None:
-    if reference["kind"] != kind or reference["lineage"] != lineage:
+    lineage: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if (
+        not is_storage_reference(reference)
+        or reference.get("kind") != kind
+        or (lineage is not None and reference.get("lineage") != lineage)
+    ):
         raise storage_error("Immutable reference kind or lineage mismatch")
+    return validate_storage_reference(reference)
 
 
 def _validate_body_kind(body: dict[str, Any], kind: str) -> None:
@@ -494,8 +582,7 @@ class _Graph:
         lineage: dict[str, Any],
     ) -> dict[str, Any] | None:
         check_deadline(self.deadline)
-        reference = validate_storage_reference(reference)
-        _require_reference_context(reference, kind, lineage)
+        reference = _reference_at(reference, kind, lineage)
         name = reference["path"]
         self.reference_digests.add(canonical_digest(reference))
         prior = self.seen.get(name)
@@ -575,6 +662,67 @@ class _Graph:
         return allowed
 
 
+def _validate_task_hold_mirrors(
+    tasks: list[dict[str, Any]],
+    matched: dict[str, tuple[int, dict[str, Any]]],
+    witnessed: set[str],
+    index: int,
+) -> None:
+    mirrored: set[str] = set()
+    for task in tasks:
+        if not isinstance(task, dict):
+            raise storage_error("Task must be an object")
+        task_id = task.get("id")
+        task_id = task_id if isinstance(task_id, str) else None
+        local = task.get("planIncompatibility")
+        if "planIncompatibility" not in task:
+            if task_id in witnessed or "priorFinancialObligations" in task:
+                raise storage_error("Task is missing its unresolved plan hold")
+            continue
+        if not isinstance(local, dict) or local.get("code") != _A5_HOLD_CODE:
+            raise storage_error("Task has a malformed plan hold")
+        if task_id is None or task_id not in matched or task_id in mirrored:
+            raise storage_error("Task plan hold is missing its archived accepted task or is ambiguous")
+        origin, hold = matched[task_id]
+        # The adoption that establishes the hold archives its accepted task immediately before it.
+        if task_id not in witnessed and origin != index - 1:
+            raise storage_error("Task plan hold does not begin after its archived accepted task")
+        if (
+            canonical_bytes(local) != canonical_bytes(hold)
+            or canonical_bytes(task.get("priorFinancialObligations")) != canonical_bytes(hold["financialObligations"])
+            or ("usageTotals" in task) != ("cumulativeUsageTotals" in hold)
+            or canonical_bytes(task.get("usageTotals")) != canonical_bytes(hold.get("cumulativeUsageTotals"))
+        ):
+            raise storage_error("Task hold or usage disagrees with the unresolved plan hold")
+        mirrored.add(task_id)
+    witnessed.update(mirrored)
+
+
+def _match_archived_holds(
+    snapshot: dict[str, Any],
+    holds: dict[str, dict[str, Any]],
+    matched: dict[str, tuple[int, dict[str, Any]]],
+    revisions: dict[str, int],
+    index: int,
+) -> None:
+    for hold, task in _holds_from_snapshot(snapshot, holds):
+        task_id = hold["taskId"]
+        if task_id in matched:
+            raise storage_error("Unresolved plan hold matches ambiguous archived tasks")
+        original = hold["financialObligations"]
+        archived = canonical_bytes(task)
+        if canonical_bytes(original) != archived:
+            # Earlier v5 migrations left this duplicate inline. Compare its
+            # canonical references without adding any objects to the graph.
+            _forbid_nested_references(original, set())
+            original = deepcopy(original)
+            for record, field, kind, lineage in _record_slots(snapshot, original, revisions):
+                record[field] = _prepare_reference(record[field], kind, lineage, {})
+            if canonical_bytes(original) != archived:
+                raise storage_error("Unresolved plan hold differs from the archived accepted task")
+        matched[task_id] = index, {**hold, "financialObligations": task}
+
+
 def _inspect_storage(
     root: Path,
     state: dict[str, Any],
@@ -595,10 +743,14 @@ def _inspect_storage(
     _bounded_bytes(state, "rootBytes")
     objects = prepared.objects if prepared is not None else {}
     graph = _Graph(root, state, objects, operation, selection, archive_reader)
-    allowed = graph.task_leaves(state)
+    allowed: set[int] = set()
+    holds = _unresolved_holds(state)
+    matched: dict[str, tuple[int, dict[str, Any]]] = {}
+    witnessed: set[str] = set()
     identities: set[str] = set()
-    for reference in state.get("priorSnapshots", []):
-        validate_storage_reference(reference)
+    snapshots = state.get("priorSnapshots", [])
+    for index, reference in enumerate(snapshots):
+        _reference_at(reference, SNAPSHOT_KIND)
         lineage = reference["lineage"]
         for key in ("runId", "packageId"):
             if lineage[key] != state.get(key):
@@ -610,9 +762,18 @@ def _inspect_storage(
         snapshot = graph.visit(reference, SNAPSHOT_KIND, lineage)
         allowed.add(id(reference))
         if snapshot is not None:
+            if holds:
+                _match_archived_holds(snapshot, holds, matched, graph.revisions, index)
+            _validate_task_hold_mirrors(snapshot["tasks"], matched, witnessed, index)
             snapshot_allowed = graph.task_leaves(snapshot)
             _forbid_nested_references(snapshot, snapshot_allowed)
-    _forbid_nested_references(state, allowed)
+    _validate_task_hold_mirrors(state.get("tasks", []), matched, witnessed, len(snapshots))
+    if holds.keys() != witnessed:
+        raise storage_error("Unresolved plan hold has no matching archived task or hold history")
+    allowed.update(graph.task_leaves(state))
+    # The root holds have already been checked against the exact task in the
+    # validated archive. Their references must not authorize any other slot.
+    _forbid_nested_references({key: value for key, value in state.items() if key != _HOLD_FIELD}, allowed)
     retained = retained_bytes(root, state["storage"], deadline) if archive_reader is None else graph.total_bytes
     warnings = tuple(
         category
