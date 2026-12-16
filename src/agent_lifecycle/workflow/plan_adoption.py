@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+from itertools import chain
 from pathlib import Path
 from typing import Any
 from typing import cast as _validated_cast
@@ -21,6 +22,8 @@ from agent_lifecycle.contracts.reviewer_identity_schemas import (
     REVIEWER_REQUIRED_STATE,
     require_reviewer_attestation_authority,
 )
+from agent_lifecycle.contracts.workflow_state_authority import historical_snapshots
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V4, has_current_workflow_semantics
 from agent_lifecycle.freeze import verify_plan_lock_envelope, verify_plan_package_integrity
 from agent_lifecycle.planning.completeness import require_plan_completeness_pass, validate_plan_completeness
 from agent_lifecycle.planning.prerequisites import validate_prerequisite_acceptance
@@ -126,7 +129,6 @@ def adopt_plan(
                 unresolved[task["id"]] = copy.deepcopy(task["planIncompatibility"])
         incompatibilities = list(unresolved.values())
         previous_phase = state["phase"]
-        _archive_prior_snapshot(state)
         _replace_plan_state(
             state,
             state_path=state_path,
@@ -149,6 +151,8 @@ def adopt_plan(
                 "reason": "Accepted A5 evidence is incompatible; bounded disposition is required",
                 "resumePhase": "READY",
             }
+            if has_current_workflow_semantics(state):
+                state["blocker"].update(scope="plan", recoveryRoute="adopt-plan")
         plan_root = manifest["package"]["planArtifactRoot"]
         frozen_lock = read_json_object(root / plan_root / "plan.lock.json", label="plan lock")
         verify_plan_lock_envelope(manifest, frozen_lock)
@@ -197,6 +201,14 @@ def start_execution(
     if state.get("sourceRevision") != source_revision:
         raise LifecycleError("source-revision-mismatch", "source revision mismatch")
     require_current_authorization(state)
+    # Native deferral is durable even if the historical journal is incomplete.
+    deferred_clock = (
+        bool(state.get("createdAt"))
+        and state.get("runStartedAt", "") is None
+        and state.get("runDeadlineAt", "") is None
+    )
+    if state.get("startMode") == "approval-required" and (deferred_clock or _has_prestart_history(state_path, state)):
+        _set_run_clock(state, now_iso(), state.get("budgets", {}))
     previous = state["phase"]
     required = [task for task in state.get("tasks", []) if task.get("required", True)]
     state["phase"] = (
@@ -210,6 +222,134 @@ def start_execution(
         payload={"previousPhase": previous, "phase": state["phase"], "reason": reason},
     )
     return status(state_path)
+
+
+def _has_prestart_history(state_path: Path, state: dict[str, Any]) -> bool:
+    """Prove prestart provenance before replacing a stored run clock."""
+    snapshots = state.get("priorSnapshots", [])
+    if not has_current_workflow_semantics(state) or not isinstance(snapshots, list):
+        return False
+    history = historical_snapshots(state)
+    original = next(history, state)
+    if not _is_initial_prestart_snapshot(original, state):
+        return False
+    if not all(_has_unstarted_snapshot_tasks(snapshot) for snapshot in chain((state,), history)):
+        return False
+
+    ledger = state["operationLedger"]
+    path = event_log_path(state_path, state)
+    if state["stateRevision"] == 1:
+        return (
+            state["schemaVersion"] == WORKFLOW_STATE_V4
+            and not snapshots
+            and not ledger
+            and state.get("runDeadlineAt") is None
+            and not any(read_events(path))
+        )
+    return _verify_prestart_events(path, state, ledger, snapshots)
+
+
+def _is_initial_prestart_snapshot(original: Any, state: dict[str, Any]) -> bool:
+    return (
+        isinstance(original, dict)
+        and original.get("runId") == state["runId"]
+        and original.get("packageId") == state["packageId"]
+        and original.get("phase") == "AWAITING_AUTHORIZATION"
+        and original.get("planRevision") == 0
+        and original.get("planDigest") == ""
+        and original.get("sourceRevision") == ""
+        and not original.get("manifestPath")
+        and original.get("tasks") == []
+    )
+
+
+def _has_unstarted_snapshot_tasks(snapshot: Any) -> bool:
+    if not isinstance(snapshot, dict) or snapshot.get("phase") not in (
+        "AWAITING_AUTHORIZATION",
+        "READY",
+        "PLAN_ONLY",
+        "BLOCKED",
+    ):
+        return False
+    tasks = snapshot.get("tasks")
+    return isinstance(tasks, list) and all(
+        isinstance(task, dict)
+        and task.get("status") in ("PENDING", "READY")
+        and task.get("attempt") == 0
+        and not task.get("attemptStartedAt")
+        and not task.get("attemptHistory")
+        for task in tasks
+    )
+
+
+def _verify_prestart_events(
+    path: Path,
+    state: dict[str, Any],
+    ledger: dict[str, Any],
+    snapshots: list[Any],
+) -> bool:
+    prestart_events = (
+        "plan-adopted",
+        "execution-authorized",
+        "run-blocked",
+        "run-resolved",
+        "workflow-state-migrated",
+    )
+    revision = 2
+    adopted = False
+    for event in read_events(path):
+        event_type = event.get("eventType")
+        operation_id = event.get("operationId")
+        entry = ledger.get(operation_id) if isinstance(operation_id, str) else None
+        if (
+            event.get("stateRevision") != revision
+            or event.get("runId") != state["runId"]
+            or event.get("packageId") != state["packageId"]
+            or event_type not in prestart_events
+            or not isinstance(entry, dict)
+            or entry.get("eventType") != event_type
+            or entry.get("stateRevision") != revision
+        ):
+            return False
+        if not adopted:
+            payload = event.get("payload")
+            if not isinstance(payload, dict):
+                return False
+            if event_type == "plan-adopted" and payload.get("previousPhase") == "AWAITING_AUTHORIZATION":
+                adopted = True
+            elif event_type != "workflow-state-migrated" or not _is_storage_migration(payload):
+                return False
+        revision += 1
+    return (adopted or not snapshots) and revision == state["stateRevision"] + 1 and len(ledger) == revision - 2
+
+
+def _is_storage_migration(payload: dict[str, Any]) -> bool:
+    receipt = payload.get("migrationReceipt")
+    return isinstance(receipt, dict) and receipt.get("schemaVersion") == "agent-workflow-storage-migration-receipt.v1"
+
+
+def _set_run_clock(state: dict[str, Any], started_at: str, budgets: dict[str, Any]) -> None:
+    deadline = deadline_after(started_at, int(budgets.get("maxRunWallSeconds", 86400)))
+    state.update(runStartedAt=started_at, runDeadlineAt=deadline)
+
+
+def _set_adopted_plan_clock(
+    state_path: Path,
+    state: dict[str, Any],
+    start_mode: str,
+    budgets: dict[str, Any],
+) -> None:
+    started_at = state.get("runStartedAt")
+    deadline = state.get("runDeadlineAt")
+    if start_mode == "approval-required":
+        if (started_at is not None or deadline is not None) and _has_prestart_history(state_path, state):
+            if started_at is not None:
+                state.setdefault("createdAt", started_at)
+            state.update(runStartedAt=None, runDeadlineAt=None)
+        elif started_at is not None and deadline is None:
+            _set_run_clock(state, started_at, budgets)
+    elif deadline is None or _has_prestart_history(state_path, state):
+        _set_run_clock(state, started_at or state.get("createdAt") or now_iso(), budgets)
 
 
 def _require_adoptable(state: dict[str, Any], *, reset_tasks: bool) -> None:
@@ -648,6 +788,10 @@ def _replace_plan_state(
     packet_set: dict[str, Any],
     tasks: list[dict[str, Any]],
 ) -> None:
+    budgets = dict(manifest.get("orchestration", {}))
+    _set_adopted_plan_clock(state_path, state, start_mode, budgets)
+
+    _archive_prior_snapshot(state)
     try:
         state["manifestPath"] = manifest_path.resolve().relative_to(root.resolve()).as_posix()
     except ValueError as exc:
@@ -691,7 +835,7 @@ def _replace_plan_state(
     else:
         state.pop("immutableInput", None)
     state["startMode"] = start_mode
-    state["budgets"] = dict(manifest.get("orchestration", {}))
+    state["budgets"] = budgets
     state["contextCheckpointPolicy"] = normalize_context_checkpoint_policy(manifest.get("contextCheckpointPolicy"))
     state["writePolicy"] = {
         "readOnly": list(manifest.get("readOnly", [])),
@@ -703,9 +847,6 @@ def _replace_plan_state(
     else:
         state.pop("reviewMesh", None)
     _replace_completion_check_state(state, manifest)
-    state["runDeadlineAt"] = deadline_after(
-        state["runStartedAt"], int(state["budgets"].get("maxRunWallSeconds", 86400))
-    )
     state["packetSet"] = packet_set
     state["tasks"] = tasks
     unlock_ready_tasks(state)

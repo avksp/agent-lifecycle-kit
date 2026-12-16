@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,13 +23,15 @@ except ImportError:
         start_task,
     )
 
-from agent_lifecycle.contracts import canonical_bytes  # noqa: E402
+from agent_lifecycle.contracts import canonical_bytes, write_json_create  # noqa: E402
 from agent_lifecycle.freeze.package_integrity import build_plan_lock_v2, verify_plan_package_integrity  # noqa: E402
 from agent_lifecycle.planning.validation import validate_plan_manifest  # noqa: E402
+from agent_lifecycle.workflow import authorize_execution, run_workflow_step, status  # noqa: E402
 from agent_lifecycle.workflow import plan_adoption as adoption_module  # noqa: E402
-from agent_lifecycle.workflow import run_workflow_step  # noqa: E402
 from agent_lifecycle.workflow.immutable_input import adoption_binding, policies_compatible_for_adoption  # noqa: E402
+from agent_lifecycle.workflow.initialization import initialize_workflow_state, migrate_workflow_state  # noqa: E402
 from tests.contracts import test_immutable_input_schemas as a5_fixture  # noqa: E402
+from tests.workflow.test_authorization import _receipt  # noqa: E402
 
 try:
     from tests.planning.test_completeness import _manifest as _canonical_manifest
@@ -263,6 +266,228 @@ def _assert_authority_rejection(test, root, state_path, manifest_path, code, *, 
     preserve_tasks.assert_not_called()
     test.assertEqual(_tree_bytes(root), before)
     return raised.exception
+
+
+class WorkflowRunClockTests(unittest.TestCase):
+    INITIAL = "2026-12-12T00:00:00Z"
+    FIRST_START = "2026-12-12T04:00:00Z"
+    LATER = "2026-12-12T08:00:00Z"
+    PREMATURE_CLOCK = (INITIAL, "2026-12-12T03:00:00Z")
+    EXECUTION_CLOCK = (FIRST_START, "2026-12-12T07:00:00Z")
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.state_path = self.root / "run.state.json"
+        self.events_path = self.root / "events.jsonl"
+        _write_plan_bundle(self.root)
+        self.manifest_path = self.root / "plans/package/plan.manifest.json"
+        self._bind_plan(revision=2, wall_seconds=10800)
+        with patch("agent_lifecycle.workflow.initialization.now_iso", return_value=self.INITIAL):
+            initialize_workflow_state(self.state_path, run_id="run", package_id="package")
+
+    def _bind_plan(self, *, revision, wall_seconds):
+        manifest = json.loads(self.manifest_path.read_bytes())
+        manifest["planRevision"] = manifest["planReview"]["reviewedRevision"] = revision
+        manifest["orchestration"]["maxRunWallSeconds"] = wall_seconds
+        digest = canonical_digest(manifest)
+        lock_path = self.root / manifest["package"]["planArtifactRoot"] / "plan.lock.json"
+        index_path = self.root / manifest["package"]["artifactRoot"] / "workflow/task-packets/index.json"
+        lock, index = (json.loads(path.read_bytes()) for path in (lock_path, index_path))
+        lock.update(planRevision=revision, manifestHash=digest)
+        index["manifestDigest"] = digest
+        for path, value in ((self.manifest_path, manifest), (lock_path, lock), (index_path, index)):
+            path.write_bytes(canonical_bytes(value) + b"\n")
+
+    def _state(self):
+        return json.loads(self.state_path.read_bytes())
+
+    def _clock(self):
+        state = self._state()
+        return state.get("runStartedAt"), state.get("runDeadlineAt")
+
+    def _adopt(self, *, revision=1, mode="approval-required", reset=False, instant=INITIAL):
+        with patch("agent_lifecycle.workflow.operation_kernel.now_iso", return_value=instant):
+            return adopt_plan(
+                self.state_path,
+                manifest_path=self.manifest_path,
+                operation_id=f"adopt-{revision}",
+                expected_revision=revision,
+                source_revision="source",
+                reset_tasks=reset,
+                start_mode=mode,
+                authorized_by="fixture-operator" if mode == "auto-after-freeze" else None,
+            )
+
+    def _restore_legacy_premature_clock(self):
+        state = self._state()
+        state.pop("createdAt", None)
+        state["runStartedAt"], state["runDeadlineAt"] = self.PREMATURE_CLOCK
+        self.state_path.write_bytes(canonical_bytes(state) + b"\n")
+
+    def _authorize(self, instant):
+        state = self._state()
+        receipt = _receipt(state)
+        receipt.update(
+            authorizationId=f"auth-{state['stateRevision']}",
+            issuedAt=instant,
+            expiresAt="2026-12-13T00:00:00Z",
+        )
+        receipt["receiptDigest"] = canonical_digest({k: v for k, v in receipt.items() if k != "receiptDigest"})
+        receipt_path = f"grant-{state['stateRevision']}.json"
+        write_json_create(self.root / receipt_path, receipt)
+        with (
+            patch("agent_lifecycle.contracts.workflow_authorization_schemas.datetime", wraps=datetime) as clock,
+            patch("agent_lifecycle.workflow.authorization.now_iso", return_value=instant),
+            patch("agent_lifecycle.workflow.query.datetime", wraps=datetime) as query_clock,
+        ):
+            clock.now.return_value = query_clock.now.return_value = datetime.fromisoformat(instant)
+            return authorize_execution(
+                self.state_path,
+                operation_id=f"authorize-{state['stateRevision']}",
+                expected_revision=state["stateRevision"],
+                source_revision="source",
+                receipt_path=receipt_path,
+                reason="fixture approval",
+            )
+
+    def _start(self, instant, *, revision, operation="first-start"):
+        with (
+            patch.object(adoption_module, "now_iso", return_value=instant),
+            patch("agent_lifecycle.workflow.state.datetime", wraps=datetime) as clock,
+            patch("agent_lifecycle.workflow.query.datetime", wraps=datetime) as query_clock,
+        ):
+            clock.now.return_value = query_clock.now.return_value = datetime.fromisoformat(instant)
+            return start_execution(
+                self.state_path,
+                operation_id=operation,
+                expected_revision=revision,
+                source_revision="source",
+                reason="fixture run start",
+            )
+
+    def test_delayed_first_grant_and_start_keep_the_full_execution_window(self):
+        self.assertEqual(self._clock(), (None, None))
+        self.assertIsNone(status(self.state_path)["deadline"]["effectiveDeadlineAt"])
+        waiting = self._adopt()
+        self.assertEqual(waiting["phase"], "AWAITING_AUTHORIZATION")
+        self.assertEqual([task["attempt"] for task in waiting["tasks"]], [0])
+        self.assertEqual(self._clock(), (None, None))
+        before = (self.state_path.read_bytes(), self.events_path.read_bytes())
+        with self.assertRaises(LifecycleError) as raised:
+            self._start(self.FIRST_START, revision=2)
+        self.assertEqual(raised.exception.code, "invalid-phase")
+        self.assertEqual((self.state_path.read_bytes(), self.events_path.read_bytes()), before)
+
+        ready = self._authorize(self.FIRST_START)
+        self.assertEqual(ready["phase"], "READY")
+        self.assertEqual(self._clock(), (None, None))
+        self.assertEqual(ready["deadline"]["effectiveDeadlineSource"], "authorization")
+        running = self._start(self.FIRST_START, revision=3)
+        self.assertEqual(running["phase"], "RUNNING")
+        self.assertEqual(self._clock(), self.EXECUTION_CLOCK)
+        self.assertEqual(running["deadline"]["effectiveDeadlineSource"], "run")
+        self.assertFalse(running["deadline"]["technicalDeadlineExpired"])
+        self.assertEqual(running["authorization"], ready["authorization"])
+        self.assertEqual(running["tasks"], ready["tasks"])
+
+        before = (self.state_path.read_bytes(), self.events_path.read_bytes())
+        for operation, code in (("first-start", "duplicate-operation"), ("other-start", "invalid-phase")):
+            with self.subTest(operation=operation), self.assertRaises(LifecycleError) as raised:
+                self._start(self.LATER, revision=4, operation=operation)
+            self.assertEqual(raised.exception.code, code)
+        self.assertEqual((self.state_path.read_bytes(), self.events_path.read_bytes()), before)
+
+    def test_legacy_premature_clock_is_replaced_with_native_prestart_history(self):
+        self._adopt()
+        self._restore_legacy_premature_clock()
+        self._authorize(self.FIRST_START)
+        self.assertEqual(self._clock(), self.PREMATURE_CLOCK)
+        started = self._start(self.FIRST_START, revision=3)
+        self.assertEqual(self._clock(), self.EXECUTION_CLOCK)
+        self.assertFalse(started["deadline"]["technicalDeadlineExpired"])
+
+    def test_legacy_clock_is_preserved_when_the_journal_is_incomplete(self):
+        self._adopt()
+        self._restore_legacy_premature_clock()
+        self._authorize(self.FIRST_START)
+        self.events_path.write_bytes(self.events_path.read_bytes().splitlines(keepends=True)[-1])
+        started = self._start(self.FIRST_START, revision=3)
+        self.assertEqual(self._clock(), self.PREMATURE_CLOCK)
+        self.assertTrue(started["deadline"]["technicalDeadlineExpired"])
+
+    def test_deferred_clock_is_initialized_when_the_journal_is_incomplete(self):
+        self._adopt()
+        self._authorize(self.FIRST_START)
+        self.events_path.write_bytes(self.events_path.read_bytes().splitlines(keepends=True)[-1])
+        started = self._start(self.FIRST_START, revision=3)
+        self.assertEqual(self._clock(), self.EXECUTION_CLOCK)
+        self.assertFalse(started["deadline"]["technicalDeadlineExpired"])
+
+    def test_readoption_of_a_legacy_bound_state_cannot_establish_a_first_start(self):
+        self._adopt()
+        self._restore_legacy_premature_clock()
+        # Model a legacy bound state whose provenance predates the native journal.
+        state = self._state()
+        state.update(stateRevision=1, operationLedger={}, priorSnapshots=[])
+        self.state_path.write_bytes(canonical_bytes(state) + b"\n")
+        self.events_path.unlink()
+        self._bind_plan(revision=3, wall_seconds=21600)
+        self._adopt()
+        self.assertEqual(self._clock(), self.PREMATURE_CLOCK)
+        self._authorize(self.FIRST_START)
+        self._start(self.FIRST_START, revision=3)
+        self.assertEqual(self._clock(), self.PREMATURE_CLOCK)
+
+    def test_legacy_premature_clock_is_replaced_after_native_storage_migration(self):
+        self._adopt()
+        self._restore_legacy_premature_clock()
+        migrate_workflow_state(
+            self.state_path,
+            operation_id="migrate-storage",
+            expected_revision=2,
+            source_revision="source",
+            target_schema="agent-workflow-state.v5",
+        )
+        self.assertEqual(self._clock(), self.PREMATURE_CLOCK)
+        self._authorize(self.FIRST_START)
+        self._start(self.FIRST_START, revision=4)
+        self.assertEqual(self._clock(), self.EXECUTION_CLOCK)
+
+    def test_readoption_and_fresh_grant_preserve_previously_started_clock_at_attempt_zero(self):
+        self._adopt()
+        self._authorize(self.FIRST_START)
+        self._start(self.FIRST_START, revision=3)
+        self.assertEqual(self._state()["tasks"][0]["attempt"], 0)
+        self._bind_plan(revision=3, wall_seconds=21600)
+        self._adopt(revision=4, reset=True)
+        self.assertEqual(self._clock(), self.EXECUTION_CLOCK)
+        self._authorize(self.LATER)
+        self.assertEqual(self._clock(), self.EXECUTION_CLOCK)
+        restarted = self._start(self.LATER, revision=6, operation="start-readopted")
+        self.assertEqual(self._clock(), self.EXECUTION_CLOCK)
+        self.assertTrue(restarted["deadline"]["technicalDeadlineExpired"])
+
+    def test_auto_adoption_keeps_the_initial_clock_basis(self):
+        with patch.object(adoption_module, "now_iso", return_value=self.FIRST_START):
+            self._adopt(mode="auto-after-freeze")
+        self.assertEqual(self._clock(), self.PREMATURE_CLOCK)
+        self._start(self.FIRST_START, revision=2)
+        self.assertEqual(self._clock(), self.PREMATURE_CLOCK)
+
+    def test_plan_only_adoption_keeps_the_initial_clock_basis(self):
+        with patch.object(adoption_module, "now_iso", return_value=self.FIRST_START):
+            self.assertEqual(self._adopt(mode="plan-only")["phase"], "PLAN_ONLY")
+        self.assertEqual(self._clock(), self.PREMATURE_CLOCK)
+
+    def test_switching_modes_uses_the_initial_clock_basis(self):
+        self._adopt(instant=self.FIRST_START)
+        self.assertEqual(self._clock(), (None, None))
+        self._bind_plan(revision=3, wall_seconds=10800)
+        self._adopt(revision=2, mode="auto-after-freeze", instant=self.LATER)
+        self.assertEqual(self._clock(), self.PREMATURE_CLOCK)
+        self._bind_plan(revision=4, wall_seconds=10800)
+        self._adopt(revision=3, mode="plan-only", instant=self.LATER)
+        self.assertEqual(self._clock(), self.PREMATURE_CLOCK)
 
 
 class WorkflowPlanAdoptionTests(unittest.TestCase):
@@ -668,6 +893,8 @@ class WorkflowPlanAdoptionTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, "invalid-phase")
             self.assertEqual(state_path.read_bytes(), before)
             adopted_state = json.loads(before)
+            self.assertEqual(adopted_state["runStartedAt"], state["runStartedAt"])
+            self.assertEqual(adopted_state["runDeadlineAt"], "2026-07-23T00:00:00Z")
             write_json_create(root / "authorization.json", _receipt(adopted_state))
             authorize_execution(
                 state_path, operation_id="authorize-resume", expected_revision=2,
@@ -680,6 +907,8 @@ class WorkflowPlanAdoptionTests(unittest.TestCase):
             self.assertEqual(started["phase"], "FINAL_AUDIT")
             self.assertEqual(started["nextAction"]["type"], "final-audit-outcome")
             current = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(current["runStartedAt"], adopted_state["runStartedAt"])
+            self.assertEqual(current["runDeadlineAt"], adopted_state["runDeadlineAt"])
             for field in ("status", "attempt", "result", "review", "planCompatibilityReceipt"):
                 self.assertEqual(current["tasks"][0][field], adopted_state["tasks"][0][field])
             lineage = {key: current[key] for key in (

@@ -3,18 +3,24 @@ import copy
 import json
 import tempfile
 import unittest
+from contextlib import chdir, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
+from agent_lifecycle.cli import main
 from agent_lifecycle.contracts import LifecycleError, canonical_digest
 from agent_lifecycle.contracts.canonical import canonical_bytes
 from agent_lifecycle.contracts.immutable_input_schemas import validate_a5_boundary_registry
+from agent_lifecycle.contracts.workflow_state_authority import historical_snapshots
 from agent_lifecycle.planning.task_compatibility import build_task_plan_compatibility_receipt
 from agent_lifecycle.workflow.immutable_input import (
     evaluate_task_admission,
     is_unadopted_ordinary_context,
     require_task_consumer_admission,
 )
+from agent_lifecycle.workflow.initialization import migrate_workflow_state
+from agent_lifecycle.workflow.state import load_state
 from agent_lifecycle.workflow.task_start import start_task
 from agent_lifecycle.workflow.task_transitions import accept_task, commit_task_result
 from tests.contracts import test_immutable_input_schemas as fixture
@@ -449,28 +455,81 @@ class A5TaskAdmissionTests(unittest.TestCase):
                 self.assertEqual(adoption._tree_bytes(root), before)
 
     def test_incompatible_adoption_archives_original_task_and_cost_and_blocks_automatic_continuation(self):
-        from agent_lifecycle.workflow.plan_adoption import adopt_plan
+        for generation in (3, 4, 5):
+            with self.subTest(generation=generation), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state_path, plan, policy = accepted_marked_fixture(root)
+                if generation >= 4:
+                    # The synthetic acceptance lacks the native cleanup of active attempt fields.
+                    state = json.loads(state_path.read_bytes())
+                    for field in ("attemptStartedAt", "attemptDeadlineAt", "attemptModelRoute"):
+                        state["tasks"][0].pop(field, None)
+                    state_path.write_bytes(canonical_bytes(state) + b"\n")
+                for version in range(4, generation + 1):
+                    migrate_workflow_state(
+                        state_path, operation_id=f"migrate-v{version}",
+                        expected_revision=load_state(state_path)["stateRevision"], source_revision="source-2",
+                        target_schema=f"agent-workflow-state.v{version}",
+                    )
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            state_path, plan, policy = accepted_marked_fixture(root)
-            original = json.loads(state_path.read_text())["tasks"][0]
-            changed = copy.deepcopy(policy)
-            changed["entrySurface"] = "ALK_MANAGED_TASK_LAUNCH"
-            fixture.sealed(changed, "policyDigest")
-            manifest = successor_fixture(root, plan, changed, 3)
-            adopt_plan(state_path, manifest_path=manifest, operation_id="incompatible", expected_revision=4,
-                source_revision="source-2", reset_tasks=True, preserve_accepted_compatible=True,
-                start_mode="auto-after-freeze", authorized_by="test")
-            current = json.loads(state_path.read_text())
-            self.assertEqual(current["phase"], "BLOCKED")
-            self.assertEqual(current["priorSnapshots"][-1]["tasks"][0], original)
-            self.assertEqual(current["tasks"][0]["usageTotals"], original["usageTotals"])
-            self.assertIs(current["tasks"][0]["planIncompatibility"]["automaticRetryAuthorized"], False)
-            before = adoption._tree_bytes(root)
-            with self.assertRaises(LifecycleError):
-                start_task(state_path, task_id="WS-01", operation_id="automatic-retry", expected_revision=current["stateRevision"], source_revision="source-2", reason="test")
-            self.assertEqual(adoption._tree_bytes(root), before)
+                previous = load_state(state_path)
+                original = previous["tasks"][0]
+                journal = root / previous["eventLog"]
+                previous_events = journal.read_bytes()
+                changed = copy.deepcopy(policy)
+                changed["entrySurface"] = "ALK_MANAGED_TASK_LAUNCH"
+                fixture.sealed(changed, "policyDigest")
+                manifest = successor_fixture(root, plan, changed, 3)
+                output = StringIO()
+                with chdir(root), redirect_stdout(output):
+                    result = main([
+                        "workflow", "adopt-plan", "--state", str(state_path), "--manifest", str(manifest),
+                        "--operation-id", "incompatible", "--expected-revision", str(previous["stateRevision"]),
+                        "--source-revision", "source-2", "--reset-tasks", "--preserve-accepted-compatible",
+                        "--start-mode", "auto-after-freeze", "--authorized-by", "test",
+                    ])
+                self.assertEqual(result, 0, output.getvalue())
+
+                current = load_state(state_path)
+                self.assertEqual(current["schemaVersion"], f"agent-workflow-state.v{generation}")
+                self.assertEqual(current["phase"], "BLOCKED")
+                self.assertEqual(current["stateRevision"], previous["stateRevision"] + 1)
+                for key in ("runId", "packageId", "sourceRevision", "runStartedAt", "runDeadlineAt"):
+                    self.assertEqual(current.get(key), previous.get(key), key)
+                snapshot = list(historical_snapshots(current, root=root))[-1]
+                self.assertEqual(snapshot["planDigest"], previous["planDigest"])
+                self.assertEqual(snapshot["tasks"][0], original)
+                self.assertEqual(current["tasks"][0]["usageTotals"], original["usageTotals"])
+                self.assertIs(current["tasks"][0]["planIncompatibility"]["automaticRetryAuthorized"], False)
+                events = journal.read_bytes()
+                self.assertTrue(events.startswith(previous_events))
+                self.assertEqual(json.loads(events[len(previous_events):])["eventType"], "plan-adopted")
+
+                blocker = {
+                    "code": "plan-drift",
+                    "reason": "Accepted A5 evidence is incompatible; bounded disposition is required",
+                    "resumePhase": "READY",
+                }
+                action = "request-human-decision"
+                if generation >= 4:
+                    blocker.update(scope="plan", recoveryRoute="adopt-plan")
+                    action = "adopt-plan"
+                self.assertEqual(current["blocker"], blocker)
+                before = adoption._tree_bytes(root)
+                output = StringIO()
+                with chdir(root), redirect_stdout(output):
+                    result = main(["workflow", "next", "--state", str(state_path)])
+                self.assertEqual(result, 0, output.getvalue())
+                projected = json.loads(output.getvalue())
+                self.assertEqual(projected["type"], action)
+                self.assertEqual(projected["blocker"], blocker)
+                with self.assertRaises(LifecycleError) as raised:
+                    start_task(
+                        state_path, task_id="WS-01", operation_id="automatic-retry",
+                        expected_revision=current["stateRevision"], source_revision="source-2", reason="test",
+                    )
+                self.assertEqual(raised.exception.code, "invalid-phase")
+                self.assertEqual(adoption._tree_bytes(root), before)
 
     def test_known_unadopted_ordinary_start_needs_no_fictional_plan_and_strong_still_refuses(self):
         for request in (None, {"schemaVersion": "agent-a5-invocation-request.v1", "requestedProtection": "NONE"}):
