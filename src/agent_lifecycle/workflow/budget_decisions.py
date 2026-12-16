@@ -9,6 +9,7 @@ from typing import Any
 from agent_lifecycle.contracts import LifecycleError, read_json_object
 from agent_lifecycle.contracts.paths import normalize_repo_path
 from agent_lifecycle.contracts.persistence import persist_json_artifact, prepared_artifact_identity
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3
 from agent_lifecycle.workflow.artifacts import artifact_identity, package_root
 from agent_lifecycle.workflow.budget_policy import (
     ALLOWED_BUDGET_ACTIONS,
@@ -86,7 +87,8 @@ def pause_for_budget_decision(
         expected_workflow_revision=state["stateRevision"] + 1,
     )
     decision_identity = prepared_artifact_identity(decision_rel, decision)
-    task["status"] = "WAITING_FOR_BUDGET_DECISION"
+    if state["schemaVersion"] == WORKFLOW_STATE_V3:
+        task["status"] = "WAITING_FOR_BUDGET_DECISION"
     task["budgetDecision"] = {
         **decision_identity,
         "selectedAction": action,
@@ -148,7 +150,8 @@ def apply_budget_decision(
     if state.get("sourceRevision") != source_revision:
         raise LifecycleError("source-revision-mismatch", "source revision mismatch")
     task = find_task(state, task_id)
-    if task.get("status") != "WAITING_FOR_BUDGET_DECISION":
+    paused_status = "WAITING_FOR_BUDGET_DECISION" if state["schemaVersion"] == WORKFLOW_STATE_V3 else "RUNNING"
+    if task.get("status") != paused_status:
         raise LifecycleError("invalid-task-status", f"task {task_id} is not waiting for a budget decision")
     blocker = _budget_blocker(state, task)
     root = package_root(state_path, state)
@@ -161,6 +164,11 @@ def apply_budget_decision(
     split_identity = _read_split_packet(root, split_packet_path, action)
     cap_deltas = _read_cap_deltas(root, cap_deltas_path, action)
     _require_operator_identity(pending, operator_identity_hash)
+    if action == "continue-same-route":
+        raise LifecycleError(
+            "budget-cap-enforcement-unavailable",
+            "Budget decision remains pending until effective cap enforcement is available",
+        )
 
     receipt_rel = normalize_repo_path(applied_receipt_path, label="applied budget decision receipt")
     applied = build_budget_decision_receipt(
@@ -223,6 +231,13 @@ def _apply_action(
     pending_identity: dict[str, Any],
     reason: str,
 ) -> None:
+    reroute = action in {"reroute-cheaper", "reroute-stronger"}
+    if reroute and next_route is None:
+        raise LifecycleError(
+            "route-decision-required",
+            "reroute actions require --route-decision",
+            {"nextAction": "Provide the recorded route decision with --route-decision and retry."},
+        )
     task["budgetDecisionApplied"] = {
         **applied_identity,
         "selectedAction": action,
@@ -230,14 +245,7 @@ def _apply_action(
         "reason": reason,
     }
     task["lastReason"] = reason
-    if action == "continue-same-route":
-        task["status"] = "RUNNING"
-        state["phase"] = "RUNNING"
-        state["blocker"] = None
-        task.pop("blocker", None)
-        return
-    if action in {"reroute-cheaper", "reroute-stronger"}:
-        assert next_route is not None
+    if reroute:
         task["modelRoute"] = next_route
         task.pop("attemptModelRoute", None)
         task["status"] = "READY"
