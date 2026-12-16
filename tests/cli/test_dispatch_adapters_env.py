@@ -19,6 +19,8 @@ from agent_lifecycle.contracts.external_job_schemas import build_external_job_re
 LEAKED_VALUE = "leaked-" + "value"
 LEAKED = {"LEAKED_SECRET_TOKEN": LEAKED_VALUE}
 INHERITED = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""), "https_proxy": "http://proxy:3128"}
+# Windows os.environ uppercases keys. The plain mapping tests use their original spellings.
+PROCESS_INHERITED = {name.upper() if os.name == "nt" else name: value for name, value in INHERITED.items()}
 PROBE_SOURCE = "import json, os; print(json.dumps(sorted(dict(os.environ).items())))"
 
 
@@ -75,7 +77,7 @@ class ExternalJobEnvironmentTests(unittest.TestCase):
             ) as run:
                 self.assertEqual(dispatch_adapters(args), {"status": "PASS"})
 
-        self.assertEqual(run.call_args.kwargs["env"], INHERITED)
+        self.assertEqual(run.call_args.kwargs["env"], PROCESS_INHERITED)
 
     def test_child_process_never_sees_leaked_secret(self) -> None:
         request = _request()
@@ -90,7 +92,7 @@ class ExternalJobEnvironmentTests(unittest.TestCase):
 
         self.assertEqual(payload["jobStatus"]["state"], "SUCCEEDED", payload["jobStatus"])
         self.assertNotIn("LEAKED_SECRET_TOKEN", child_env)
-        self.assertEqual({name: child_env[name] for name in INHERITED}, INHERITED)
+        self.assertEqual({name: child_env[name] for name in PROCESS_INHERITED}, PROCESS_INHERITED)
         # The job runner's own artifact locator is still delivered alongside the allowlist.
         self.assertEqual(child_env["ALK_EXTERNAL_JOB_ARTIFACT_DIR"], str((attempt_root / "artifacts").resolve()))
 

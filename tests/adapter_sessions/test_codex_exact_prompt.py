@@ -746,9 +746,11 @@ class ExactPromptPrivateInputTests(unittest.TestCase):
             env = {**os.environ,
                    "PYTHONPATH": str(Path(__file__).parents[2] / "src"),
                    "PYTHONDONTWRITEBYTECODE": "1"}
+            # Cold interpreter/module startup measured up to 9.34 s; use a finite 20 s
+            # outer watchdog. timeout_seconds=5 remains the independent inner child bound.
             ended = subprocess.run([sys.executable, "-c", controller],
                                    cwd=root, env=env, capture_output=True,
-                                   timeout=5, check=False)
+                                   timeout=20, check=False)
             self.assertEqual(ended.returncode, 77, ended.stderr.decode(errors="replace"))
             self.assertEqual((evidence / "process-start.json").read_bytes(), b"")
             with self.assertRaises(LifecycleError) as uncertain:

@@ -9,6 +9,7 @@ import tempfile
 import unittest
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
 from email.message import Message
@@ -33,6 +34,9 @@ CHECKS = f"/repos/{REPOSITORY}/commits/{SHA}/check-runs"
 # filter=all: the proof keeps every attempt, the older ones the default ``latest`` filter hides.
 FIRST_PAGE = f"{CHECKS}?per_page=100&filter=all"
 SECOND_PAGE = f"{CHECKS}?per_page=100&filter=all&page=2"
+MATRIX = f"/repos/{REPOSITORY}/actions/workflows/matrix.yml/runs?head_sha={SHA}"
+SCHEDULED = f"{MATRIX}&event=schedule&per_page=100&page=1"
+DISPATCHED = f"{MATRIX}&event=workflow_dispatch&per_page=100&page=1"
 # A continuation names the repository by number, not by owner/name; the number is what GitHub reports for it.
 REPOSITORY_INFO = f"/repos/{REPOSITORY}"
 REPOSITORY_ID = 65600975
@@ -46,7 +50,7 @@ OTHER_APP = {"id": 4242, "slug": "someone-else"}
 class Router:
     """Stand-in for the module opener: ``open`` answers each request from a canned route, as urlopen would."""
 
-    def __init__(self, routes: dict[str, Any], links: dict[str, str] | None = None) -> None:
+    def __init__(self, routes: dict[str, Any], links: Mapping[str, str | list[str]] | None = None) -> None:
         self.routes = routes
         self.links = links or {}
         self.requests: list[tuple[str, dict[str, str], int]] = []
@@ -57,9 +61,12 @@ class Router:
         route = self.routes[path]
         if isinstance(route, Exception):
             raise route
+        if isinstance(route, _Response):
+            return route
         headers = Message()
-        if path in self.links:
-            headers["Link"] = self.links[path]
+        links = self.links.get(path, [])
+        for value in [links] if isinstance(links, str) else links:
+            headers["Link"] = value
         raw = route if isinstance(route, bytes) else json.dumps(route).encode("utf-8")
         return _Response(raw, headers)
 
@@ -69,9 +76,10 @@ class Router:
 
 
 class _Response:
-    def __init__(self, raw: bytes, headers: Message) -> None:
+    def __init__(self, raw: bytes, headers: Message, status: int = 200) -> None:
         self.raw = raw
         self.headers = headers
+        self.status = status
 
     def read(self, size: int = -1) -> bytes:
         return self.raw[:size]
@@ -109,6 +117,34 @@ def _page(*runs: dict[str, Any], total: int | None = None) -> dict[str, Any]:
     return {"total_count": len(runs) if total is None else total, "check_runs": list(runs)}
 
 
+def _matrix_run(number: int, event: str = "schedule", **fields: Any) -> dict[str, Any]:
+    return {
+        "id": 1000 + number,
+        "run_number": number,
+        "run_attempt": 1,
+        "workflow_id": 123,
+        "path": ".github/workflows/matrix.yml",
+        "head_sha": SHA,
+        "event": event,
+        "status": "completed",
+        "conclusion": "success",
+        "repository": _repository(),
+        "head_repository": _repository(),
+        **fields,
+    }
+
+
+def _matrix_page(*runs: dict[str, Any], total: int | None = None) -> dict[str, Any]:
+    return {"total_count": len(runs) if total is None else total, "workflow_runs": list(runs)}
+
+
+def _matrix_evidence(run: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **{field: value for field, value in run.items() if field not in ("repository", "head_repository")},
+        "repository_id": REPOSITORY_ID,
+    }
+
+
 def _ref(sha: str = SHA, kind: str = "commit") -> dict[str, Any]:
     return {"ref": f"refs/tags/{TAG}", "object": {"sha": sha, "type": kind}}
 
@@ -137,7 +173,9 @@ class VerifyReleaseChecksTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
 
-    def _verify(self, routes: dict[str, Any], links: dict[str, str] | None = None, **overrides: Any) -> dict[str, Any]:
+    def _verify(
+        self, routes: dict[str, Any], links: Mapping[str, str | list[str]] | None = None, **overrides: Any
+    ) -> dict[str, Any]:
         self.router = Router(routes, links)
         with patch.object(vrc, "_OPENER", self.router):
             return vrc.verify(tag=TAG, repository=REPOSITORY, required=REQUIRED, **overrides)
@@ -147,7 +185,7 @@ class VerifyReleaseChecksTests(unittest.TestCase):
         routes: dict[str, Any],
         error: type[vrc.ReleaseCheckError],
         code: str,
-        links: dict[str, str] | None = None,
+        links: Mapping[str, str | list[str]] | None = None,
         **overrides: Any,
     ) -> vrc.ReleaseCheckError:
         self.router = Router(routes, links)
@@ -175,6 +213,14 @@ class VerifyReleaseChecksTests(unittest.TestCase):
         self.step_output = output.read_text(encoding="utf-8") if output.exists() else ""
         return code
 
+    def _assert_private_evidence(self, path: Path) -> None:
+        if os.name == "nt":
+            from agent_lifecycle.contracts.private_storage import private_fingerprint
+
+            self.assertTrue(private_fingerprint(path))
+        else:
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
     def test_every_required_check_succeeded(self) -> None:
         proof = self._verify(_passing())
 
@@ -190,6 +236,7 @@ class VerifyReleaseChecksTests(unittest.TestCase):
         self.assertEqual([run["app"] for run in proof["checkRuns"]], [GITHUB_ACTIONS] * len(REQUIRED))
         self.assertEqual(datetime.fromisoformat(proof["generatedAt"]).utcoffset(), timedelta(0))
         self.assertEqual(self.router.paths, [REF, FIRST_PAGE])
+        self.assertNotIn("matrixRun", proof)
         self.assertEqual(self.router.requests[0][1]["Authorization"], "Bearer " + "g" * 24)
         self.assertEqual(self.router.requests[0][1]["Accept"], "application/vnd.github+json")
         self.assertEqual(self.router.requests[0][2], vrc.TIMEOUT_SECONDS)
@@ -209,8 +256,219 @@ class VerifyReleaseChecksTests(unittest.TestCase):
             vrc.main()
         self.assertEqual(stopped.exception.code, 0)
         self.assertNotIn("base", help_text.getvalue())
-        for option in ("--tag", "--repository", "--required", "--source-sha", "--out"):
+        for option in ("--tag", "--repository", "--required", "--source-sha", "--require-matrix", "--out"):
             self.assertIn(option, help_text.getvalue())
+
+    def test_matrix_requires_an_eligible_run(self) -> None:
+        routes = _passing() | {SCHEDULED: _matrix_page(), DISPATCHED: _matrix_page()}
+        refusal = self._refused(routes, vrc.MatrixRunError, "missing-matrix-run", require_matrix=True)
+
+        self.assertEqual(self.router.paths, [REF, FIRST_PAGE, SCHEDULED, DISPATCHED])
+        self.assertIsNone(refusal.proof["matrixRun"])
+
+    def test_matrix_selects_newest_run_across_events_and_keeps_compact_evidence(self) -> None:
+        scheduled = _matrix_run(14, run_attempt=9, id=9000)
+        dispatched = _matrix_run(17, "workflow_dispatch", run_attempt=2, path=".github/workflows/matrix.yml@main")
+        routes = _passing() | {
+            SCHEDULED: _matrix_page(scheduled),
+            DISPATCHED: _matrix_page(
+                _matrix_run(15, "workflow_dispatch", conclusion="failure"), dispatched | {"extra": 1}
+            ),
+            f"{MATRIX}&event=push&per_page=100&page=1": _matrix_page(_matrix_run(18, "push", conclusion="failure")),
+        }
+
+        proof = self._verify(routes, source_sha=SHA, require_matrix=True)
+
+        self.assertIs(proof["verified"], True)
+        self.assertEqual(proof["matrixRun"], _matrix_evidence(dispatched))
+        self.assertEqual(self.router.paths, [REF, FIRST_PAGE, SCHEDULED, DISPATCHED])
+        for _, headers, timeout in self.router.requests[-2:]:
+            self.assertEqual(headers["Authorization"], "Bearer " + "g" * 24)
+            self.assertEqual(timeout, vrc.TIMEOUT_SECONDS)
+
+    def test_newest_matrix_run_blocks_older_success(self) -> None:
+        scheduled = _matrix_run(2)
+        for status, conclusion, code in (
+            ("queued", None, "pending-matrix-run"),
+            ("in_progress", None, "pending-matrix-run"),
+            ("completed", "failure", "failed-matrix-run"),
+            ("completed", "cancelled", "failed-matrix-run"),
+        ):
+            with self.subTest(status=status, conclusion=conclusion):
+                newest = _matrix_run(3, "workflow_dispatch", run_attempt=2, status=status, conclusion=conclusion)
+                routes = _passing() | {SCHEDULED: _matrix_page(scheduled), DISPATCHED: _matrix_page(newest)}
+                refusal = self._refused(routes, vrc.MatrixRunError, code, require_matrix=True)
+                self.assertEqual(refusal.proof["matrixRun"], _matrix_evidence(newest))
+
+    def test_matrix_refuses_mismatched_and_malformed_rows_even_before_latest(self) -> None:
+        for fields, code in (
+            ({"head_sha": OTHER_SHA}, "matrix-run-mismatch"),
+            ({"path": ".github/workflows/other.yml"}, "matrix-run-mismatch"),
+            ({"path": ".github/workflows/matrix.yml@"}, "matrix-run-mismatch"),
+            ({"path": ".github/workflows/matrix.yml@refs/heads/../main"}, "matrix-run-mismatch"),
+            ({"event": "push"}, "matrix-run-mismatch"),
+            ({"event": "workflow_dispatch"}, "matrix-run-mismatch"),
+            ({"id": 0}, "malformed"),
+            ({"run_number": True}, "malformed"),
+            ({"run_attempt": "2"}, "malformed"),
+            ({"workflow_id": None}, "malformed"),
+            ({"repository": _repository() | {"full_name": "other/repo"}}, "matrix-run-mismatch"),
+            ({"head_repository": _repository(REPOSITORY_ID + 1)}, "matrix-run-mismatch"),
+            ({"status": "unrecognized"}, "malformed"),
+            ({"conclusion": None}, "malformed"),
+            ({"status": "queued", "conclusion": "success"}, "malformed"),
+        ):
+            with self.subTest(fields=fields):
+                row = _matrix_run(1) | fields
+                routes = _passing() | {SCHEDULED: _matrix_page(row, _matrix_run(2)), DISPATCHED: _matrix_page()}
+                self._refused(routes, vrc.ProviderUnavailable, code, require_matrix=True)
+
+    def test_matrix_repository_names_are_validated_before_case_folding(self) -> None:
+        repository = "octo-org/octo-kit"
+        identity = _repository() | {"full_name": repository.upper()}
+        row = _matrix_run(1, repository=identity, head_repository=identity)
+        self.assertEqual(vrc._matrix_run(row, repository, SHA, "schedule")["repository_id"], REPOSITORY_ID)
+        for field in ("repository", "head_repository"):
+            with self.subTest(field=field), self.assertRaisesRegex(vrc.ProviderUnavailable, "matrix-run-mismatch"):
+                malformed = row | {field: identity | {"full_name": "octo-org/octo-\u212ait"}}
+                vrc._matrix_run(malformed, repository, SHA, "schedule")
+
+    def test_matrix_checks_every_page_and_refuses_inconsistent_or_capped_listings(self) -> None:
+        first = [_matrix_run(number) for number in range(1, 101)]
+        latest = _matrix_run(101)
+        second = SCHEDULED.removesuffix("1") + "2"
+        links = {SCHEDULED: f'<{vrc.API}{second}>; rel="next"'}
+        routes = _passing() | {
+            SCHEDULED: _matrix_page(*first, total=101),
+            second: _matrix_page(latest, total=101),
+            DISPATCHED: _matrix_page(),
+        }
+
+        numeric = second.replace(f"/repos/{REPOSITORY}/", f"/repositories/{REPOSITORY_ID}/")
+        for continuation in (second, numeric):
+            valid_links = {
+                SCHEDULED: [f'<{vrc.API}{continuation}>; rel="next"', f'<{vrc.API}{continuation}>; rel="last"'],
+                second: f'<{vrc.API}{SCHEDULED}>; rel="prev", <{vrc.API}{SCHEDULED}>; rel="first"',
+            }
+            proof = self._verify(routes, valid_links, require_matrix=True)
+            self.assertEqual(proof["matrixRun"], _matrix_evidence(latest))
+            self.assertEqual(self.router.paths, [REF, FIRST_PAGE, SCHEDULED, second, DISPATCHED])
+        for target in (
+            f"{vrc.API}{second.removesuffix('2')}3",
+            f"{vrc.API}{second.replace(SHA, OTHER_SHA)}",
+            f"{vrc.API}{second.replace('schedule', 'workflow_dispatch')}",
+            f"{vrc.API}{numeric.replace(str(REPOSITORY_ID), '1')}",
+            f"{vrc.API}{second}&status=success",
+            f"https://example.net{second}",
+            f"https://api.git\thub.com{second}",
+            f"\x00{vrc.API}{second}",
+        ):
+            with self.subTest(target=target):
+                invalid_links = {SCHEDULED: f'<{target}>; rel="next"'}
+                self._refused(
+                    routes, vrc.ProviderUnavailable, "inconsistent-matrix-listing", invalid_links, require_matrix=True
+                )
+                self.assertEqual(self.router.paths, [REF, FIRST_PAGE, SCHEDULED])
+        for incomplete, continuation in (
+            (routes, {}),
+            (routes | {second: _matrix_page(total=101)}, links),
+            (routes | {second: _matrix_page(latest, total=102)}, links),
+            (routes | {second: _matrix_page(first[0] | {"run_attempt": 2}, total=101)}, links),
+            (routes | {DISPATCHED: _matrix_page(_matrix_run(101, "workflow_dispatch", id=500))}, links),
+            (routes | {DISPATCHED: _matrix_page(_matrix_run(102, "workflow_dispatch", workflow_id=124))}, links),
+            (routes, links | {second: f'<{vrc.API}{second}>; rel="next"'}),
+        ):
+            self._refused(
+                incomplete, vrc.ProviderUnavailable, "inconsistent-matrix-listing", continuation, require_matrix=True
+            )
+        capped = _passing() | {SCHEDULED: _matrix_page(*first, total=1000)}
+        self._refused(capped, vrc.ProviderUnavailable, "too-many-matrix-runs", links, require_matrix=True)
+        self.assertEqual(self.router.paths, [REF, FIRST_PAGE, SCHEDULED])
+
+    def test_matrix_rejects_malformed_or_hidden_links_on_an_apparently_final_page(self) -> None:
+        routes = _passing() | {SCHEDULED: _matrix_page(_matrix_run(1)), DISPATCHED: _matrix_page()}
+        second = SCHEDULED.removesuffix("1") + "2"
+        for link in (
+            f'<{vrc.API}{second}>; rel="next',
+            f'<{vrc.API}{second} >; rel="next"',
+            f'<{vrc.API}{second}>; rel="last"',
+            [f'<{vrc.API}{SCHEDULED}>; rel="first"', f'<{vrc.API}{second}>; rel="next"'],
+        ):
+            with self.subTest(link=link):
+                self._refused(
+                    routes,
+                    vrc.ProviderUnavailable,
+                    "inconsistent-matrix-listing",
+                    {SCHEDULED: link},
+                    require_matrix=True,
+                )
+                self.assertEqual(self.router.paths, [REF, FIRST_PAGE, SCHEDULED])
+
+    def test_matrix_rejects_duplicate_json_members_and_non_json_numbers(self) -> None:
+        page = json.dumps(_matrix_page(_matrix_run(1)))
+        for wire_body in (
+            page.replace('"total_count": 1', '"total_count": 2, "total_count": 1'),
+            page.replace(f'"head_sha": "{SHA}"', f'"head_sha": "{OTHER_SHA}", "head_sha": "{SHA}"'),
+            page.replace('"total_count": 1', '"ignored": NaN, "total_count": 1'),
+        ):
+            with self.subTest(wire_body=wire_body):
+                routes = _passing() | {SCHEDULED: wire_body.encode()}
+                self._refused(routes, vrc.ProviderUnavailable, "non-json", require_matrix=True)
+                self.assertEqual(self.router.paths, [REF, FIRST_PAGE, SCHEDULED])
+
+    def test_matrix_requires_full_http_responses(self) -> None:
+        body = json.dumps(_matrix_page(_matrix_run(1))).encode()
+        length = str(len(body))
+        for status, headers in (
+            (206, []),
+            (200, [("Content-Range", "bytes 0-19/120")]),
+            (200, [("Content-Length", str(len(body) + 1))]),
+            (200, [("Content-Length", length), ("Content-Length", length)]),
+            (200, [("Content-Length", length), ("Transfer-Encoding", "chunked")]),
+            (200, [("Transfer-Encoding", "chunked"), ("Transfer-Encoding", "chunked")]),
+            (200, [("Transfer-Encoding", "chunked, chunked")]),
+            (200, [("Transfer-Encoding", "invalid")]),
+        ):
+            with self.subTest(status=status, headers=headers):
+                response_headers = Message()
+                for name, value in headers:
+                    response_headers[name] = value
+                routes = _passing() | {SCHEDULED: _Response(body, response_headers, status)}
+                self._refused(routes, vrc.ProviderUnavailable, "incomplete-matrix-response", require_matrix=True)
+                self.assertEqual(self.router.paths, [REF, FIRST_PAGE, SCHEDULED])
+        for field, value in (("Content-Length", length), ("Transfer-Encoding", "Chunked")):
+            with self.subTest(field=field):
+                response_headers = Message()
+                response_headers[field] = value
+                routes = _passing() | {
+                    SCHEDULED: _Response(body, response_headers),
+                    DISPATCHED: _matrix_page(),
+                }
+                self.assertIs(self._verify(routes, require_matrix=True)["verified"], True)
+
+    def test_matrix_cli_writes_private_evidence_and_existing_step_output(self) -> None:
+        run = _matrix_run(1)
+        routes = _passing() | {SCHEDULED: _matrix_page(run), DISPATCHED: _matrix_page()}
+        with tempfile.TemporaryDirectory() as raw:
+            directory = Path(raw)
+            evidence = directory / "matrix.json"
+            self.assertEqual(
+                self._main(directory, routes, "--source-sha", SHA, "--require-matrix", "--out", str(evidence)), 0
+            )
+            self.assertEqual(json.loads(evidence.read_text(encoding="utf-8"))["matrixRun"], _matrix_evidence(run))
+            self.assertEqual(self.step_output, f"verified_sha={SHA}\n")
+            self._assert_private_evidence(evidence)
+
+    def test_matrix_opt_in_preserves_existing_source_and_required_check_gates(self) -> None:
+        self._refused(_passing(), vrc.TagResolutionError, "source-mismatch", source_sha=OTHER_SHA, require_matrix=True)
+        self.assertEqual(self.router.paths, [REF])
+        self._refused(
+            _passing(_run(REQUIRED[0], 1, conclusion="failure")),
+            vrc.CheckRunError,
+            "failed-check",
+            require_matrix=True,
+        )
+        self.assertEqual(self.router.paths, [REF, FIRST_PAGE])
 
     def test_opener_refuses_to_build_redirect_requests(self) -> None:
         # urllib would forward every header, the credential included, to whatever a 3xx points at.
@@ -744,7 +1002,7 @@ class VerifyReleaseChecksTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             evidence = Path(tmp) / "work" / "proof.json"
             self.assertEqual(self._main(Path(tmp), _passing(), "--out", str(evidence), "--source-sha", SHA), 0)
-            self.assertEqual(stat.S_IMODE(evidence.stat().st_mode), 0o600)
+            self._assert_private_evidence(evidence)
             proof = json.loads(evidence.read_text(encoding="utf-8"))
             with self.assertRaises(FileExistsError), redirect_stderr(io.StringIO()):
                 self._main(Path(tmp), _passing(), "--out", str(evidence))
@@ -787,7 +1045,7 @@ class VerifyReleaseChecksTests(unittest.TestCase):
             evidence = Path(tmp) / "proof.json"
             failing = _passing(_run(REQUIRED[0], 1, conclusion="failure"))
             self.assertEqual(self._main(Path(tmp), failing, "--out", str(evidence)), 1)
-            self.assertEqual(stat.S_IMODE(evidence.stat().st_mode), 0o600)
+            self._assert_private_evidence(evidence)
             proof = json.loads(evidence.read_text(encoding="utf-8"))
             # A lone empty value is an empty list: refused before any request, so no evidence is written.
             self.assertEqual(self._main(Path(tmp), failing, "--out", str(Path(tmp) / "never.json"), required=[""]), 1)
