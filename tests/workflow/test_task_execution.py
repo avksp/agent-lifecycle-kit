@@ -23,6 +23,7 @@ try:
         _result,
         _review,
         _set_task_model_route,
+        _write_canonical_fixture,
         _write_gate_receipt,
         _write_state,
         accept_task,
@@ -44,6 +45,7 @@ except ImportError:
         _result,
         _review,
         _set_task_model_route,
+        _write_canonical_fixture,
         _write_gate_receipt,
         _write_state,
         accept_task,
@@ -55,6 +57,10 @@ except ImportError:
     )
 
 from agent_lifecycle.cli import main  # noqa: E402
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3, WORKFLOW_STATE_V7  # noqa: E402
+from agent_lifecycle.contracts.workflow_storage import task_evidence  # noqa: E402
+from agent_lifecycle.contracts.workflow_storage_schemas import is_storage_reference  # noqa: E402
+from agent_lifecycle.workflow.state import load_state  # noqa: E402
 
 
 def _prepare_rework_review(
@@ -109,31 +115,42 @@ def _prepare_rework_review(
 
 class WorkflowTaskExecutionTests(unittest.TestCase):
     def test_start_task_rejects_non_integer_attempt_budget(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            state_path = _write_state(Path(tmp), phase="RUNNING")
-            state = json.loads(state_path.read_text(encoding="utf-8"))
-            state["budgets"]["maxTaskAttempts"] = "2"
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+        for schema, code, message in (
+            (WORKFLOW_STATE_V3, "task-attempt-budget-invalid", "maxTaskAttempts must be an integer"),
+            (WORKFLOW_STATE_V7, "workflow-storage-invalid", "Frozen maxTaskAttempts is invalid"),
+        ):
+            with self.subTest(schema=schema), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state_path = _write_state(root, phase="RUNNING", schema_version=schema)
+                state = load_state(state_path)
+                state["budgets"]["maxTaskAttempts"] = "2"
+                if schema == WORKFLOW_STATE_V7:
+                    _write_canonical_fixture(state_path, state)
+                else:
+                    state_path.write_text(json.dumps(state), encoding="utf-8")
+                before = state_path.read_bytes()
 
-            with self.assertRaises(LifecycleError) as raised:
-                start_task(
-                    state_path,
-                    task_id="WS-01",
-                    operation_id="start-invalid-budget",
-                    expected_revision=1,
-                    source_revision="source",
-                    reason="launch",
-                )
+                with self.assertRaisesRegex(LifecycleError, message) as raised:
+                    start_task(
+                        state_path,
+                        task_id="WS-01",
+                        operation_id="start-invalid-budget",
+                        expected_revision=1,
+                        source_revision="source",
+                        reason="launch",
+                    )
 
-            self.assertEqual(raised.exception.code, "task-attempt-budget-invalid")
+                self.assertEqual(raised.exception.code, code)
+                self.assertEqual(state_path.read_bytes(), before)
+                self.assertEqual(list(root.iterdir()), [state_path])
 
     def test_start_task_skips_occupied_attempt_artifacts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING", max_attempts=2)
-            occupied = root / "work/WS-01/attempt-1"
-            occupied.mkdir(parents=True)
-            (occupied / "task-result.json").write_text("{}", encoding="utf-8")
+            state_path = _write_state(root, phase="RUNNING", max_attempts=2, schema_version=WORKFLOW_STATE_V7)
+            occupied = root / "work/WS-01/attempt-1/task-result.json"
+            occupied.parent.mkdir(parents=True)
+            occupied.write_text("{}", encoding="utf-8")
             payload = start_task(
                 state_path,
                 task_id="WS-01",
@@ -145,17 +162,22 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
             task = next(item for item in payload["tasks"] if item["id"] == "WS-01")
             self.assertEqual(task["status"], "RUNNING")
             self.assertEqual(task["attempt"], 2)
-            stored = json.loads(state_path.read_text(encoding="utf-8"))
+            stored = load_state(state_path)
+            self.assertEqual(stored["schemaVersion"], WORKFLOW_STATE_V7)
+            self.assertEqual(stored["tasks"][0]["attempt"], 2)
             self.assertEqual(stored["tasks"][0]["attemptHistoryStart"], 2)
+            self.assertEqual(occupied.read_text(encoding="utf-8"), "{}")
 
     def test_start_task_rejects_preseeded_history_start(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            state_path = _write_state(Path(tmp), phase="RUNNING", max_attempts=2)
-            state = json.loads(state_path.read_text(encoding="utf-8"))
+            root = Path(tmp)
+            state_path = _write_state(root, phase="RUNNING", max_attempts=2, schema_version=WORKFLOW_STATE_V7)
+            state = load_state(state_path)
             state["tasks"][0]["attemptHistoryStart"] = 2
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
+            before = state_path.read_bytes()
 
-            with self.assertRaises(LifecycleError) as raised:
+            with self.assertRaisesRegex(LifecycleError, "task attempt history start is invalid") as raised:
                 start_task(
                     state_path,
                     task_id="WS-01",
@@ -166,6 +188,8 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
                 )
 
             self.assertEqual(raised.exception.code, "task-attempt-history-invalid")
+            self.assertEqual(state_path.read_bytes(), before)
+            self.assertEqual(list(root.iterdir()), [state_path])
 
     def test_rework_continues_from_first_current_plan_attempt_slot(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -229,9 +253,14 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
 
     def test_start_task_requires_pre_launch_gate_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            state_path = _write_state(Path(tmp), phase="RUNNING")
-            _add_gate(state_path, _gate("G-PRE", ["pre-launch"]))
-            with self.assertRaises(LifecycleError):
+            root = Path(tmp)
+            state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
+            state = load_state(state_path)
+            state["tasks"][0]["controllerGates"] = [_gate("G-PRE", ["pre-launch"])]
+            _write_canonical_fixture(state_path, state)
+            before = state_path.read_bytes()
+
+            with self.assertRaises(LifecycleError) as raised:
                 start_task(
                     state_path,
                     task_id="WS-01",
@@ -241,12 +270,26 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
                     reason="launch",
                 )
 
+            self.assertEqual(raised.exception.code, "controller-gate-receipt-missing")
+            self.assertEqual(
+                raised.exception.details,
+                {
+                    "gateId": "G-PRE",
+                    "phase": "pre-launch",
+                    "receiptPath": "gates/G-PRE/WS-01/attempt-1/pre-launch-start-op.json",
+                },
+            )
+            self.assertEqual(state_path.read_bytes(), before)
+            self.assertEqual(list(root.iterdir()), [state_path])
+
     def test_start_task_records_pre_launch_gate_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING")
+            state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             gate = _gate("G-PRE", ["pre-launch"])
-            _add_gate(state_path, gate)
+            state = load_state(state_path)
+            state["tasks"][0]["controllerGates"] = [gate]
+            _write_canonical_fixture(state_path, state)
             _write_gate_receipt(root, gate, phase="pre-launch", operation_id="start-op", attempt=1)
             payload = start_task(
                 state_path,
@@ -258,25 +301,57 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
             )
             task = next(item for item in payload["tasks"] if item["id"] == "WS-01")
             self.assertEqual(task["status"], "RUNNING")
-            stored = json.loads(state_path.read_text(encoding="utf-8"))
+            stored = load_state(state_path)
+            self.assertEqual(stored["schemaVersion"], WORKFLOW_STATE_V7)
             stored_task = next(item for item in stored["tasks"] if item["id"] == "WS-01")
+            self.assertEqual(stored_task["attempt"], 1)
             self.assertEqual(stored_task["attemptBaseRevision"], "source")
-            state = json.loads(state_path.read_text(encoding="utf-8"))
-            stored = next(item for item in state["tasks"] if item["id"] == "WS-01")
-            self.assertEqual(stored["controllerGateReceipts"][0]["gateId"], "G-PRE")
+            receipt_path = "gates/G-PRE/WS-01/attempt-1/pre-launch-start-op.json"
+            receipt_bytes = (root / receipt_path).read_bytes()
+            self.assertEqual(
+                stored_task["controllerGateReceipts"],
+                [
+                    {
+                        "gateId": "G-PRE",
+                        "phase": "pre-launch",
+                        "operationId": "start-op",
+                        "attempt": 1,
+                        "path": receipt_path,
+                        "sha256": canonical_digest(json.loads(receipt_bytes)),
+                        "bytes": len(receipt_bytes),
+                    }
+                ],
+            )
 
     def test_start_task_accepts_state_level_gate_dependency(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING")
+            state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             gate = _gate("G-PRE", ["pre-launch"])
             gate["dependsOnGateIds"] = ["G-AUTH"]
-            _add_gate(state_path, gate)
-            state = json.loads(state_path.read_text(encoding="utf-8"))
-            state["controllerGateReceipts"] = [{"gateId": "G-AUTH", "path": "gates/auth.json"}]
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            state = load_state(state_path)
+            state["tasks"][0]["controllerGates"] = [gate]
+            _write_canonical_fixture(state_path, state)
             _write_gate_receipt(root, gate, phase="pre-launch", operation_id="start-op", attempt=1)
 
+            before = state_path.read_bytes()
+            with self.assertRaises(LifecycleError) as raised:
+                start_task(
+                    state_path,
+                    task_id="WS-01",
+                    operation_id="start-op",
+                    expected_revision=1,
+                    source_revision="source",
+                    reason="launch",
+                )
+            self.assertEqual(raised.exception.code, "controller-gate-dependency-missing")
+            self.assertEqual(raised.exception.details, {"missing": ["G-AUTH"]})
+            self.assertEqual(state_path.read_bytes(), before)
+            self.assertFalse((root / "events.jsonl").exists())
+
+            dependency = {"gateId": "G-AUTH", "path": "gates/auth.json"}
+            state["controllerGateReceipts"] = [dependency]
+            _write_canonical_fixture(state_path, state)
             payload = start_task(
                 state_path,
                 task_id="WS-01",
@@ -288,6 +363,11 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
 
             task = next(item for item in payload["tasks"] if item["id"] == "WS-01")
             self.assertEqual(task["status"], "RUNNING")
+            stored = load_state(state_path)
+            self.assertEqual(stored["schemaVersion"], WORKFLOW_STATE_V7)
+            self.assertEqual(stored["controllerGateReceipts"], [dependency])
+            self.assertEqual(stored["tasks"][0]["attempt"], 1)
+            self.assertEqual([receipt["gateId"] for receipt in stored["tasks"][0]["controllerGateReceipts"]], ["G-PRE"])
 
     def test_commit_result_requires_post_attempt_gate_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -422,7 +502,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
     def test_commit_result_and_accept_review_unlocks_next_phase(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING")
+            state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             start_task(
                 state_path,
                 task_id="WS-01",
@@ -457,9 +537,12 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
             task = next(item for item in payload["tasks"] if item["id"] == "WS-01")
             self.assertEqual(task["status"], "ACCEPTED")
             self.assertEqual(payload["phase"], "FINAL_AUDIT")
-            stored = json.loads(state_path.read_text(encoding="utf-8"))
+            stored = load_state(state_path)
             stored_task = next(item for item in stored["tasks"] if item["id"] == "WS-01")
-            self.assertEqual(stored_task["ownershipReceipt"]["status"], "PASS")
+            self.assertEqual(stored["schemaVersion"], WORKFLOW_STATE_V7)
+            self.assertTrue(is_storage_reference(stored_task["ownershipReceipt"]))
+            receipt = task_evidence(root, stored, stored_task, "ownershipReceipt")
+            self.assertEqual(receipt["status"], "PASS")
 
     def test_commit_result_requires_model_usage_receipt_for_model_route(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1230,9 +1313,12 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
     def test_managed_acceptance_allows_disjoint_changes_owned_by_another_plan_task(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING", max_attempts=2)
+            state_path = _write_state(root, phase="RUNNING", max_attempts=2, schema_version=WORKFLOW_STATE_V7)
             source_revision = _initialize_managed_git_state(root, state_path)
             state = json.loads(state_path.read_text(encoding="utf-8"))
+            # Keep generated workflow storage out of the managed fixture's source change set.
+            with (root / ".git/info/exclude").open("a", encoding="utf-8") as exclude:
+                exclude.write(f'\n/{state["storage"]["root"]}/\n')
             state["tasks"].append(
                 {
                     **state["tasks"][0],
@@ -1243,7 +1329,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
                     "attemptHistory": [],
                 }
             )
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
             start_task(
                 state_path,
                 task_id="WS-01",
@@ -1281,18 +1367,22 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
             )
 
             self.assertEqual(next(item for item in accepted["tasks"] if item["id"] == "WS-01")["status"], "ACCEPTED")
-            stored = json.loads(state_path.read_text(encoding="utf-8"))
+            stored = load_state(state_path)
             task = next(item for item in stored["tasks"] if item["id"] == "WS-01")
-            categories = {entry["path"]: entry["category"] for entry in task["ownershipReceipt"]["entries"]}
+            ownership = task_evidence(root, stored, task, "ownershipReceipt")
+            categories = {entry["path"]: entry["category"] for entry in ownership["entries"]}
             self.assertEqual(categories["src/example.py"], "task-owned")
             self.assertEqual(categories["docs/prior-task.md"], "plan-owned")
 
     def test_managed_acceptance_allows_adopted_lead_owned_controller_changes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING", max_attempts=2)
+            state_path = _write_state(root, phase="RUNNING", max_attempts=2, schema_version=WORKFLOW_STATE_V7)
             source_revision = _initialize_managed_git_state(root, state_path)
             state = json.loads(state_path.read_text(encoding="utf-8"))
+            # Keep generated workflow storage out of the managed fixture's source change set.
+            with (root / ".git/info/exclude").open("a", encoding="utf-8") as exclude:
+                exclude.write(f'\n/{state["storage"]["root"]}/\n')
             state["writePolicy"] = {
                 "forbiddenWrites": [],
                 "readOnly": [],
@@ -1301,7 +1391,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
                     {"path": "runtime/package", "reason": "runtime evidence"},
                 ],
             }
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
             start_task(
                 state_path,
                 task_id="WS-01",
@@ -1339,9 +1429,10 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
             )
 
             self.assertEqual(next(item for item in accepted["tasks"] if item["id"] == "WS-01")["status"], "ACCEPTED")
-            stored = json.loads(state_path.read_text(encoding="utf-8"))
+            stored = load_state(state_path)
             task = next(item for item in stored["tasks"] if item["id"] == "WS-01")
-            categories = {entry["path"]: entry["category"] for entry in task["ownershipReceipt"]["entries"]}
+            ownership = task_evidence(root, stored, task, "ownershipReceipt")
+            categories = {entry["path"]: entry["category"] for entry in ownership["entries"]}
             self.assertEqual(categories["plans/package/plan.md"], "lead-owned")
             self.assertEqual(categories["runtime/package/evidence.json"], "lead-owned")
             self.assertEqual(task["writes"], ["src"])

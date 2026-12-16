@@ -4,6 +4,32 @@ import json
 from pathlib import Path
 
 from agent_lifecycle.contracts import canonical_digest, write_json_create
+from agent_lifecycle.contracts.ed25519 import fingerprint, publickey_from_seed
+from agent_lifecycle.contracts.operator_signature_schemas import POLICY as OPERATOR_POLICY
+from agent_lifecycle.contracts.operator_signature_schemas import ROOT as OPERATOR_ROOT
+
+
+def _operator_policy() -> dict:
+    """Return the public half of the deterministic synthetic fixture trust root."""
+
+    public_key = publickey_from_seed(bytes(range(32)))
+    return {
+        "schemaVersion": OPERATOR_POLICY,
+        "mode": "required",
+        "trustRoot": {
+            "schemaVersion": OPERATOR_ROOT,
+            "rootId": "workflow-fixture-root",
+            "keys": [
+                {
+                    "publicKeyHex": public_key.hex(),
+                    "fingerprint": fingerprint(public_key),
+                    "validFrom": "2000-01-01T00:00:00.000000Z",
+                    "expiresAt": "2100-01-01T00:00:00.000000Z",
+                }
+            ],
+        },
+    }
+
 
 def _write_plan_bundle(
     root: Path,
