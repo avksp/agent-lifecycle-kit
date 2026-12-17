@@ -19,7 +19,10 @@ from agent_lifecycle.adapter_sessions import (
 )
 from agent_lifecycle.adapter_sessions.agent_plugin_probe import build_agent_plugin_probe_runner
 from agent_lifecycle.adapter_sessions.launcher import load_adapter_descriptor, managed_launch_profile
-from agent_lifecycle.adapter_sessions.local_launch_profile import load_local_launch_profile, validate_local_launch_profile
+from agent_lifecycle.adapter_sessions.local_launch_profile import (
+    load_local_launch_profile,
+    validate_local_launch_profile,
+)
 from agent_lifecycle.adapter_sessions.qualification import load_shipped_launch_profile, qualified_profile_output_path
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_json_object, write_json_create
 from agent_lifecycle.contracts.thread_bridge_schemas import (
