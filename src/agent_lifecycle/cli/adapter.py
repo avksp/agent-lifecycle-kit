@@ -19,7 +19,7 @@ from agent_lifecycle.adapter_sessions import (
 )
 from agent_lifecycle.adapter_sessions.agent_plugin_probe import build_agent_plugin_probe_runner
 from agent_lifecycle.adapter_sessions.launcher import load_adapter_descriptor, managed_launch_profile
-from agent_lifecycle.adapter_sessions.local_launch_profile import validate_local_launch_profile
+from agent_lifecycle.adapter_sessions.local_launch_profile import load_local_launch_profile, validate_local_launch_profile
 from agent_lifecycle.adapter_sessions.qualification import load_shipped_launch_profile, qualified_profile_output_path
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_json_object, write_json_create
 from agent_lifecycle.contracts.thread_bridge_schemas import (
@@ -116,7 +116,10 @@ def add_adapter_parser(subparsers: argparse._SubParsersAction) -> None:
     adapter_scaffold.add_argument("--maturity", default="EXPERIMENTAL")
     adapter_scaffold.add_argument("--dry-run", action="store_true")
     adapter_launch_profile = adapter_sub.add_parser("launch-profile")
-    adapter_launch_profile.add_argument("--adapter", required=True, choices=["codex", "claude", "opencode"])
+    adapter_launch_profile.add_argument("--adapter", help="adapter ID, inferred when --local-profile is given")
+    adapter_launch_profile.add_argument(
+        "--local-profile", help="validated operator profile under .alk/host-launch for any adapter"
+    )
     adapter_launch_profile.add_argument("--out", required=True)
     adapter_launch_profile.add_argument("--executable")
     adapter_launch_profile.add_argument("--repository-root", default=".")
@@ -303,30 +306,7 @@ def dispatch_adapter(args: argparse.Namespace) -> dict[str, Any]:
             dry_run=args.dry_run,
         )
     if args.adapter_command == "launch-profile":
-        profile = load_shipped_launch_profile(args.adapter, repository_root=Path(args.repository_root))
-        shipped_digest = canonical_digest(profile)
-        profile_origin = "SHIPPED_PROFILE_BOUND"
-        if args.executable:
-            profile = {**profile, "executable": args.executable}
-            profile_origin = "OPERATOR_OWNED_UNVERIFIED"
-        validation = validate_local_launch_profile(profile)
-        if validation["status"] != "PASS":
-            raise LifecycleError(
-                "qualified-launch-profile-invalid", "shipped launch profile failed validation", validation
-            )
-        out = qualified_profile_output_path(args.out)
-        write_json_create(out, profile)
-        return {
-            "schemaVersion": "agent-qualified-launch-profile-generation.v1",
-            "status": "PASS",
-            "adapterId": args.adapter,
-            "profilePath": out.as_posix(),
-            "profileDigest": validation["profileDigest"],
-            "profileOrigin": profile_origin,
-            "shippedProfileDigest": shipped_digest,
-            "publicSupportClaimed": False,
-            "productionPromotionClaimed": False,
-        }
+        return _dispatch_launch_profile(args)
     if args.adapter_command == "session":
         return _dispatch_adapter_session(args)
     if args.adapter_command == "task":
@@ -370,6 +350,46 @@ def dispatch_adapter(args: argparse.Namespace) -> dict[str, Any]:
             write_json_create(Path(args.out), payload)
         return payload
     raise LifecycleError("command-not-implemented", "adapter command is not implemented")
+
+
+def _dispatch_launch_profile(args: argparse.Namespace) -> dict[str, Any]:
+    shipped_digest = None
+    if args.local_profile is not None:
+        if args.executable is not None:
+            raise LifecycleError("local-launch-profile-override", "Set the executable in the local profile")
+        _, profile, validation = load_local_launch_profile(Path(args.local_profile))
+        if args.adapter is not None and args.adapter != profile["adapterId"]:
+            raise LifecycleError("local-launch-profile-adapter-mismatch", "Adapter differs from local profile")
+        profile_origin = "OPERATOR_OWNED_UNVERIFIED"
+    else:
+        if args.adapter not in ("codex", "claude", "opencode"):
+            raise LifecycleError(
+                "local-launch-profile-required", "Supply --local-profile or select a built-in launch profile"
+            )
+        profile = load_shipped_launch_profile(args.adapter, repository_root=Path(args.repository_root))
+        shipped_digest = canonical_digest(profile)
+        profile_origin = "SHIPPED_PROFILE_BOUND"
+        if args.executable:
+            profile = {**profile, "executable": args.executable}
+            profile_origin = "OPERATOR_OWNED_UNVERIFIED"
+        validation = validate_local_launch_profile(profile)
+        if validation["status"] != "PASS":
+            raise LifecycleError(
+                "qualified-launch-profile-invalid", "shipped launch profile failed validation", validation
+            )
+    out = qualified_profile_output_path(args.out)
+    write_json_create(out, profile)
+    return {
+        "schemaVersion": "agent-qualified-launch-profile-generation.v1",
+        "status": "PASS",
+        "adapterId": profile["adapterId"],
+        "profilePath": out.as_posix(),
+        "profileDigest": validation["profileDigest"],
+        "profileOrigin": profile_origin,
+        "shippedProfileDigest": shipped_digest,
+        "publicSupportClaimed": False,
+        "productionPromotionClaimed": False,
+    }
 
 
 def _dispatch_lifecycle_control_check(args: argparse.Namespace) -> dict[str, Any]:

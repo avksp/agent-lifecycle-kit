@@ -66,3 +66,43 @@ class QualifiedLaunchProfileTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(payload["status"], "PASS")
         self.assertEqual(generated["qualification"]["expectedVersion"], "0.147.0")
+
+    def test_operator_profile_accepts_new_and_known_ids_without_claiming_qualification(self) -> None:
+        fixture = ROOT / "tests/adapter_sessions/fixtures/local_launch_profiles/valid.json"
+        for adapter in ("new-agent", "codex"):
+            with self.subTest(adapter=adapter), tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+                folder = Path(".alk/host-launch")
+                folder.mkdir(parents=True)
+                source, out = folder / "input.json", folder / "selected.json"
+                profile = dict(json.loads(fixture.read_text()), adapterId=adapter, executable=adapter)
+                source.write_text(json.dumps(profile))
+                args = ["adapter", "launch-profile", "--local-profile", str(source), "--out", str(out)]
+                if adapter == "new-agent":
+                    args.extend(["--adapter", adapter])
+                stdout = StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    self.assertEqual(main(args), 0)
+                receipt = json.loads(stdout.getvalue())
+                self.assertEqual(receipt["adapterId"], adapter)
+                self.assertEqual(receipt["profileOrigin"], "OPERATOR_OWNED_UNVERIFIED")
+                self.assertIsNone(receipt["shippedProfileDigest"])
+                self.assertFalse(receipt["publicSupportClaimed"])
+                self.assertEqual(json.loads(out.read_text()), profile)
+                self.assertEqual(receipt["profileDigest"], validate_local_launch_profile(profile)["profileDigest"])
+
+    def test_local_profile_requires_matching_identity_and_preserves_executable(self) -> None:
+        fixture = ROOT / "tests/adapter_sessions/fixtures/local_launch_profiles/valid.json"
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            folder = Path(".alk/host-launch")
+            folder.mkdir(parents=True)
+            source, out = folder / "input.json", folder / "selected.json"
+            source.write_bytes(fixture.read_bytes())
+            args = ["adapter", "launch-profile", "--out", str(out)]
+            for options in (
+                ["--local-profile", str(source), "--adapter", "different"],
+                ["--local-profile", str(source), "--executable", "different"],
+                ["--adapter", "new-agent"],
+            ):
+                with self.subTest(options=options), contextlib.redirect_stdout(StringIO()):
+                    self.assertNotEqual(main(args + options), 0)
+                    self.assertFalse(out.exists())
