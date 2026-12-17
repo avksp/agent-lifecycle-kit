@@ -71,6 +71,7 @@ def initialize_workflow_state(
 
     if not run_id or not package_id:
         raise LifecycleError("invalid-workflow-state", "runId and packageId are required")
+    created_at = now_iso()
     state = {
         "schemaVersion": WORKFLOW_STATE_V4,
         "runId": run_id,
@@ -80,7 +81,10 @@ def initialize_workflow_state(
         "sourceRevision": "",
         "stateRevision": 1,
         "phase": "AWAITING_AUTHORIZATION",
-        "runStartedAt": now_iso(),
+        "runStartedAt": None,
+        "runDeadlineAt": None,
+        "createdAt": created_at,
+        "updatedAt": created_at,
         "packageRoot": package_root,
         "eventLog": event_log,
         "operationLedger": {},

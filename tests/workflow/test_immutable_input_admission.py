@@ -3,23 +3,32 @@ import copy
 import json
 import tempfile
 import unittest
+from contextlib import chdir, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
+from agent_lifecycle.cli import main
 from agent_lifecycle.contracts import LifecycleError, canonical_digest
+from agent_lifecycle.contracts import workflow_storage as storage_contract
 from agent_lifecycle.contracts.canonical import canonical_bytes
 from agent_lifecycle.contracts.immutable_input_schemas import validate_a5_boundary_registry
+from agent_lifecycle.contracts.workflow_state_authority import historical_snapshots
 from agent_lifecycle.planning.task_compatibility import build_task_plan_compatibility_receipt
+from agent_lifecycle.workflow.artifacts import artifact_identity, artifact_path
 from agent_lifecycle.workflow.immutable_input import (
     evaluate_task_admission,
     is_unadopted_ordinary_context,
     require_task_consumer_admission,
 )
+from agent_lifecycle.workflow.initialization import migrate_workflow_state
+from agent_lifecycle.workflow.state import load_state
 from agent_lifecycle.workflow.task_start import start_task
 from agent_lifecycle.workflow.task_transitions import accept_task, commit_task_result
 from tests.contracts import test_immutable_input_schemas as fixture
 from tests.workflow import helpers
 from tests.workflow import test_plan_adoption as adoption
+from tests.workflow.test_state_storage import state_fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -102,6 +111,54 @@ def successor_fixture(root, plan, policy, revision, *, task_id="WS-01", marked_i
     index["packets"][0]["taskId"] = task_id
     index_path.write_bytes(canonical_bytes(index) + b"\n")
     return manifest_path
+
+
+def reference_hold_fixture(root, *, usage_known=False):
+    state_path, plan, policy = accepted_marked_fixture(root)
+    state = load_state(state_path)
+    task = state["tasks"][0]
+    # Acceptance and its evidence are synthetic. Adoption, the original task
+    # start, and the v4/v5 migrations use the normal workflow entry points.
+    for field in ("attemptStartedAt", "attemptDeadlineAt", "attemptModelRoute"):
+        task.pop(field, None)
+    evidence = state_fixture()["tasks"][0]
+    receipt = evidence["ownershipReceipt"]
+    receipt.update({key: state[key] for key in ("runId", "packageId", "sourceRevision", "planDigest")})
+    receipt.update(taskId=task["id"], attempt=task["attempt"])
+    for field in ("ownershipReceipt", "resultChangeSetEvidence"):
+        task[field] = evidence[field]
+    result_path = artifact_path(task, "result", task["attempt"])
+    result = {"fixtureOnly": True, "taskId": task["id"], "attempt": task["attempt"]}
+    (root / result_path).parent.mkdir(parents=True, exist_ok=True)
+    (root / result_path).write_bytes(canonical_bytes(result) + b"\n")
+    task["result"] = artifact_identity(root, result_path, result)
+    if not usage_known:
+        task["usageTotals"] = None
+    state_path.write_bytes(canonical_bytes(state) + b"\n")
+    changed = copy.deepcopy(policy)
+    changed["entrySurface"] = "ALK_MANAGED_TASK_LAUNCH"
+    fixture.sealed(changed, "policyDigest")
+    return state_path, plan, changed
+
+
+def migrate_fixture(state_path, generation):
+    migrate_workflow_state(
+        state_path, operation_id=f"migrate-v{generation}",
+        expected_revision=load_state(state_path)["stateRevision"], source_revision="source-2",
+        target_schema=f"agent-workflow-state.v{generation}",
+    )
+
+
+def adopt_cli(root, state_path, manifest, state_revision, operation_id):
+    output = StringIO()
+    with chdir(root), redirect_stdout(output):
+        code = main([
+            "workflow", "adopt-plan", "--state", str(state_path), "--manifest", str(manifest),
+            "--operation-id", operation_id, "--expected-revision", str(state_revision),
+            "--source-revision", "source-2", "--reset-tasks", "--preserve-accepted-compatible",
+            "--start-mode", "auto-after-freeze", "--authorized-by", "test",
+        ])
+    return code, json.loads(output.getvalue())
 
 
 class A5TaskAdmissionTests(unittest.TestCase):
@@ -449,28 +506,285 @@ class A5TaskAdmissionTests(unittest.TestCase):
                 self.assertEqual(adoption._tree_bytes(root), before)
 
     def test_incompatible_adoption_archives_original_task_and_cost_and_blocks_automatic_continuation(self):
-        from agent_lifecycle.workflow.plan_adoption import adopt_plan
+        for generation in (3, 4, 5):
+            with self.subTest(generation=generation), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state_path, plan, policy = accepted_marked_fixture(root)
+                if generation >= 4:
+                    # The synthetic acceptance lacks the native cleanup of active attempt fields.
+                    state = json.loads(state_path.read_bytes())
+                    for field in ("attemptStartedAt", "attemptDeadlineAt", "attemptModelRoute"):
+                        state["tasks"][0].pop(field, None)
+                    state_path.write_bytes(canonical_bytes(state) + b"\n")
+                for version in range(4, generation + 1):
+                    migrate_workflow_state(
+                        state_path, operation_id=f"migrate-v{version}",
+                        expected_revision=load_state(state_path)["stateRevision"], source_revision="source-2",
+                        target_schema=f"agent-workflow-state.v{version}",
+                    )
 
+                previous = load_state(state_path)
+                original = previous["tasks"][0]
+                journal = root / previous["eventLog"]
+                previous_events = journal.read_bytes()
+                changed = copy.deepcopy(policy)
+                changed["entrySurface"] = "ALK_MANAGED_TASK_LAUNCH"
+                fixture.sealed(changed, "policyDigest")
+                manifest = successor_fixture(root, plan, changed, 3)
+                output = StringIO()
+                with chdir(root), redirect_stdout(output):
+                    result = main([
+                        "workflow", "adopt-plan", "--state", str(state_path), "--manifest", str(manifest),
+                        "--operation-id", "incompatible", "--expected-revision", str(previous["stateRevision"]),
+                        "--source-revision", "source-2", "--reset-tasks", "--preserve-accepted-compatible",
+                        "--start-mode", "auto-after-freeze", "--authorized-by", "test",
+                    ])
+                self.assertEqual(result, 0, output.getvalue())
+
+                current = load_state(state_path)
+                self.assertEqual(current["schemaVersion"], f"agent-workflow-state.v{generation}")
+                self.assertEqual(current["phase"], "BLOCKED")
+                self.assertEqual(current["stateRevision"], previous["stateRevision"] + 1)
+                for key in ("runId", "packageId", "sourceRevision", "runStartedAt", "runDeadlineAt"):
+                    self.assertEqual(current.get(key), previous.get(key), key)
+                snapshot = list(historical_snapshots(current, root=root))[-1]
+                self.assertEqual(snapshot["planDigest"], previous["planDigest"])
+                self.assertEqual(snapshot["tasks"][0], original)
+                self.assertEqual(current["tasks"][0]["usageTotals"], original["usageTotals"])
+                self.assertIs(current["tasks"][0]["planIncompatibility"]["automaticRetryAuthorized"], False)
+                events = journal.read_bytes()
+                self.assertTrue(events.startswith(previous_events))
+                self.assertEqual(json.loads(events[len(previous_events):])["eventType"], "plan-adopted")
+
+                blocker = {
+                    "code": "plan-drift",
+                    "reason": "Accepted A5 evidence is incompatible; bounded disposition is required",
+                    "resumePhase": "READY",
+                }
+                action = "request-human-decision"
+                if generation >= 4:
+                    blocker.update(scope="plan", recoveryRoute="adopt-plan")
+                    action = "adopt-plan"
+                self.assertEqual(current["blocker"], blocker)
+                before = adoption._tree_bytes(root)
+                output = StringIO()
+                with chdir(root), redirect_stdout(output):
+                    result = main(["workflow", "next", "--state", str(state_path)])
+                self.assertEqual(result, 0, output.getvalue())
+                projected = json.loads(output.getvalue())
+                self.assertEqual(projected["type"], action)
+                self.assertEqual(projected["blocker"], blocker)
+                with self.assertRaises(LifecycleError) as raised:
+                    start_task(
+                        state_path, task_id="WS-01", operation_id="automatic-retry",
+                        expected_revision=current["stateRevision"], source_revision="source-2", reason="test",
+                    )
+                self.assertEqual(raised.exception.code, "invalid-phase")
+                self.assertEqual(adoption._tree_bytes(root), before)
+
+    def test_reference_backed_hold_survives_native_adoption_removal_and_reintroduction(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path, plan, policy = accepted_marked_fixture(root)
-            original = json.loads(state_path.read_text())["tasks"][0]
-            changed = copy.deepcopy(policy)
-            changed["entrySurface"] = "ALK_MANAGED_TASK_LAUNCH"
-            fixture.sealed(changed, "policyDigest")
+            state_path, plan, changed = reference_hold_fixture(root)
+            for generation in (4, 5):
+                migrate_fixture(state_path, generation)
+            migrated = load_state(state_path)
+            original = migrated["tasks"][0]
+            ownership = original["ownershipReceipt"]
+            self.assertEqual(ownership["schemaVersion"], "agent-workflow-storage-reference.v1")
+            self.assertEqual(original["resultChangeSetEvidence"]["kind"], "result-change-set-evidence")
+            journal = root / migrated["eventLog"]
+            storage = root / migrated["storage"]["root"]
+            result_path = root / original["result"]["path"]
+            result_bytes = result_path.read_bytes()
+            expected_hold = {
+                "taskId": "WS-01", "code": "a5-policy-incompatible", "previousPlanDigest": migrated["planDigest"],
+                "previousAttempt": original["attempt"], "originalEvidenceArchived": True,
+                "automaticRetryAuthorized": False, "cumulativeUsageTotals": None, "financialObligations": original,
+            }
+            for revision, task_id in ((3, "WS-01"), (4, "WS-01"), (5, "WS-02"), (6, "WS-01")):
+                with self.subTest(revision=revision, task_id=task_id):
+                    before = load_state(state_path)
+                    manifest = successor_fixture(root, plan, changed, revision, task_id=task_id)
+                    old_journal = journal.read_bytes()
+                    old_objects = adoption._tree_bytes(storage)
+                    operation = f"reference-hold-{revision}"
+                    code, receipt = adopt_cli(root, state_path, manifest, before["stateRevision"], operation)
+                    self.assertEqual(code, 0, receipt)
+                    self.assertEqual(receipt["phase"], "BLOCKED")
+                    self.assertEqual(receipt["nextAction"]["type"], "adopt-plan")
+                    self.assertEqual(receipt["blocker"]["code"], "plan-drift")
+                    self.assertEqual(receipt["blocker"]["scope"], "plan")
+                    self.assertEqual(receipt["blocker"]["recoveryRoute"], "adopt-plan")
+                    current = load_state(state_path)
+                    self.assertEqual(current["schemaVersion"], "agent-workflow-state.v5")
+                    self.assertEqual(current["stateRevision"], before["stateRevision"] + 1)
+                    for key in ("runId", "packageId", "runStartedAt", "runDeadlineAt", "storage"):
+                        self.assertEqual(current[key], migrated[key], key)
+                    self.assertEqual(current["unresolvedPlanIncompatibilities"], [expected_hold])
+                    if task_id == "WS-01":
+                        task = current["tasks"][0]
+                        self.assertEqual(task["planIncompatibility"], expected_hold)
+                        self.assertEqual(task["priorFinancialObligations"], original)
+                        self.assertIsNone(task["usageTotals"])
+                    else:
+                        self.assertEqual([task["id"] for task in current["tasks"]], [task_id])
+                    snapshots = list(historical_snapshots(current, root=root))
+                    archived = next(snapshot for snapshot in snapshots if snapshot["planDigest"] == migrated["planDigest"])
+                    self.assertEqual(archived["tasks"], [original])
+                    self.assertEqual(current["priorSnapshots"][:-1], before["priorSnapshots"])
+                    new_objects = adoption._tree_bytes(storage)
+                    self.assertEqual({name: new_objects[name] for name in old_objects}, old_objects)
+                    self.assertEqual(new_objects.keys() - old_objects.keys(), {current["priorSnapshots"][-1]["path"]})
+                    self.assertEqual(result_path.read_bytes(), result_bytes)
+                    events = journal.read_bytes()
+                    self.assertTrue(events.startswith(old_journal))
+                    [line] = events[len(old_journal):].splitlines()
+                    event = json.loads(line)
+                    self.assertEqual((event["eventType"], event["operationId"]), ("plan-adopted", operation))
+                    self.assertEqual(event["payload"]["incompatibilities"], [expected_hold])
+                    frozen = json.loads(manifest.read_bytes())
+                    plan_lock = root / frozen["package"]["planArtifactRoot"] / "plan.lock.json"
+                    self.assertEqual(event["payload"]["frozenPlanAuthority"], {
+                        "manifest": frozen, "lock": json.loads(plan_lock.read_bytes()),
+                    })
+                    before_retry = adoption._tree_bytes(root)
+                    with self.assertRaises(LifecycleError) as raised:
+                        start_task(state_path, task_id=task_id, operation_id=f"retry-{revision}",
+                            expected_revision=current["stateRevision"], source_revision="source-2", reason="test")
+                    self.assertEqual(raised.exception.code, "invalid-phase")
+                    self.assertEqual(adoption._tree_bytes(root), before_retry)
+
+    def test_reference_hold_rejects_tampered_slots_and_lineage_without_mutation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path, plan, changed = reference_hold_fixture(root)
+            for generation in (4, 5):
+                migrate_fixture(state_path, generation)
+            original_state = load_state(state_path)
+            frozen = json.loads((root / original_state["manifestPath"]).read_bytes())
+            compatible = frozen["workstreams"][0]["immutableInput"]
+            manifest = successor_fixture(root, plan, compatible, 3)
+            code, receipt = adopt_cli(root, state_path, manifest, original_state["stateRevision"], "compatible-3")
+            self.assertEqual(code, 0, receipt)
+            manifest = successor_fixture(root, plan, changed, 4)
+            code, receipt = adopt_cli(root, state_path, manifest, load_state(state_path)["stateRevision"], "hold-4")
+            self.assertEqual(code, 0, receipt)
+            active_hold = load_state(state_path)
+            manifest = successor_fixture(root, plan, changed, 5, task_id="WS-02")
+
+            def refuse(tampered):
+                state_path.write_bytes(canonical_bytes(tampered) + b"\n")
+                before = adoption._tree_bytes(root)
+                code, receipt = adopt_cli(root, state_path, manifest, tampered["stateRevision"], "tampered-adoption")
+                self.assertEqual(code, 2, receipt)
+                self.assertEqual(receipt["code"], "workflow-storage-invalid")
+                self.assertEqual(adoption._tree_bytes(root), before)
+
+            for usage in ({"billableTokens": 0}, {}):
+                with self.subTest(usage=usage):
+                    tampered = copy.deepcopy(active_hold)
+                    del tampered["tasks"][0]["usageTotals"]
+                    if usage:
+                        tampered["tasks"][0]["usageTotals"] = usage
+                    refuse(tampered)
+            without_hold = copy.deepcopy(active_hold)
+            del without_hold["unresolvedPlanIncompatibilities"]
+            refuse(without_hold)
+            del without_hold["tasks"][0]["planIncompatibility"]
+            refuse(without_hold)
+            for mirror in ("planIncompatibility", "priorFinancialObligations"):
+                with self.subTest(malformed_mirror=mirror):
+                    tampered = copy.deepcopy(active_hold)
+                    obligations = tampered["tasks"][0][mirror]
+                    if mirror == "planIncompatibility":
+                        obligations = obligations["financialObligations"]
+                    obligations["ownershipReceipt"]["kind"] = []
+                    refuse(tampered)
+            tampered = copy.deepcopy(active_hold)
+            forged = tampered["tasks"][0]["priorFinancialObligations"]["ownershipReceipt"]
+            forged.update(sha256="9" * 64, path=f"objects/{'9' * 64}.json")
+            with patch.object(storage_contract, "read_object", wraps=storage_contract.read_object) as read:
+                refuse(tampered)
+            self.assertNotIn(forged["path"], [call.args[2] for call in read.call_args_list])
+
+            tampered = copy.deepcopy(active_hold)
+            older = original_state["tasks"][0]
+            hold = tampered["unresolvedPlanIncompatibilities"][0]
+            self.assertNotEqual(older, hold["financialObligations"])
+            hold.update(previousPlanDigest=original_state["planDigest"], financialObligations=older)
+            tampered["tasks"][0].update(planIncompatibility=hold, priorFinancialObligations=older)
+            refuse(tampered)
+
+            state_path.write_bytes(canonical_bytes(active_hold) + b"\n")
+            code, receipt = adopt_cli(root, state_path, manifest, active_hold["stateRevision"], "hold-5")
+            self.assertEqual(code, 0, receipt)
+            current = load_state(state_path)
+            manifest = successor_fixture(root, plan, changed, 6)
+            for mirror, value in (
+                ("planIncompatibility", None),
+                ("planIncompatibility", {"code": "unsupported"}),
+                ("priorFinancialObligations", None),
+                ("priorFinancialObligations", []),
+            ):
+                with self.subTest(unexpected_mirror=mirror, value=value):
+                    tampered = copy.deepcopy(current)
+                    tampered["tasks"][0][mirror] = value
+                    refuse(tampered)
+            for fault in ("wrong-field", "outside-hold", "kind", "planDigest", "planRevision", "attempt",
+                          "taskId", "sourceRevision", "runId", "packageId", "wrong-snapshot", "duplicate",
+                          "malformed-digest", "malformed-kind", "missing-hold", "empty-hold"):
+                with self.subTest(fault=fault):
+                    tampered = copy.deepcopy(current)
+                    hold = tampered["unresolvedPlanIncompatibilities"][0]
+                    task = hold["financialObligations"]
+                    ref = task["ownershipReceipt"]
+                    if fault == "wrong-field":
+                        task["unexpectedEvidence"] = ref
+                    elif fault == "outside-hold":
+                        tampered["unexpectedEvidence"] = ref
+                    elif fault == "kind":
+                        task["ownershipReceipt"] = task["resultChangeSetEvidence"]
+                    elif fault == "wrong-snapshot":
+                        hold["previousPlanDigest"] = current["priorSnapshots"][-1]["lineage"]["planDigest"]
+                    elif fault == "duplicate":
+                        tampered["unresolvedPlanIncompatibilities"].append(copy.deepcopy(hold))
+                    elif fault == "malformed-digest":
+                        ref["lineage"]["planDigest"] = []
+                    elif fault == "malformed-kind":
+                        ref["kind"] = []
+                    elif fault == "missing-hold":
+                        del tampered["unresolvedPlanIncompatibilities"]
+                    elif fault == "empty-hold":
+                        tampered["unresolvedPlanIncompatibilities"] = []
+                    else:
+                        value = ref["lineage"][fault]
+                        ref["lineage"][fault] = value + 1 if type(value) is int else "9" * 64
+                    refuse(tampered)
+
+    def test_v5_migration_compacts_inline_holds_and_reads_an_older_inline_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path, plan, changed = reference_hold_fixture(root, usage_known=True)
+            migrate_fixture(state_path, 4)
             manifest = successor_fixture(root, plan, changed, 3)
-            adopt_plan(state_path, manifest_path=manifest, operation_id="incompatible", expected_revision=4,
-                source_revision="source-2", reset_tasks=True, preserve_accepted_compatible=True,
-                start_mode="auto-after-freeze", authorized_by="test")
-            current = json.loads(state_path.read_text())
-            self.assertEqual(current["phase"], "BLOCKED")
-            self.assertEqual(current["priorSnapshots"][-1]["tasks"][0], original)
-            self.assertEqual(current["tasks"][0]["usageTotals"], original["usageTotals"])
-            self.assertIs(current["tasks"][0]["planIncompatibility"]["automaticRetryAuthorized"], False)
-            before = adoption._tree_bytes(root)
-            with self.assertRaises(LifecycleError):
-                start_task(state_path, task_id="WS-01", operation_id="automatic-retry", expected_revision=current["stateRevision"], source_revision="source-2", reason="test")
-            self.assertEqual(adoption._tree_bytes(root), before)
+            code, receipt = adopt_cli(root, state_path, manifest, load_state(state_path)["stateRevision"], "inline-hold")
+            self.assertEqual(code, 0, receipt)
+            inline = load_state(state_path)["unresolvedPlanIncompatibilities"]
+            migrate_fixture(state_path, 5)
+            compact = load_state(state_path)
+            hold = compact["unresolvedPlanIncompatibilities"][0]
+            self.assertEqual(hold, compact["tasks"][0]["planIncompatibility"])
+            self.assertEqual(hold["financialObligations"]["ownershipReceipt"]["kind"], "ownership-receipt")
+            # Simulate the old v5 migration, which compacted the archive and
+            # task-local holds while leaving the root copy inline.
+            compact["unresolvedPlanIncompatibilities"] = inline
+            state_path.write_bytes(canonical_bytes(compact) + b"\n")
+            self.assertEqual(load_state(state_path)["unresolvedPlanIncompatibilities"], inline)
+            next_manifest = successor_fixture(root, plan, changed, 4, task_id="WS-02")
+            code, receipt = adopt_cli(root, state_path, next_manifest, compact["stateRevision"], "compact-successor")
+            self.assertEqual(code, 0, receipt)
+            self.assertEqual(load_state(state_path)["unresolvedPlanIncompatibilities"], [hold])
 
     def test_known_unadopted_ordinary_start_needs_no_fictional_plan_and_strong_still_refuses(self):
         for request in (None, {"schemaVersion": "agent-a5-invocation-request.v1", "requestedProtection": "NONE"}):
