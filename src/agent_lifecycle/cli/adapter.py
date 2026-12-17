@@ -120,9 +120,7 @@ def add_adapter_parser(subparsers: argparse._SubParsersAction) -> None:
     adapter_scaffold.add_argument("--dry-run", action="store_true")
     adapter_launch_profile = adapter_sub.add_parser("launch-profile")
     adapter_launch_profile.add_argument("--adapter", help="adapter ID, inferred when --local-profile is given")
-    adapter_launch_profile.add_argument(
-        "--local-profile", help="validated operator profile under .alk/host-launch for any adapter"
-    )
+    adapter_launch_profile.add_argument("--local-profile", help="operator profile under .alk/host-launch")
     adapter_launch_profile.add_argument("--out", required=True)
     adapter_launch_profile.add_argument("--executable")
     adapter_launch_profile.add_argument("--repository-root", default=".")
@@ -316,6 +314,10 @@ def dispatch_adapter(args: argparse.Namespace) -> dict[str, Any]:
         return _dispatch_adapter_task(args)
     if args.adapter_command == "run":
         return _dispatch_adapter_run(args)
+    return _dispatch_adapter_qualification(args)
+
+
+def _dispatch_adapter_qualification(args: argparse.Namespace) -> dict[str, Any]:
     if args.adapter_command == "thread-capability":
         payload = _build_thread_capability_payload(args)
         if args.out:
