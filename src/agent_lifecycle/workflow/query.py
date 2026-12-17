@@ -6,6 +6,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from agent_lifecycle.contracts.canonical import canonical_bytes, sha256_hex
+from agent_lifecycle.contracts.workflow_state_authority import read_workflow_authority_with_bytes
 from agent_lifecycle.contracts.workflow_state_schemas import has_current_workflow_semantics
 from agent_lifecycle.workflow.selectors import active_tasks, ready_tasks, rework_tasks
 from agent_lifecycle.workflow.state import (
@@ -18,8 +20,13 @@ from agent_lifecycle.workflow.state import (
 from agent_lifecycle.workflow.transition_contract import build_action
 
 
-def status(state_path: Path, *, full: bool = False) -> dict[str, Any]:
-    state = load_state(state_path)
+def status(state_path: Path, *, full: bool | None = None) -> dict[str, Any]:
+    """Project status. The CLI passes a boolean, while mutation replies omit it."""
+    raw = None
+    if full is False:
+        state, raw = read_workflow_authority_with_bytes(state_path)
+    else:
+        state = load_state(state_path)
     budgets = state.get("budgets")
     validation_accounting = {
         "mode": "DECLARED_ONLY",
@@ -45,8 +52,13 @@ def status(state_path: Path, *, full: bool = False) -> dict[str, Any]:
             "nextAction": next_action(state),
             "validationAccounting": validation_accounting,
         }
+    summary = summarize_state(state_path, state)
+    if raw is not None:
+        identity = summary["identity"]
+        identity["canonicalJson"] = {"sha256": identity["sha256"], "bytes": len(canonical_bytes(state))}
+        identity["file"] = {"sha256": sha256_hex(raw), "bytes": len(raw)}
     return {
-        **summarize_state(state_path, state),
+        **summary,
         **deadlines,
         "nextAction": next_action(state),
         "validationAccounting": validation_accounting,
