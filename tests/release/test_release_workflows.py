@@ -108,6 +108,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertNotIn("--qualified-coverage", lint)
         self.assertIn(PACKAGING_SMOKE_MARKER, " ".join(_job_block(ci, "wheel-build-smoke").split()))
         self.assertIn("    name: macos-latest / smoke\n", _job_block(ci, "macos-smoke"))
+        self.assertIn(
+            "    runs-on: ${{ github.event_name == 'workflow_dispatch' && 'macos-latest' || 'macos-26-intel' }}\n",
+            _job_block(ci, "macos-smoke"),
+        )
         self.assertNotIn("continue-on-error", ci)
         self.assertNotIn(QUALIFICATION_SCRIPT, ci)
 
