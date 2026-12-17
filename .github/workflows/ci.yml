@@ -243,9 +243,9 @@ jobs:
           --python "$CELL_VENV_PYTHON" --evidence work/ci/packaging-smoke.json
 
   macos-smoke:
-    # Keep the required check name stable. Only PRs use Intel to avoid arm64 queue delays.
+    # Keep the required check name stable. Automatic runs use Intel. Manual runs keep macos-latest.
     name: macos-latest / smoke
-    runs-on: ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-latest' }}
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && 'macos-latest' || 'macos-26-intel' }}
     timeout-minutes: 20
     steps:
       - name: Set git line ending policy
