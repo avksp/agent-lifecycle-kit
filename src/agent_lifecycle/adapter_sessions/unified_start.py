@@ -954,7 +954,9 @@ def start_lifecycle(
         )
     adapter_id = arguments["adapter_id"]
     host_model_profile_path = arguments["host_model_profile_path"]
-    host_launch_profile_path = arguments["host_launch_profile_path"]
+    # Only an actual launch consumes the inferred path. Keep explicit CLI arguments for validation.
+    if launch:
+        host_launch_profile_path = arguments["host_launch_profile_path"]
     if stage_binding is not None:
         state_path, task_file, lock_path, descriptor_path = (
             arguments[key] for key in ("state_path", "task_file", "lock_path", "descriptor_path")

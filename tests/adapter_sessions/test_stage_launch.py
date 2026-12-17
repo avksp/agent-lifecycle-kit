@@ -19,7 +19,7 @@ from agent_lifecycle.model_routing.availability import build_probe_observation
 from agent_lifecycle.resources import builtin_profile_path
 
 
-def write_fixture(root: Path) -> tuple[dict, dict, dict]:
+def write_fixture(root: Path, *, adapter: str = "codex") -> tuple[dict, dict, dict]:
     local = root / ".alk/host-launch"
     local.mkdir(parents=True)
 
@@ -31,7 +31,7 @@ def write_fixture(root: Path) -> tuple[dict, dict, dict]:
     host = {
         "schemaVersion": "agent-lifecycle-host-model-profile.v1",
         "profileId": "local-host",
-        "host": "codex",
+        "host": adapter,
         "bindings": {
             "strong-reasoning": {
                 "providerModel": "private-model",
@@ -50,7 +50,7 @@ def write_fixture(root: Path) -> tuple[dict, dict, dict]:
     launch = {
         "schemaVersion": "agent-local-host-launch-profile.v1",
         "status": "LOCAL_OPT_IN",
-        "adapterId": "codex",
+        "adapterId": adapter,
         "executable": sys.executable,
         "argvTemplate": ["exec", "--sandbox", "read-only", "return a bounded result"],
         "versionProbeArgs": ["--version"],
@@ -77,11 +77,11 @@ def write_fixture(root: Path) -> tuple[dict, dict, dict]:
     receipt = build_qualification_receipt(
         profile=launch,
         profile_digest=canonical_digest(launch),
-        probe_receipt={"status": "PASS", "stdout": {"tail": "codex 0.167.0"}},
+        probe_receipt={"status": "PASS", "stdout": {"tail": f"{adapter} 0.167.0"}},
         executable_identity=identity,
     )
     entry = {
-        "adapterId": "codex",
+        "adapterId": adapter,
         "hostModelProfile": {**write("host.json", host), "modelClass": "strong-reasoning"},
         "launchProfile": write("launch.json", launch),
         "hostParameters": {"reasoningEffort": "high"},
@@ -96,7 +96,7 @@ def write_fixture(root: Path) -> tuple[dict, dict, dict]:
     profile = {
         "schemaVersion": "agent-project-workflow-profile.v1",
         "profileId": "test",
-        "defaultAdapter": "codex",
+        "defaultAdapter": adapter,
         "defaultMode": "implement",
         "defaultRisk": "auto",
         "policies": {"executionBindings": ".alk/host-launch/registry.json"},
