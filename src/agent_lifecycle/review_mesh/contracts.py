@@ -438,6 +438,8 @@ def cumulative_reviewer_budget(
     subject = assignment.get("subject", {})
     if subject.get("cumulativeUsageRequired") is not True and context is None:
         return None
+    if assignment.get("profileDigest") != profile.get("profileDigest"):
+        raise LifecycleError("review-session-usage-invalid", "Session assignment profile differs")
     if not isinstance(context, dict):
         raise LifecycleError("review-session-usage-required", "Qualified cumulative usage is required")
     binding = {

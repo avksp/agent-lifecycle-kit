@@ -171,48 +171,10 @@ def validate_cross_check_receipt(receipt: dict[str, Any], *, profile: dict[str, 
     blockers: list[dict[str, Any]] = []
     if not isinstance(receipt, dict):
         raise LifecycleError("invalid-cross-check-receipt", "cross-check receipt must be an object")
-    if receipt.get("schemaVersion") != CROSS_CHECK_RECEIPT_SCHEMA:
-        blockers.append({"code": "cross-check-receipt-schema-invalid"})
+    _check_receipt_profile(receipt, profile, blockers)
+    _check_receipt_independence(receipt, profile, blockers)
     status = receipt.get("status")
-    if status not in RECEIPT_STATUSES:
-        blockers.append({"code": "cross-check-receipt-status-invalid", "status": status})
-    if not isinstance(receipt.get("profileId"), str) or not receipt["profileId"]:
-        blockers.append({"code": "cross-check-receipt-profile-id-missing"})
-    _check_digest(receipt.get("profileDigest"), "cross-check-receipt-profile-digest-invalid", blockers)
-    if profile is not None:
-        profile_validation = validate_cross_check_profile(profile)
-        if profile_validation["status"] != "PASS":
-            blockers.append({"code": "cross-check-profile-invalid"})
-        if receipt.get("profileDigest") != profile.get("profileDigest"):
-            blockers.append({"code": "cross-check-profile-digest-mismatch"})
-        if receipt.get("profileId") != profile.get("profileId"):
-            blockers.append({"code": "cross-check-profile-id-mismatch"})
-        if receipt.get("liveCallsStarted") is True and profile.get("liveCallsAllowed") is not True:
-            blockers.append({"code": "cross-check-live-call-not-allowed"})
-    subject = receipt.get("subject")
-    if not isinstance(subject, dict) or not subject:
-        blockers.append({"code": "cross-check-subject-invalid"})
-        subject = {}
-    if receipt.get("blocking") is True and subject.get("blockingCrossCheckRequired") is not True:
-        blockers.append({"code": "cross-check-blocking-without-plan-opt-in"})
-    if receipt.get("advisory") is not (receipt.get("blocking") is not True):
-        blockers.append({"code": "cross-check-advisory-mismatch"})
-    reviewer = receipt.get("reviewer")
-    if not isinstance(reviewer, dict) or not reviewer:
-        blockers.append({"code": "cross-check-reviewer-invalid"})
-        reviewer = {}
     independence = receipt.get("independence")
-    _validate_independence_evidence(independence, blockers)
-    if (
-        isinstance(independence, dict)
-        and independence.get("required") is True
-        and independence.get("status") != "INDEPENDENT"
-    ):
-        blockers.append({"code": "cross-check-independence-not-proven"})
-    if profile is not None and isinstance(subject, dict) and isinstance(reviewer, dict):
-        expected_independence = _independence_evidence(subject, reviewer, profile.get("independencePolicy"))
-        if independence != expected_independence:
-            blockers.append({"code": "cross-check-independence-mismatch"})
     if not isinstance(receipt.get("findings", []), list) or not all(
         isinstance(item, dict) for item in receipt.get("findings", [])
     ):
@@ -246,6 +208,58 @@ def validate_cross_check_receipt(receipt: dict[str, Any], *, profile: dict[str, 
         "receiptDigest": receipt.get("receiptDigest"),
     }
     return {**body, "validationDigest": canonical_digest(body)}
+
+
+def _check_receipt_profile(
+    receipt: dict[str, Any], profile: dict[str, Any] | None, blockers: list[dict[str, Any]]
+) -> None:
+    if receipt.get("schemaVersion") != CROSS_CHECK_RECEIPT_SCHEMA:
+        blockers.append({"code": "cross-check-receipt-schema-invalid"})
+    status = receipt.get("status")
+    if status not in RECEIPT_STATUSES:
+        blockers.append({"code": "cross-check-receipt-status-invalid", "status": status})
+    if not isinstance(receipt.get("profileId"), str) or not receipt["profileId"]:
+        blockers.append({"code": "cross-check-receipt-profile-id-missing"})
+    _check_digest(receipt.get("profileDigest"), "cross-check-receipt-profile-digest-invalid", blockers)
+    if profile is not None:
+        profile_validation = validate_cross_check_profile(profile)
+        if profile_validation["status"] != "PASS":
+            blockers.append({"code": "cross-check-profile-invalid"})
+        if receipt.get("profileDigest") != profile.get("profileDigest"):
+            blockers.append({"code": "cross-check-profile-digest-mismatch"})
+        if receipt.get("profileId") != profile.get("profileId"):
+            blockers.append({"code": "cross-check-profile-id-mismatch"})
+        if receipt.get("liveCallsStarted") is True and profile.get("liveCallsAllowed") is not True:
+            blockers.append({"code": "cross-check-live-call-not-allowed"})
+
+
+def _check_receipt_independence(
+    receipt: dict[str, Any], profile: dict[str, Any] | None, blockers: list[dict[str, Any]]
+) -> None:
+    subject = receipt.get("subject")
+    if not isinstance(subject, dict) or not subject:
+        blockers.append({"code": "cross-check-subject-invalid"})
+        subject = {}
+    if receipt.get("blocking") is True and subject.get("blockingCrossCheckRequired") is not True:
+        blockers.append({"code": "cross-check-blocking-without-plan-opt-in"})
+    if receipt.get("advisory") is not (receipt.get("blocking") is not True):
+        blockers.append({"code": "cross-check-advisory-mismatch"})
+    reviewer = receipt.get("reviewer")
+    if not isinstance(reviewer, dict) or not reviewer:
+        blockers.append({"code": "cross-check-reviewer-invalid"})
+        reviewer = {}
+    independence = receipt.get("independence")
+    _validate_independence_evidence(independence, blockers)
+    if (
+        isinstance(independence, dict)
+        and independence.get("required") is True
+        and independence.get("status") != "INDEPENDENT"
+    ):
+        blockers.append({"code": "cross-check-independence-not-proven"})
+    if profile is not None and isinstance(subject, dict) and isinstance(reviewer, dict):
+        expected_independence = _independence_evidence(subject, reviewer, profile.get("independencePolicy"))
+        if independence != expected_independence:
+            blockers.append({"code": "cross-check-independence-mismatch"})
 
 
 def require_cross_check_profile_pass(validation: dict[str, Any]) -> dict[str, Any]:
