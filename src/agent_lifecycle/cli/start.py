@@ -26,14 +26,16 @@ def dispatch_start(args: argparse.Namespace, remainder: list[str]) -> dict[str, 
     if getattr(args, "preset", None):
         preset = load_project_preset(args.preset, project_root=project_root)
         project_profile = merge_preset_defaults(project_profile, preset, project_root=project_root)
-    if (project_profile is None or not project_profile.get("defaultAdapter")) and not args.adapter:
+    adapter_id = args.adapter if args.adapter and args.adapter.strip() else None
+    defaults = project_profile or {}
+    if not (adapter_id or defaults.get("defaultAdapter") or defaults.get("policies", {}).get("executionBindings")):
         raise LifecycleError(
             "start-adapter-required",
-            "--adapter is required when no project profile supplies a default adapter",
+            "Provide --adapter, a project default adapter or approved stage bindings",
             {"initCommand": "agent-lifecycle project profile init --out .alk/project-profile.json"},
         )
     payload = start_lifecycle(
-        adapter_id=args.adapter,
+        adapter_id=adapter_id,
         mode=args.mode,
         stage=getattr(args, "stage", None),
         binding_id=getattr(args, "binding", None),
