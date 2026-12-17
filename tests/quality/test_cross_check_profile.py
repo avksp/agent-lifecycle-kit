@@ -37,8 +37,10 @@ class CrossCheckProfileTests(unittest.TestCase):
                 validation = validate_cross_check_receipt(receipt, profile=profile)
                 self.assertEqual(validation["status"], "FAIL")
                 codes = {b["code"] for b in validation["blockers"]}
+                self.assertEqual(validation["warnings"][0]["field"], usage_field)
+                self.assertEqual(validation["warnings"][0]["excess"], 1)
                 self.assertIn("cross-check-budget-cap-profile-mismatch", codes)
-                self.assertIn("cross-check-budget-cap-exceeded", codes)
+                self.assertNotIn("cross-check-budget-cap-exceeded", codes)
 
     def test_default_profile_is_optional_advisory_and_budget_capped(self) -> None:
         profile = build_cross_check_profile()
@@ -85,7 +87,8 @@ class CrossCheckProfileTests(unittest.TestCase):
         self.assertEqual(receipt["status"], "FAIL")
         self.assertEqual(validation["status"], "FAIL")
         codes = {item["code"] for item in validation["blockers"]}
-        self.assertIn("cross-check-budget-cap-exceeded", codes)
+        self.assertNotIn("cross-check-budget-cap-exceeded", codes)
+        self.assertEqual({w["field"] for w in validation["warnings"]}, {"inputTokens", "invocations"})
         self.assertIn("cross-check-blocking-without-plan-opt-in", codes)
         with self.assertRaises(LifecycleError):
             require_cross_check_receipt_pass(validation)

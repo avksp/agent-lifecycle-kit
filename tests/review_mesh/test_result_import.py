@@ -1206,7 +1206,7 @@ class ReviewMeshResultImportTests(unittest.TestCase):
                         validation = validate_review_mesh_result(result, profile=profile)
                         self.assertIn("cross-check-live-call-not-allowed", {b["code"] for b in validation["blockers"]})
 
-    def test_import_unknown_resource_does_not_excuse_known_cap_overrun(self) -> None:
+    def test_import_unknown_resource_keeps_known_overrun_as_warning(self) -> None:
         profile, assignment = _profile_and_assignment()
         cap_fields = {
             "invocations": "maxInvocations",
@@ -1225,17 +1225,37 @@ class ReviewMeshResultImportTests(unittest.TestCase):
                 self.assertEqual(validation["status"], "FAIL")
                 self.assertEqual({b["code"] for b in validation["blockers"]}, {"review-mesh-result-usage-unavailable"})
                 raw["budgetUsage"][field] += 1
-                with self.assertRaises(LifecycleError):
-                    import_review_mesh_result(profile=profile, assignment=assignment, reviewer_output=raw)
-                overrun = build_review_mesh_result(
-                    profile=profile,
-                    assignment=assignment,
-                    budget_usage=raw["budgetUsage"],
-                    status="FAIL",
-                )
-                self.assertIn("cross-check-budget-cap-exceeded", {b["code"] for b in overrun["blockers"]})
+                overrun = import_review_mesh_result(profile=profile, assignment=assignment, reviewer_output=raw)
                 validation = validate_review_mesh_result(overrun, profile=profile)
-                self.assertIn("cross-check-budget-cap-exceeded", {b["code"] for b in validation["blockers"]})
+                self.assertEqual({b["code"] for b in validation["blockers"]}, {"review-mesh-result-usage-unavailable"})
+                self.assertEqual(overrun["warnings"], validation["warnings"])
+                self.assertEqual(overrun["warnings"][0]["field"], field)
+                self.assertEqual(overrun["warnings"][0]["excess"], 1)
+
+    def test_completed_review_keeps_verdict_and_usage_above_estimate(self) -> None:
+        profile, assignment = _profile_and_assignment()
+        for field in _raw_output()["budgetUsage"]:
+            limit = profile["budgetCap"]["max" + field[0].upper() + field[1:]]
+            for verdict in ("PASS", "FAIL"):
+                for actual in (limit, limit + 1, limit * 100):
+                    with self.subTest(field=field, verdict=verdict, actual=actual):
+                        raw = _raw_output()
+                        raw["status"] = verdict
+                        if verdict == "PASS":
+                            raw["findings"] = []
+                        raw["budgetUsage"][field] = actual
+                        result = import_review_mesh_result(profile=profile, assignment=assignment, reviewer_output=raw)
+                        check = validate_review_mesh_result(result, profile=profile)
+                        self.assertEqual(check["status"], "PASS")
+                        self.assertEqual(result["status"], verdict)
+                        self.assertEqual(result["budgetUsage"], raw["budgetUsage"])
+                        self.assertEqual(result["findings"], raw["findings"])
+                        self.assertEqual(result["blockers"], [])
+                        warnings = result.get("warnings", [])
+                        self.assertEqual(check.get("warnings", []), warnings)
+                        self.assertEqual(len(warnings), int(actual > limit))
+                        if warnings:
+                            self.assertEqual(warnings[0]["excess"], actual - limit)
 
     def test_import_redacts_nested_secret_keys_and_schema_metadata(self) -> None:
         profile, assignment = _profile_and_assignment()
@@ -1346,11 +1366,17 @@ class ReviewMeshResultImportTests(unittest.TestCase):
         self.assertIsNone(result["independentEvidence"])
         self.assertFalse(result["roundParticipation"]["eligible"])
         self.assertEqual(validate_review_mesh_result(result, profile=profile)["status"], "FAIL")
-        # A readable proof gap does not excuse an unrelated resource violation.
+        # An estimate overrun neither hides findings nor establishes independence.
         raw = _raw_output()
         raw["budgetUsage"]["inputTokens"] = profile["budgetCap"]["maxInputTokens"] + 1
-        with self.assertRaises(LifecycleError):
-            import_review_mesh_result(profile=profile, assignment=assignment, reviewer_output=raw)
+        over = import_review_mesh_result(profile=profile, assignment=assignment, reviewer_output=raw)
+        self.assertEqual(over["warnings"][0]["excess"], 1)
+        self.assertEqual(over["findings"], result["findings"])
+        self.assertEqual(over["independence"], result["independence"])
+        self.assertEqual(over["roundParticipation"], result["roundParticipation"])
+        check = validate_review_mesh_result(over, profile=profile)
+        self.assertEqual(check["status"], "FAIL")
+        self.assertNotIn("cross-check-budget-cap-exceeded", str(check["blockers"]))
 
     def test_import_lossless_findings_and_nested_bindings(self) -> None:
         profile, assignment = _profile_and_assignment()
