@@ -118,7 +118,7 @@ def build_cross_check_receipt(
     evidence_ids: list[str] | None = None,
     status: str | None = None,
 ) -> dict[str, Any]:
-    """Build an optional cross-check receipt with a hard resource cap."""
+    """Record a completed cross-check without changing its verdict for an estimate overrun."""
 
     profile_validation = validate_cross_check_profile(profile)
     usage = _budget_usage(budget_usage, code="invalid-cross-check-receipt")
@@ -127,22 +127,22 @@ def build_cross_check_receipt(
         if isinstance(profile, dict) and isinstance(profile.get("budgetCap"), dict)
         else {}
     )
-    cap_blockers = _budget_blockers(usage, cap)
+    blockers: list[dict[str, Any]] = []
     if live_calls_started and profile.get("liveCallsAllowed") is not True:
-        cap_blockers.append({"code": "cross-check-live-call-not-allowed"})
+        blockers.append({"code": "cross-check-live-call-not-allowed"})
     if blocking and subject.get("blockingCrossCheckRequired") is not True:
-        cap_blockers.append({"code": "cross-check-blocking-without-plan-opt-in"})
+        blockers.append({"code": "cross-check-blocking-without-plan-opt-in"})
     if profile_validation["status"] != "PASS":
-        cap_blockers.append({"code": "cross-check-profile-invalid"})
+        blockers.append({"code": "cross-check-profile-invalid"})
     independence = _independence_evidence(
         subject, reviewer, profile.get("independencePolicy") if isinstance(profile, dict) else None
     )
     if independence["required"] and independence["status"] != "INDEPENDENT":
-        cap_blockers.append({"code": "cross-check-independence-not-proven"})
+        blockers.append({"code": "cross-check-independence-not-proven"})
     body = {
         "schemaVersion": CROSS_CHECK_RECEIPT_SCHEMA,
         "status": _enum(
-            status or ("FAIL" if cap_blockers else "PASS"),
+            status or ("FAIL" if blockers else "PASS"),
             RECEIPT_STATUSES,
             label="status",
             code="invalid-cross-check-receipt",
@@ -161,7 +161,7 @@ def build_cross_check_receipt(
         "evidenceIds": _string_list(
             evidence_ids or [], label="evidenceIds", code="invalid-cross-check-receipt", allow_empty=True
         ),
-        "blockers": cap_blockers,
+        "blockers": blockers,
         "productionPromotionClaimed": False,
     }
     return {**body, "receiptDigest": canonical_digest(body)}
@@ -171,6 +171,48 @@ def validate_cross_check_receipt(receipt: dict[str, Any], *, profile: dict[str, 
     blockers: list[dict[str, Any]] = []
     if not isinstance(receipt, dict):
         raise LifecycleError("invalid-cross-check-receipt", "cross-check receipt must be an object")
+    _check_receipt_profile(receipt, profile, blockers)
+    _check_receipt_independence(receipt, profile, blockers)
+    status = receipt.get("status")
+    independence = receipt.get("independence")
+    if not isinstance(receipt.get("findings", []), list) or not all(
+        isinstance(item, dict) for item in receipt.get("findings", [])
+    ):
+        blockers.append({"code": "cross-check-findings-invalid"})
+    cap = receipt.get("budgetCap")
+    usage = receipt.get("budgetUsage")
+    _validate_resource_cap(cap, blockers)
+    _validate_budget_usage(usage, blockers)
+    estimate = profile.get("budgetCap") if profile is not None else cap
+    if isinstance(estimate, dict) and isinstance(cap, dict) and cap != estimate:
+        blockers.append({"code": "cross-check-budget-cap-profile-mismatch"})
+    warnings = review_budget_warnings(usage, estimate)
+    if not isinstance(receipt.get("liveCallsStarted"), bool):
+        blockers.append({"code": "cross-check-live-calls-started-invalid"})
+    _check_string_list(receipt.get("evidenceIds", []), "cross-check-evidence-ids-invalid", blockers, allow_empty=True)
+    _check_object_list(receipt.get("blockers", []), "cross-check-blockers-invalid", blockers)
+    if receipt.get("productionPromotionClaimed") is not False:
+        blockers.append({"code": "cross-check-production-claim"})
+    expected_digest = canonical_digest({key: value for key, value in receipt.items() if key != "receiptDigest"})
+    if receipt.get("receiptDigest") != expected_digest:
+        blockers.append({"code": "cross-check-receipt-digest-mismatch"})
+    body = {
+        "schemaVersion": CROSS_CHECK_RECEIPT_VALIDATION_SCHEMA,
+        "status": "PASS" if not blockers else "FAIL",
+        **({"warnings": warnings} if warnings else {}),
+        "receiptStatus": status if isinstance(status, str) else None,
+        "profileId": receipt.get("profileId") if isinstance(receipt.get("profileId"), str) else None,
+        "blocking": receipt.get("blocking") if isinstance(receipt.get("blocking"), bool) else None,
+        "independenceStatus": independence.get("status") if isinstance(independence, dict) else None,
+        "blockers": blockers,
+        "receiptDigest": receipt.get("receiptDigest"),
+    }
+    return {**body, "validationDigest": canonical_digest(body)}
+
+
+def _check_receipt_profile(
+    receipt: dict[str, Any], profile: dict[str, Any] | None, blockers: list[dict[str, Any]]
+) -> None:
     if receipt.get("schemaVersion") != CROSS_CHECK_RECEIPT_SCHEMA:
         blockers.append({"code": "cross-check-receipt-schema-invalid"})
     status = receipt.get("status")
@@ -189,6 +231,11 @@ def validate_cross_check_receipt(receipt: dict[str, Any], *, profile: dict[str, 
             blockers.append({"code": "cross-check-profile-id-mismatch"})
         if receipt.get("liveCallsStarted") is True and profile.get("liveCallsAllowed") is not True:
             blockers.append({"code": "cross-check-live-call-not-allowed"})
+
+
+def _check_receipt_independence(
+    receipt: dict[str, Any], profile: dict[str, Any] | None, blockers: list[dict[str, Any]]
+) -> None:
     subject = receipt.get("subject")
     if not isinstance(subject, dict) or not subject:
         blockers.append({"code": "cross-check-subject-invalid"})
@@ -213,41 +260,6 @@ def validate_cross_check_receipt(receipt: dict[str, Any], *, profile: dict[str, 
         expected_independence = _independence_evidence(subject, reviewer, profile.get("independencePolicy"))
         if independence != expected_independence:
             blockers.append({"code": "cross-check-independence-mismatch"})
-    if not isinstance(receipt.get("findings", []), list) or not all(
-        isinstance(item, dict) for item in receipt.get("findings", [])
-    ):
-        blockers.append({"code": "cross-check-findings-invalid"})
-    cap = receipt.get("budgetCap")
-    usage = receipt.get("budgetUsage")
-    _validate_resource_cap(cap, blockers)
-    _validate_budget_usage(usage, blockers)
-    if isinstance(cap, dict) and isinstance(usage, dict):
-        blockers.extend(_budget_blockers(usage, cap))
-        if profile is not None and isinstance(profile.get("budgetCap"), dict):
-            authoritative_cap = profile["budgetCap"]
-            if cap != authoritative_cap:
-                blockers.append({"code": "cross-check-budget-cap-profile-mismatch"})
-            blockers.extend(_budget_blockers(usage, authoritative_cap))
-    if not isinstance(receipt.get("liveCallsStarted"), bool):
-        blockers.append({"code": "cross-check-live-calls-started-invalid"})
-    _check_string_list(receipt.get("evidenceIds", []), "cross-check-evidence-ids-invalid", blockers, allow_empty=True)
-    _check_object_list(receipt.get("blockers", []), "cross-check-blockers-invalid", blockers)
-    if receipt.get("productionPromotionClaimed") is not False:
-        blockers.append({"code": "cross-check-production-claim"})
-    expected_digest = canonical_digest({key: value for key, value in receipt.items() if key != "receiptDigest"})
-    if receipt.get("receiptDigest") != expected_digest:
-        blockers.append({"code": "cross-check-receipt-digest-mismatch"})
-    body = {
-        "schemaVersion": CROSS_CHECK_RECEIPT_VALIDATION_SCHEMA,
-        "status": "PASS" if not blockers else "FAIL",
-        "receiptStatus": status if isinstance(status, str) else None,
-        "profileId": receipt.get("profileId") if isinstance(receipt.get("profileId"), str) else None,
-        "blocking": receipt.get("blocking") if isinstance(receipt.get("blocking"), bool) else None,
-        "independenceStatus": independence.get("status") if isinstance(independence, dict) else None,
-        "blockers": blockers,
-        "receiptDigest": receipt.get("receiptDigest"),
-    }
-    return {**body, "validationDigest": canonical_digest(body)}
 
 
 def require_cross_check_profile_pass(validation: dict[str, Any]) -> dict[str, Any]:
@@ -266,19 +278,25 @@ def require_cross_check_receipt_pass(validation: dict[str, Any]) -> dict[str, An
     return validation
 
 
-def _budget_blockers(usage: dict[str, Any], cap: dict[str, Any]) -> list[dict[str, Any]]:
-    blockers: list[dict[str, Any]] = []
-    cap_map = {
-        "invocations": cap.get("maxInvocations"),
-        "inputTokens": cap.get("maxInputTokens"),
-        "outputTokens": cap.get("maxOutputTokens"),
-        "wallSeconds": cap.get("maxWallSeconds"),
-    }
-    for key, value in usage.items():
-        limit = cap_map.get(key)
-        if isinstance(limit, int) and value > limit:
-            blockers.append({"code": "cross-check-budget-cap-exceeded", "field": key, "limit": limit, "actual": value})
-    return blockers
+def review_budget_warnings(usage: Any, cap: Any) -> list[dict[str, Any]]:
+    """Report known excess once per counter. Admission to future work is separate."""
+    if not isinstance(usage, dict) or not isinstance(cap, dict):
+        return []
+    warnings = []
+    for field in sorted(USAGE_KEYS):
+        actual = usage.get(field)
+        limit = cap.get("max" + field[0].upper() + field[1:])
+        if type(actual) is int and type(limit) is int and 0 <= limit < actual:
+            warnings.append(
+                {
+                    "code": "cross-check-budget-cap-exceeded",
+                    "field": field,
+                    "limit": limit,
+                    "actual": actual,
+                    "excess": actual - limit,
+                }
+            )
+    return warnings
 
 
 def _resource_cap(value: dict[str, int], *, code: str) -> dict[str, int]:

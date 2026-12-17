@@ -26,11 +26,9 @@ from agent_lifecycle.quality.cross_check import (
     USAGE_KEYS as USAGE_KEYS,
 )
 from agent_lifecycle.quality.cross_check import (
-    _budget_blockers as _budget_blockers,
-)
-from agent_lifecycle.quality.cross_check import (
     build_cross_check_profile,
     build_cross_check_receipt,
+    review_budget_warnings,
     validate_cross_check_profile,
     validate_cross_check_receipt,
 )
@@ -70,9 +68,6 @@ from agent_lifecycle.review_mesh.validation_helpers import (
 )
 from agent_lifecycle.review_mesh.validation_helpers import (
     _is_neutral_identity_field_mapping as _is_neutral_identity_field_mapping,
-)
-from agent_lifecycle.review_mesh.validation_helpers import (
-    _known_usage_budget_blockers as _known_usage_budget_blockers,
 )
 from agent_lifecycle.review_mesh.validation_helpers import (
     _live_call_policy_blockers as _live_call_policy_blockers,
@@ -374,7 +369,6 @@ def build_review_mesh_result(
         independence = {"status": "NOT_PROVEN"}
         cross_blockers = [
             {"code": "review-mesh-result-usage-unavailable"},
-            *_known_usage_budget_blockers(budget_usage, profile),
             *_live_call_policy_blockers(live_calls_started, profile),
         ]
     else:
@@ -418,6 +412,8 @@ def build_review_mesh_result(
         "blockers": [*cross_blockers, *independence_blockers],
         "productionPromotionClaimed": False,
     }
+    if warnings := review_budget_warnings(budget_usage, profile["budgetCap"]):
+        body["warnings"] = warnings
     if unavailable:
         body["budgetUsageStatus"] = "UNAVAILABLE"
         body["roundParticipation"] = {"eligible": False, "reasonCode": "budget-usage-unavailable"}
@@ -442,6 +438,8 @@ def cumulative_reviewer_budget(
     subject = assignment.get("subject", {})
     if subject.get("cumulativeUsageRequired") is not True and context is None:
         return None
+    if assignment.get("profileDigest") != profile.get("profileDigest"):
+        raise LifecycleError("review-session-usage-invalid", "Session assignment profile differs")
     if not isinstance(context, dict):
         raise LifecycleError("review-session-usage-required", "Qualified cumulative usage is required")
     binding = {
@@ -450,19 +448,13 @@ def cumulative_reviewer_budget(
         "subjectDigest": canonical_digest(subject),
         "assignmentDigest": assignment.get("assignmentDigest"),
     }
-    cap = profile["budgetCap"]
-    names = {
-        "maxInputTokens": "inputTokens",
-        "maxOutputTokens": "outputTokens",
-        "maxInvocations": "invocations",
-        "maxWallSeconds": "wallSeconds",
-    }
+    # Validate cumulative evidence and monotonic counters. The review estimate
+    # is applied to the observed totals once, when reporting the result.
     check = validate_cumulative_session_usage(
         context.get("receipt"),
         binding=binding,
         qualification=context.get("qualification"),
         previous=context.get("previous"),
-        limits={names[key]: value for key, value in cap.items() if key in names},
     )
     receipt = context.get("receipt", {})
     if check["status"] != "PASS" or any(usage.get(key) != receipt.get("usage", {}).get(key) for key in USAGE_KEYS):
@@ -547,8 +539,10 @@ def validate_review_mesh_result(
     expected_digest = canonical_digest({key: value for key, value in result.items() if key != "resultDigest"})
     if result.get("resultDigest") != expected_digest:
         blockers.append({"code": "review-mesh-result-digest-mismatch"})
+    warnings = review_budget_warnings(result.get("budgetUsage"), profile.get("budgetCap") if profile else None)
     body = {
         "schemaVersion": "agent-review-mesh-result-validation.v1",
+        **({"warnings": warnings} if warnings else {}),
         "status": "PASS" if not blockers else "FAIL",
         "resultId": result.get("resultId") if isinstance(result.get("resultId"), str) else None,
         "receiptStatus": result.get("status") if isinstance(result.get("status"), str) else None,
@@ -926,7 +920,6 @@ def _result_cross_validation(result: dict[str, Any], profile: dict[str, Any] | N
     _validate_budget_usage(result.get("budgetUsage"), blockers, prefix="review-mesh-result", allow_unknown=unavailable)
     if unavailable:
         blockers.append({"code": "review-mesh-result-usage-unavailable"})
-        blockers.extend(_known_usage_budget_blockers(result.get("budgetUsage"), profile))
         blockers.extend(_live_call_policy_blockers(result.get("liveCallsStarted"), profile))
         participation = result.get("roundParticipation")
         if not isinstance(participation, dict) or participation.get("eligible") is not False:
@@ -938,7 +931,9 @@ def _result_cross_validation(result: dict[str, Any], profile: dict[str, Any] | N
         cross_profile = profile.get("crossCheckProfile") if isinstance(profile, dict) else None
         cross_validation = validate_cross_check_receipt(cross_receipt, profile=cross_profile)
         if cross_validation["status"] != "PASS":
-            blockers.append({"code": "review-mesh-result-cross-check-invalid", "validation": cross_validation})
+            # The top-level result reports usage once, separately from refusal reasons.
+            reasons = {key: cross_validation[key] for key in ("status", "blockers", "receiptDigest")}
+            blockers.append({"code": "review-mesh-result-cross-check-invalid", "validation": reasons})
         if result.get("independence") != cross_receipt.get("independence"):
             blockers.append({"code": "review-mesh-result-independence-mismatch"})
         if result.get("budgetUsage") != cross_receipt.get("budgetUsage"):

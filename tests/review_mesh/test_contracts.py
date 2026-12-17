@@ -46,9 +46,17 @@ class ReviewerSessionBudgetTests(unittest.TestCase):
     def test_cumulative_invocations_overrun_is_not_hidden_by_a_single_result(self) -> None:
         profile, assignment, context = session_review_inputs(1)
         usage = {key: context["receipt"]["usage"][key] for key in ("invocations", "inputTokens", "outputTokens", "wallSeconds")}
-        with self.assertRaises(LifecycleError):
-            build_review_mesh_result(profile=profile, assignment=assignment, status="PASS",
-                                     budget_usage=usage, session_usage_context=context)
+        result = build_review_mesh_result(
+            profile=profile, assignment=assignment, status="PASS", budget_usage=usage, session_usage_context=context
+        )
+        validation = validate_review_mesh_result(
+            result, profile=profile, assignment=assignment, session_usage_context=context
+        )
+        self.assertEqual(validation["status"], "PASS")
+        self.assertEqual(result["warnings"], validation["warnings"])
+        self.assertEqual(len(result["warnings"]), 1)
+        self.assertEqual(result["warnings"][0]["field"], "invocations")
+        self.assertEqual(result["warnings"][0]["excess"], 1)
 
     def test_cumulative_budget_needs_separately_bound_source_and_assignment(self) -> None:
         profile, assignment, context = session_review_inputs()

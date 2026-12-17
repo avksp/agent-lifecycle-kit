@@ -12,7 +12,6 @@ from agent_lifecycle.quality.cross_check import (
     MONEY_KEYS,
     RESOURCE_CAP_KEYS,
     USAGE_KEYS,
-    _budget_blockers,
 )
 
 PROVIDER_MODEL_NAME_KEYS = {
@@ -95,16 +94,6 @@ def _validate_budget_usage(
             blockers.append({"code": f"{prefix}-budget-usage-unsupported", "field": key})
         elif not (allow_unknown and item is None) and (type(item) is not int or item < 0):
             blockers.append({"code": f"{prefix}-budget-usage-value-invalid", "field": key})
-
-
-def _known_usage_budget_blockers(usage: Any, profile: Any) -> list[dict[str, Any]]:
-    if not isinstance(usage, dict) or not isinstance(profile, dict):
-        return []
-    cap = profile.get("budgetCap")
-    if not isinstance(cap, dict):
-        return []
-    known = {key: value for key, value in usage.items() if key in USAGE_KEYS and type(value) is int and value >= 0}
-    return _budget_blockers(known, cap)
 
 
 def _live_call_policy_blockers(started: Any, profile: Any) -> list[dict[str, Any]]:

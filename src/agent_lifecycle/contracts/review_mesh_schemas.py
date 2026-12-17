@@ -232,6 +232,7 @@ REVIEW_MESH_SCHEMAS: dict[str, dict[str, Any]] = {
             "findings": {"type": "array", "items": {"type": "object"}},
             "budgetUsage": {"type": "object"},
             "budgetUsageStatus": {"enum": ["UNAVAILABLE"]},
+            "warnings": {"type": "array", "items": {"type": "object"}},
             "independence": {"type": "object"},
             "crossCheckReceipt": {"type": ["object", "null"]},
             "independentEvidence": {"type": ["object", "null"]},

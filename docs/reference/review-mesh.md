@@ -168,6 +168,13 @@ Review Mesh is fail-closed and provider-neutral:
 - independent by neutral `hostIdentityHash` and `modelIdentityHash` values;
 - concrete provider, model and account names are not portable identity fields.
 
+After an authorized review completes, ALK reports usage above an estimate in
+`warnings` with the field, limit, actual usage and excess. Use this information
+to plan future budgets. An overrun alone never changes the verdict, rejects
+the result, removes a vote or requests a retry. ALK still checks completeness,
+profile integrity, usage evidence and reviewer independence. A new call requires
+its own admission decision.
+
 The implementation reuses the existing optional cross-check semantics for
 budget caps and independence evidence. Review Mesh adds lifecycle-specific mode
 ids and receipts around those checks rather than creating a second review
