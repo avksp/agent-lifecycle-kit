@@ -7,7 +7,11 @@ from typing import Any
 from agent_lifecycle.contracts import LifecycleError, canonical_digest
 from agent_lifecycle.contracts.paths import is_under_repo_path, normalize_repo_path
 from agent_lifecycle.planning.completeness import require_plan_completeness_pass, validate_plan_completeness
-from agent_lifecycle.planning.manifest_contract import require_plan_artifact_paths, require_plan_manifest_contract
+from agent_lifecycle.planning.manifest_contract import (
+    require_plan_artifact_paths,
+    require_plan_manifest_contract,
+    require_plan_manifest_path_lists,
+)
 from agent_lifecycle.planning.prerequisites import prerequisite_dependencies
 
 
@@ -20,6 +24,7 @@ def validate_plan_manifest(
     if manifest.get("schemaVersion") == "agent-plan-manifest.v1":
         require_plan_manifest_contract(manifest)
     else:
+        require_plan_manifest_path_lists(manifest)
         require_plan_artifact_paths(manifest)
         prerequisite_dependencies(manifest)
     _require_package(manifest)

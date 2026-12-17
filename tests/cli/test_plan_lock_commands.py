@@ -15,6 +15,113 @@ except ImportError:
 
 
 class PlanLockCommandTests(unittest.TestCase):
+    def test_review_preflight_checks_plan_files_type_before_inventory(self) -> None:
+        from agent_lifecycle.cli.plan_lock_commands import prepare_freeze_candidate
+        from tests.cli.test_artifact_authoring_commands import _write_draft
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_draft(root)
+            prepared = prepare_freeze_candidate(
+                manifest_path="plan/plan.manifest.json", output_path="candidate/plan", repository_root=root
+            )
+            manifest_path = root / prepared["candidateManifest"]
+            manifest = json.loads(manifest_path.read_bytes())
+            manifest["planFiles"] = False
+            _write_json(manifest_path, manifest)
+            prep_path = root / prepared["artifact"]["path"]
+            originals = manifest_path.read_bytes(), prep_path.read_bytes()
+
+            code, payload = _run_cli(
+                [
+                    "plan",
+                    "review-preflight",
+                    "--repository-root",
+                    str(root),
+                    "--manifest",
+                    prepared["candidateManifest"],
+                    "--preparation",
+                    prepared["artifact"]["path"],
+                    "--packet",
+                    "packet.txt",
+                    "--request",
+                    "request.json",
+                    "--out",
+                    "preflight/receipt.json",
+                ]
+            )
+
+            self.assertEqual(code, 2, payload)
+            self.assertEqual(payload["code"], "plan-manifest-contract-failed")
+            [blocker] = payload["details"]["validation"]["blockers"]
+            self.assertEqual(
+                blocker["context"], {"field": "planFiles", "locus": "planFiles", "expected": "array", "actual": "boolean"}
+            )
+            self.assertFalse((root / "preflight").exists())
+            self.assertEqual((manifest_path.read_bytes(), prep_path.read_bytes()), originals)
+
+    def test_freeze_prepare_rejects_malformed_lists_before_reservation(self) -> None:
+        from tests.cli.test_artifact_authoring_commands import _write_draft
+
+        for field in ("readOnly", "forbiddenWrites", "planFiles"):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                manifest_path, manifest = _write_draft(root)
+                manifest[field] = False
+                _write_json(manifest_path, manifest)
+                before = {path: path.read_bytes() for path in manifest_path.parent.iterdir()}
+
+                code, payload = _run_cli(
+                    [
+                        "plan",
+                        "freeze-prepare",
+                        "--manifest",
+                        "plan/plan.manifest.json",
+                        "--out",
+                        "candidate/plan",
+                        "--repository-root",
+                        str(root),
+                    ]
+                )
+
+                self.assertEqual(code, 2, payload)
+                self.assertEqual(payload["code"], "plan-manifest-contract-failed")
+                [blocker] = payload["details"]["validation"]["blockers"]
+                self.assertEqual(
+                    blocker["context"], {"field": field, "locus": field, "expected": "array", "actual": "boolean"}
+                )
+                self.assertFalse((root / "candidate").exists())
+                self.assertEqual({path: path.read_bytes() for path in manifest_path.parent.iterdir()}, before)
+
+    def test_lock_create_checks_manifest_type_even_with_exact_strict_review(self) -> None:
+        from agent_lifecycle.contracts.reviewer_identity_schemas import REVIEWER_REQUIRED_LOCK
+
+        for read_only in (False, []):
+            with self.subTest(read_only=read_only), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                manifest_path, review_path = _write_strict_reviewed_package(root, read_only=read_only)
+                package = (root / manifest_path).parent
+                before = {path: path.read_bytes() for path in package.iterdir()}
+                code, payload = _run_lock_create(root, manifest_path, review_path)
+                after = {path: path.read_bytes() for path in package.iterdir()}
+
+                if read_only is False:
+                    self.assertEqual(code, 2, payload)
+                    self.assertEqual(payload["code"], "plan-manifest-contract-failed")
+                    [blocker] = payload["details"]["validation"]["blockers"]
+                    self.assertEqual(
+                        blocker["context"],
+                        {"field": "readOnly", "locus": "readOnly", "expected": "array", "actual": "boolean"},
+                    )
+                    self.assertEqual(blocker["correctiveAction"]["kind"], "CREATE_NEW_PLAN_REVISION")
+                else:
+                    self.assertEqual(code, 0, payload)
+                    self.assertEqual(payload["lockSchemaVersion"], REVIEWER_REQUIRED_LOCK)
+                    self.assertTrue(payload["filesystemVerified"])
+                    self.assertIn(_lock_path(root), after)
+                    del after[_lock_path(root)]
+                self.assertEqual(after, before)
+
     def test_plan_check_refuses_historical_tierless_input(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -360,6 +467,42 @@ def _write_reviewed_package(
         encoding="utf-8",
     )
     return manifest_rel, review_rel
+
+
+def _write_strict_reviewed_package(root: Path, *, read_only: list[str] | bool) -> tuple[str, str]:
+    from agent_lifecycle.contracts.reviewer_identity_schemas import reviewer_attestation_authority
+    from agent_lifecycle.review.provenance import reviewer_observed_at
+    from tests.review.test_reviewer_attestation_strict import REVIEWER, WORKER, attest, policy_for
+
+    manifest_path, review_path = _write_reviewed_package(root)
+    manifest = _read_json(root / manifest_path)
+    policy = policy_for("freeze", "final-audit")
+    source_revision = "a" * 40
+    manifest.update(
+        readOnly=read_only,
+        baseRevision={"sha": source_revision},
+        author={"id": WORKER[0], "runId": WORKER[1]},
+        reviewerAttestationPolicy=policy,
+        reviewerAttestationAuthority=reviewer_attestation_authority(policy),
+    )
+    digest = canonical_digest(manifest)
+    review = _read_json(root / review_path)
+    review.update(reviewedPlanHash=digest, reviewer=REVIEWER)
+    review = attest(
+        policy,
+        review,
+        phase="freeze",
+        lineage={
+            "packageId": manifest["package"]["id"],
+            "planRevision": manifest["planRevision"],
+            "planDigest": digest,
+            "sourceRevision": source_revision,
+        },
+        observed=reviewer_observed_at(),
+    )
+    _write_json(root / manifest_path, manifest)
+    _write_json(root / review_path, review)
+    return manifest_path, review_path
 
 
 if __name__ == "__main__":

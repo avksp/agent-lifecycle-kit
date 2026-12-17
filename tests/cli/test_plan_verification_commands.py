@@ -14,6 +14,60 @@ from tests.cli.helpers import _run_cli  # noqa: E402
 
 
 class CliPlanVerificationTests(unittest.TestCase):
+    def test_plan_verify_rejects_malformed_path_lists_with_exact_loci(self) -> None:
+        cases = (
+            ("readOnly", False, "boolean", False),
+            # A large number of bad members must still produce a single exact blocker.
+            ("readOnly", ["docs", *([None] * 2000)], "null", True),
+            ("forbiddenWrites", {}, "object", False),
+            ("forbiddenWrites", ["docs", []], "array", True),
+            ("planFiles", None, "null", False),
+            ("planFiles", ["plan/plan.manifest.json", 7], "integer", True),
+            ("workstreams[0].writes", "src", "string", False),
+            ("workstreams[0].writes", ["src", False], "boolean", True),
+            ("workstreams[0].readOnly", 3, "integer", False),
+            ("workstreams[0].readOnly", ["docs", {}], "object", True),
+            ("workstreams[0].forbiddenWrites", 2.5, "number", False),
+            ("workstreams[0].forbiddenWrites", ["docs", 2.5], "number", True),
+        )
+        for locus, value, actual, member in cases:
+            with self.subTest(locus=locus, actual=actual, member=member), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                manifest_path, lock_path, _ = _write_inputs(root)
+                manifest = json.loads(manifest_path.read_bytes())
+                scope, _, field = locus.rpartition(".")
+                (manifest["workstreams"][0] if scope else manifest)[field] = value
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                lock = json.loads(lock_path.read_bytes())
+                lock["manifestHash"] = canonical_digest(manifest)
+                lock_path.write_text(json.dumps(lock), encoding="utf-8")
+                before = {path: path.read_bytes() for path in manifest_path.parent.iterdir()}
+
+                code, payload = _run_cli(
+                    ["plan", "verify", "--manifest", str(manifest_path), "--repository-root", str(root)]
+                )
+
+                self.assertEqual(code, 2, payload)
+                self.assertEqual(payload["code"], "plan-verification-failed")
+                receipt = payload["details"]["verification"]
+                self.assertFalse(receipt["executedCommands"])
+                self.assertEqual(receipt["checks"]["lock"]["status"], "PASS")
+                [failure] = receipt["checks"]["manifest"]["blockers"]
+                self.assertEqual(failure["code"], "plan-manifest-contract-failed")
+                [blocker] = failure["context"]["validation"]["blockers"]
+                self.assertEqual(blocker["code"], "plan-manifest-path-list-type")
+                self.assertEqual(
+                    blocker["context"],
+                    {
+                        "field": field,
+                        "locus": f"{locus}[1]" if member else locus,
+                        "expected": "string" if member else "array",
+                        "actual": actual,
+                    },
+                )
+                self.assertEqual(blocker["correctiveAction"]["kind"], "CREATE_NEW_PLAN_REVISION")
+                self.assertEqual({path: path.read_bytes() for path in manifest_path.parent.iterdir()}, before)
+
     def test_plan_verify_writes_bounded_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

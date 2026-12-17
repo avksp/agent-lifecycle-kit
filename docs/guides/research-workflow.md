@@ -124,10 +124,10 @@ keep their existing behavior.
    and a finite research budget. Include a `NO_CHANGE` alternative. Outcomes
    `KEEP`, `SIMPLIFY` and `REPLACE` can proceed; `SPLIT` and `STOP` require a
    revised reviewed plan. The record has no lifecycle or review authority.
-4. Calculate bindings during draft authoring. Use canonical JSON with a final
-   newline for JSON files that pass through `freeze-prepare`: its existing
-   writer canonicalizes JSON. Hash only after final formatting. Store exactly
-   the bytes that you hash; the native guard has no normalization fallback.
+4. Calculate bindings during draft authoring. Use LF line endings for JSON
+   fixtures. `freeze-prepare` converts CRLF to LF and preserves the remaining
+   fixture bytes. Hash after final formatting and store the exact bytes you hash.
+   The native guard checks raw bytes.
 5. Prepare the candidate, obtain independent plan review, create the reviewed
    lock and adopt it through the normal lifecycle. Preparation rebases opt-in
    context references into the candidate inventory. Before start, ALK checks
