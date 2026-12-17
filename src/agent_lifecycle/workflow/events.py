@@ -94,7 +94,7 @@ def prepare_event(
         "operationId": operation_id,
         "eventType": event_type,
         "payload": payload,
-        "recordedAt": recorded_at or now_iso(),
+        "recordedAt": recorded_at or now_iso(timespec="microseconds"),
     }
 
 

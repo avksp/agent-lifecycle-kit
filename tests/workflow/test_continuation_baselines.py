@@ -260,10 +260,10 @@ def _apply_named_continuation(
 
 def _patched_workflow_clock() -> ExitStack:
     start = datetime(2026, 1, 1, 0, 0, 0, 999999, tzinfo=UTC)
-    values = iter((start + timedelta(microseconds=index)).isoformat().replace("+00:00", "Z") for index in range(64))
+    values = iter(start + timedelta(microseconds=index) for index in range(64))
 
-    def clock() -> str:
-        return next(values)
+    def clock(*, timespec: str = "seconds") -> str:
+        return next(values).isoformat(timespec=timespec).replace("+00:00", "Z")
 
     stack = ExitStack()
     for module in (

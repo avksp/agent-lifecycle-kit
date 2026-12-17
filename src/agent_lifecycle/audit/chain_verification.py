@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
+import re
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from itertools import islice
@@ -15,6 +16,7 @@ from agent_lifecycle.audit.proof_chain import validate_receipt_hash_chain
 from agent_lifecycle.contracts.authority_io import hold_authority_directory, open_authority_read
 from agent_lifecycle.contracts.canonical import canonical_bytes, canonical_digest, load_json_object
 from agent_lifecycle.contracts.chain_verification_schemas import ANCHOR, BUNDLE, REPORT, TRUST, validate_chain_input
+from agent_lifecycle.contracts.deadline_schemas import utc_microseconds
 from agent_lifecycle.contracts.errors import LifecycleError
 from agent_lifecycle.contracts.implementation_audit_validation import (
     require_implementation_audit_accepted,
@@ -58,6 +60,8 @@ _FINISH_EVENTS = ("final-audit-outcome-applied", "run-finalized")
 _TASK_EVENTS = ("task-started", "task-result-committed", "task-accepted")
 _SUPPORTED_EVENTS = set(_START_EVENTS + _FINISH_EVENTS + _TASK_EVENTS)
 _LINEAGE = ("runId", "packageId", "planRevision", "planDigest", "sourceRevision")
+_SECOND_REMAINDER = timedelta(microseconds=999_999)
+_LOSSY_RECEIPT_FRACTION = re.compile(r"[.,][0-9]{6}[0-9]*[1-9]|[+-]00(?::?00){0,2}[.,][0-9]*[1-9][0-9]*$")
 
 
 class _Incomplete(LifecycleError):
@@ -176,7 +180,7 @@ def verify_chain(
         checks.append({"check": phase, "status": "VERIFIED"})
 
         phase = "state-journal"
-        state, events = _verify_native_state(snapshot, bundle, anchor, manifest, lock)
+        state, events, final_prior = _verify_native_state(snapshot, bundle, anchor, manifest, lock)
         checks.append({"check": phase, "status": "VERIFIED"})
 
         phase = "reviewer-signatures"
@@ -184,7 +188,7 @@ def verify_chain(
         checks.append({"check": phase, "status": "VERIFIED"})
 
         phase = "operator-signatures"
-        applicable = _verify_operator_receipts(snapshot, bundle, manifest, lock, state, events)
+        applicable = _verify_operator_receipts(snapshot, bundle, manifest, lock, state, events, final_prior)
         if applicable:
             checks.append({"check": phase, "status": "VERIFIED"})
         else:
@@ -313,7 +317,7 @@ def _verify_lock(
 
 def _verify_native_state(
     evidence: _Snapshot, bundle: dict[str, Any], anchor: dict[str, Any], manifest: dict[str, Any], lock: dict[str, Any]
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+) -> tuple[dict[str, Any], list[dict[str, Any]], datetime]:
     raw = evidence.read(bundle["state"])
     _ensure(_digest(raw) == anchor["stateSha256"], "chain-anchor-state-mismatch")
     body = load_json_object(raw, label="anchored state")
@@ -353,8 +357,8 @@ def _verify_native_state(
     adopted = _object(events[0]["payload"].get("frozenPlanAuthority"), "chain-plan-authority-missing")
     _ensure(adopted.get("manifest") == manifest and adopted.get("lock") == lock, "chain-plan-authority-mismatch")
     _verify_admission_window(lock, latest=events[0]["recordedAt"])
-    _verify_authorization_receipts(evidence, state, events)
-    return state, events
+    final_prior = _verify_authorization_receipts(evidence, state, events)
+    return state, events, final_prior
 
 
 def _events(raw: bytes, state: dict[str, Any]) -> list[dict[str, Any]]:
@@ -697,11 +701,26 @@ def _verify_outcome_event(
     )
 
 
+def _journal_time(value: Any) -> tuple[datetime, datetime]:
+    """Return inclusive bounds for an exact or legacy journal observation."""
+    try:
+        if isinstance(value, str) and "." in value:
+            exact = utc_microseconds(value)
+            return exact, exact
+        start = parse_reviewer_utc(value)
+    except LifecycleError as exc:
+        raise LifecycleError("chain-journal-timestamp-invalid", "Expected a UTC journal timestamp") from exc
+    return start, start + _SECOND_REMAINDER
+
+
 def _verify_admission_window(receipt: dict[str, Any], *, latest: str, earliest: str | None = None) -> dict[str, Any]:
     admission = _object(receipt.get("reviewerAdmission"), "chain-reviewer-admission-missing")
     observed = parse_reviewer_utc(admission.get("observedAt"))
+    latest_start, _ = _journal_time(latest)
+    # Native reviewer admission truncates its observation to seconds. Its
+    # second may overlap an exact journal window even if it starts earlier.
     _ensure(
-        observed <= parse_reviewer_utc(latest) and (earliest is None or parse_reviewer_utc(earliest) <= observed),
+        observed <= latest_start and (earliest is None or _journal_time(earliest)[0] <= observed + _SECOND_REMAINDER),
         "chain-reviewer-admission-outside-journal-window",
     )
     return admission
@@ -818,17 +837,45 @@ def _require_absent_profile_data(value: dict[str, Any], keys: tuple[str, ...]) -
         raise _Incomplete("chain-additional-admission-unsupported", "The selected history needs extra receipt checks")
 
 
-def _verify_authorization_receipts(evidence: _Snapshot, state: dict[str, Any], events: list[dict[str, Any]]) -> None:
+def _require_receipt_time_precision(*timestamps: str) -> None:
+    # The receipt parser discards submicroseconds and offsets smaller than a
+    # second. A truncated receipt time cannot establish an exact boundary.
+    if any(_LOSSY_RECEIPT_FRACTION.search(timestamp.replace("Z", "+00:00")) for timestamp in timestamps):
+        raise _Incomplete("chain-authorization-receipt-time-precision", "Archived receipt time loses precision")
+
+
+def _verify_authorization_receipts(
+    evidence: _Snapshot, state: dict[str, Any], events: list[dict[str, Any]]
+) -> datetime:
     row = events[1]
     payload = _object(row.get("payload"), "chain-authorization-event-missing")
     _, receipt = evidence.identity(payload.get("authorizationReceipt"))
     before = {**state, "stateRevision": row["stateRevision"] - 1}
-    now = parse_reviewer_utc(row["recordedAt"])
-    _ensure(parse_reviewer_utc(events[0]["recordedAt"]) <= now, "chain-execution-time-order")
-    validation = validate_workflow_authorization_receipt(receipt, state=before, now=now)
+    now, latest = _journal_time(row["recordedAt"])
+    prior, _ = _journal_time(events[0]["recordedAt"])
+    earliest = max(prior, now)
+    _ensure(earliest <= latest, "chain-execution-time-order")
+    try:
+        validation = validate_workflow_authorization_receipt(receipt, state=before, now=earliest)
+    except OverflowError as exc:
+        raise LifecycleError("invalid-authorization-receipt", "Authorization timestamp is outside UTC range") from exc
+    except LifecycleError as exc:
+        # These comparisons run after receipt integrity and timestamp parsing.
+        if exc.code == "authorization-expired":
+            _require_receipt_time_precision(receipt["expiresAt"])
+        elif (
+            exc.code == "invalid-authorization-receipt" and exc.message == "authorization expiry must be after issuance"
+        ):
+            _require_receipt_time_precision(receipt["issuedAt"], receipt["expiresAt"])
+        raise
+    _require_receipt_time_precision(receipt["issuedAt"], receipt["expiresAt"])
     issued = datetime.fromisoformat(receipt["issuedAt"].replace("Z", "+00:00")).astimezone(UTC)
-    _ensure(issued.replace(microsecond=0) <= now, "chain-authorization-issued-after-grant")
-    _verify_execution_window(events[2:], authorized_at=now, expires_at=validation["expiresAt"])
+    # A legacy grant records only the second. Its receipt could have been
+    # issued any time through that second, while a precise grant has one cutoff.
+    _ensure(issued <= latest, "chain-authorization-issued-after-grant")
+    final_prior = _verify_execution_window(
+        events[2:], authorized_at=earliest, issued_at=issued, expires_at=validation["expiresAt"]
+    )
     terminal = state["authorization"]
     _ensure(
         terminal.get("authorizationReceipt") == payload.get("authorizationReceipt")
@@ -837,23 +884,33 @@ def _verify_authorization_receipts(evidence: _Snapshot, state: dict[str, Any], e
         and terminal.get("expiresAt") == validation["expiresAt"],
         "chain-authorization-terminal-mismatch",
     )
+    return final_prior
 
 
-def _verify_execution_window(events: list[dict[str, Any]], *, authorized_at: datetime, expires_at: str) -> None:
+def _verify_execution_window(
+    events: list[dict[str, Any]], *, authorized_at: datetime, issued_at: datetime, expires_at: str
+) -> datetime:
+    """Verify execution chronology and return the journal lower bound before the last event."""
     payload = _object(events[0].get("payload"), "chain-journal-payload-invalid")
     _ensure(
         payload.get("previousPhase") == "READY" and payload.get("phase") == "RUNNING",
         "chain-execution-start-transition",
     )
     deadline = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
-    previous = authorized_at
+    previous = journal_earliest = authorized_at
     for event in events:
-        current = parse_reviewer_utc(event["recordedAt"])
-        _ensure(previous <= current, "chain-execution-time-order")
-        _ensure(current < deadline, "authorization-expired")
-        if current + timedelta(microseconds=999_999) >= deadline:
+        current, latest = _journal_time(event["recordedAt"])
+        # A legacy second can overlap a prior exact instant, but it cannot
+        # move the earliest possible time of subsequent events backwards.
+        previous, journal_earliest = journal_earliest, max(journal_earliest, current)
+        # Issuance constrains execution chronology. Native signature admission
+        # does not check issuance and its time is bounded by the journal alone.
+        earliest = max(journal_earliest, issued_at)
+        _ensure(earliest <= latest, "chain-execution-time-order")
+        _ensure(earliest < deadline, "authorization-expired")
+        if latest >= deadline:
             raise _Incomplete("chain-authorization-time-precision", "Archived event time straddles the grant expiry")
-        previous = current
+    return previous
 
 
 def _verify_operator_receipts(
@@ -863,6 +920,7 @@ def _verify_operator_receipts(
     lock: dict[str, Any],
     state: dict[str, Any],
     events: list[dict[str, Any]],
+    final_prior: datetime,
 ) -> bool:
     policy = require_operator_authority(manifest)
     if policy is None:
@@ -870,12 +928,17 @@ def _verify_operator_receipts(
     if policy["mode"] != "required":
         raise _Incomplete("chain-advisory-operator-not-checked", "Advisory signatures do not bind native admission")
     signature = (Path(bundle["lock"]).parent / FREEZE_SIGNATURE_NAME).as_posix()
+    freeze_observed = parse_reviewer_utc(lock["reviewerAdmission"]["observedAt"])
+    adoption_start, adoption_end = _journal_time(events[0]["recordedAt"])
+    # Freeze verifies the operator after reviewer admission and before plan
+    # adoption. Whole-second histories retain the original reviewer window.
+    freeze_end = adoption_end if adoption_start == adoption_end else freeze_observed + _SECOND_REMAINDER
     _signature(
         evidence,
         signature,
         policy,
         expected_operator_decision(manifest, "freeze"),
-        lock["reviewerAdmission"]["observedAt"],
+        (freeze_observed, freeze_end),
         lock.get("operatorSignature"),
     )
     event = events[1]
@@ -892,7 +955,7 @@ def _verify_operator_receipts(
         subject_path + ".operator-signature.json",
         policy,
         expected,
-        event["recordedAt"],
+        _operator_event_observation(event["recordedAt"], adoption_start),
         payload.get("operatorSignature"),
     )
     terminal = events[-1]
@@ -905,10 +968,18 @@ def _verify_operator_receipts(
         final_path + ".operator-signature.json",
         policy,
         expected,
-        terminal["recordedAt"],
+        _operator_event_observation(terminal["recordedAt"], final_prior),
         proof.get("operatorSignature"),
     )
     return True
+
+
+def _operator_event_observation(recorded_at: str, prior: datetime) -> tuple[datetime, datetime]:
+    start, end = _journal_time(recorded_at)
+    # Native signature verification happens after the prior transition and
+    # before the journal clock is sampled. The receipt omits that observation.
+    # Legacy rows retain the verifier's original recorded-second window.
+    return (prior if start == end else start), end
 
 
 def _signature(
@@ -916,7 +987,7 @@ def _signature(
     path: str,
     policy: dict[str, Any],
     expected: dict[str, Any],
-    observed_at: str,
+    observation: tuple[datetime, datetime],
     admitted: Any,
 ) -> None:
     raw = evidence.read(path)
@@ -925,16 +996,19 @@ def _signature(
         valid_from, expires = operator_interval(validate_operator_envelope(envelope)["payload"])
     except LifecycleError as exc:
         raise LifecycleError("chain-operator-signature-mismatch", "Operator envelope is invalid") from exc
-    probe, whole_second = _operator_observation_sample(parse_reviewer_utc(observed_at), valid_from, expires)
-    result = verify_operator_envelope(policy, envelope, expected, observed_at=probe.strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
+    probe, covered = _operator_observation_sample(observation, valid_from, expires)
+    observed_at = probe.isoformat(timespec="microseconds").replace("+00:00", "Z")
+    result = verify_operator_envelope(policy, envelope, expected, observed_at=observed_at)
     result["artifact"] = {"path": path, "bytes": len(raw), "sha256": _digest(raw)}
     _ensure(result["signatureVerified"] is True and result == admitted, "chain-operator-signature-mismatch")
-    if not whole_second:
+    if not covered:
         raise _Incomplete("chain-operator-time-precision", "Archived time does not establish exact key validity")
 
 
-def _operator_observation_sample(start: datetime, valid_from: datetime, expires: datetime) -> tuple[datetime, bool]:
-    end = start + timedelta(microseconds=999_999)
+def _operator_observation_sample(
+    observation: tuple[datetime, datetime], valid_from: datetime, expires: datetime
+) -> tuple[datetime, bool]:
+    start, end = observation
     sample = max(start, valid_from)
     _ensure(sample <= end and sample < expires, "chain-operator-signature-mismatch")
     return sample, valid_from <= start and end < expires

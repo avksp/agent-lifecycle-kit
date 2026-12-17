@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -18,6 +19,7 @@ from agent_lifecycle.compiler.task_packets import compile_task_packets
 from agent_lifecycle.contracts.canonical import canonical_digest
 from agent_lifecycle.contracts.chain_verification_schemas import ANCHOR, BUNDLE, TRUST
 from agent_lifecycle.contracts.errors import LifecycleError
+from agent_lifecycle.contracts.operator_signature import expected_operator_decision, verify_operator_envelope
 from agent_lifecycle.contracts.operator_signature_schemas import operator_authority_marker
 from agent_lifecycle.contracts.proof_validation import build_receipt_hash_chain
 from agent_lifecycle.contracts.reviewer_identity_schemas import reviewer_attestation_authority
@@ -28,10 +30,12 @@ from agent_lifecycle.workflow.finalization import apply_final_audit_outcome, fin
 from agent_lifecycle.workflow.initialization import initialize_workflow_state
 from agent_lifecycle.workflow.plan_adoption import adopt_plan, start_execution
 from agent_lifecycle.workflow.reviewer_gate import reviewer_decision_lineage
+from agent_lifecycle.workflow.state import now_iso
 from agent_lifecycle.workflow.task_start import start_task
 from agent_lifecycle.workflow.task_transitions import accept_task, commit_task_result
 from tests.contracts.test_operator_signature import envelope, inventory
 from tests.contracts.test_operator_signature import policy as operator_policy
+from tests.contracts.test_operator_signature import state as operator_state
 from tests.review.test_reviewer_attestation_strict import REVIEWER, WORKER, attest, policy_for
 from tests.workflow.helpers import _final_audit, _fresh_result, _review
 from tests.workflow.test_operator_signature_gates import write
@@ -43,7 +47,13 @@ class AnchoredRunFixture:
     """Synthetic selected public roots, native final decisions, no external custody claim."""
 
     def __init__(
-        self, root: Path, *, operator_required: bool, task_bearing: bool = False, operator_advisory: bool = False
+        self,
+        root: Path,
+        *,
+        operator_required: bool,
+        task_bearing: bool = False,
+        operator_advisory: bool = False,
+        precise_journal: bool = False,
     ) -> None:
         self.repo = root / "evidence"
         self.trust = root / "verifier" / "trust.json"
@@ -61,9 +71,14 @@ class AnchoredRunFixture:
         self.base = self._prepare_git()
         self.manifest_path = self.repo / self.bundle["manifest"]
         manifest = self._freeze(operator_required, operator_advisory, task_bearing)
-        self._start(operator_required)
-        self._complete_task(task_bearing)
-        self._finish(operator_required, task_bearing)
+        # The shared legacy fixtures also exercise partial-second signature windows.
+        journal_clock = (
+            nullcontext() if precise_journal else patch("agent_lifecycle.workflow.state.now_iso", lambda **_: now_iso())
+        )
+        with journal_clock:
+            self._start(operator_required, precise_journal)
+            self._complete_task(task_bearing)
+            self._finish(operator_required, task_bearing)
         self.value = self.read(self.bundle["state"])
         write(self.repo / self.bundle_name, self.bundle)
         operator = manifest.get("operatorSignaturePolicy")
@@ -164,7 +179,7 @@ class AnchoredRunFixture:
         compile_task_packets(self.manifest_path, repository_root=self.repo, write=True)
         return manifest
 
-    def _start(self, operator_required: bool) -> None:
+    def _start(self, operator_required: bool, fractional_grant: bool) -> None:
         initialize_workflow_state(self.state_path, run_id="run", package_id="strict-archive")
         adopt_plan(
             self.state_path,
@@ -176,7 +191,9 @@ class AnchoredRunFixture:
             start_mode="approval-required",
         )
         current = self.read("state.json")
-        issued = datetime.now(UTC).replace(microsecond=0)
+        observed = datetime.now(UTC)
+        observed = observed.replace(microsecond=max(2, observed.microsecond))
+        issued = observed - timedelta(microseconds=1) if fractional_grant else observed.replace(microsecond=0)
         receipt = {
             **{key: current[key] for key in (*LINEAGE, "stateRevision")},
             "schemaVersion": "agent-workflow-authorization-receipt.v1",
@@ -195,7 +212,20 @@ class AnchoredRunFixture:
                 self.repo / (path + ".operator-signature.json"),
                 envelope(current, "authorize", operation_id="grant", subject=receipt),
             )
-        authorize_execution(self.state_path, receipt_path=path, **self._operation("grant"))
+        if fractional_grant:
+
+            class GrantClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return observed.astimezone(tz)
+
+            with (
+                patch("agent_lifecycle.contracts.workflow_authorization_schemas.datetime", GrantClock),
+                patch("agent_lifecycle.workflow.state.datetime", GrantClock),
+            ):
+                authorize_execution(self.state_path, receipt_path=path, **self._operation("grant"))
+        else:
+            authorize_execution(self.state_path, receipt_path=path, **self._operation("grant"))
         start_execution(self.state_path, **self._operation("run-start"))
         start_task(self.state_path, task_id="WS-01", **self._operation("task-start"))
 
@@ -399,12 +429,39 @@ class ChainVerificationTests(TestCase):
                 check(receipt, earliest=first, latest=last)
             self.assertEqual(caught.exception.code, "chain-reviewer-admission-outside-journal-window")
 
+    def test_fractional_journal_window_uses_reviewer_observation_second(self):
+        check = chain_verification._verify_admission_window
+        first = "2026-01-01T12:00:00.900000Z"
+        last = "2026-01-01T12:00:01.100000Z"
+        for observed, code in (
+            ("2026-01-01T12:00:00Z", None),
+            ("2026-01-01T12:00:01Z", None),
+            ("2026-01-01T11:59:59Z", "chain-reviewer-admission-outside-journal-window"),
+            ("2026-01-01T12:00:02Z", "chain-reviewer-admission-outside-journal-window"),
+            (first, "reviewer-provenance-shape-invalid"),
+        ):
+            admission = {"observedAt": observed}
+            receipt = {"reviewerAdmission": admission}
+            with self.subTest(observed=observed):
+                if code is None:
+                    self.assertEqual(check(receipt, earliest=first, latest=last), admission)
+                else:
+                    with self.assertRaises(LifecycleError) as caught:
+                        check(receipt, earliest=first, latest=last)
+                    self.assertEqual(caught.exception.code, code)
+
+    def test_journal_timestamp_rejects_noncanonical_values(self):
+        for value in (None, "2026-01-01T12:00:00.0000000Z", "2026-01-01T12:00:00.000000+00:00", "2026-02-30T12:00:00Z"):
+            with self.subTest(value=value), self.assertRaises(LifecycleError) as caught:
+                chain_verification._journal_time(value)
+            self.assertEqual(caught.exception.code, "chain-journal-timestamp-invalid")
+
     def test_journal_payload_must_be_an_object(self):
         with self.assertRaises(LifecycleError) as caught:
             chain_verification._verify_checkpoint_scope({"payload": None})
         self.assertEqual(caught.exception.code, "chain-journal-payload-invalid")
 
-    def test_archived_authorization_accepts_issuance_at_journal_second_precision(self):
+    def test_archived_authorization_uses_journal_precision_for_issuance_and_adoption(self):
         instant = "2026-01-01T12:00:00Z"
         identity = {"path": "grant.json"}
         state = {
@@ -438,54 +495,224 @@ class ChainVerificationTests(TestCase):
         check = chain_verification._verify_authorization_receipts
         with TemporaryDirectory() as temp:
             snapshot = chain_verification._Snapshot(Path(temp))
-            for issued in ("2026-01-01T11:59:59Z", instant, "2026-01-01T13:00:00.900000+01:00"):
+            before_grant = "2026-01-01T12:00:00.899999Z"
+            exact_grant = "2026-01-01T12:00:00.900000Z"
+            after_grant = "2026-01-01T12:00:00.900001Z"
+            future_code = "chain-authorization-issued-after-grant"
+            time_order = "chain-execution-time-order"
+            receipt_precision = "chain-authorization-receipt-time-precision"
+            exact_second = "2026-01-01T12:00:00.000000Z"
+            for adopted, grant, started, issued, code in (
+                (instant, instant, instant, "2026-01-01T11:59:59Z", None),
+                (instant, instant, instant, instant, None),
+                (instant, instant, instant, "2026-01-01T13:00:00.900000+01:00", None),
+                (instant, instant, instant, "2026-01-01T12:00:01Z", future_code),
+                (before_grant, exact_grant, exact_grant, before_grant, None),
+                (exact_grant, exact_grant, exact_grant, exact_grant, None),
+                (exact_grant, exact_grant, exact_grant, "2026-01-01T12:00:00.9000000Z", None),
+                (before_grant, exact_grant, exact_grant, after_grant, future_code),
+                (before_grant, exact_grant, exact_grant, "2026-01-01T12:00:00.9000001Z", receipt_precision),
+                (before_grant, exact_grant, exact_grant, "2026-01-01T12:00:00,9000001Z", receipt_precision),
+                (before_grant, exact_grant, exact_grant, "2026-01-01T12:00:00.9-00:00:00.1", receipt_precision),
+                (before_grant, exact_grant, exact_grant, "2026-01-01T12:00:00.9-00:00:00.100000", receipt_precision),
+                (before_grant, exact_grant, exact_grant, "2026-01-01T12:00:00.9Z:00.100000", receipt_precision),
+                (after_grant, exact_grant, exact_grant, before_grant, time_order),
+                (exact_grant, exact_second, exact_second, instant, time_order),
+                (instant, exact_second, exact_grant, before_grant, future_code),
+                (instant, instant, before_grant, exact_grant, time_order),
+                (exact_grant, instant, after_grant, exact_grant, None),
+            ):
+                events[0]["recordedAt"] = adopted
+                events[1]["recordedAt"] = grant
+                events[2]["recordedAt"] = started
                 body = {**receipt, "issuedAt": issued}
                 body["receiptDigest"] = canonical_digest(body)
-                with self.subTest(issued=issued), patch.object(snapshot, "identity", return_value=("grant.json", body)):
+                with (
+                    self.subTest(adopted=adopted, grant=grant, started=started, issued=issued),
+                    patch.object(snapshot, "identity", return_value=("grant.json", body)),
+                ):
+                    if code is None:
+                        check(snapshot, state, events)
+                    else:
+                        error_type = chain_verification._Incomplete if code == receipt_precision else LifecycleError
+                        with self.assertRaises(error_type) as caught:
+                            check(snapshot, state, events)
+                        self.assertEqual(caught.exception.code, code)
+            events[0]["recordedAt"] = instant
+            events[1]["recordedAt"] = events[2]["recordedAt"] = exact_grant
+            for issued, expires in (
+                (instant, "2026-01-01T12:00:03.0000001Z"),
+                (instant, "2026-01-01T12:00:03+00:00:00.100000"),
+                (instant, "2026-01-01T12:00:03Z:00.100000"),
+                (instant, "2026-01-01T12:00:00.9000001Z"),
+                (exact_grant, "2026-01-01T12:00:00.9000001Z"),
+            ):
+                body = {**receipt, "issuedAt": issued, "expiresAt": expires}
+                body["receiptDigest"] = canonical_digest(body)
+                with (
+                    self.subTest(issued=issued, expires=expires),
+                    patch.object(snapshot, "identity", return_value=("grant.json", body)),
+                    self.assertRaises(chain_verification._Incomplete) as caught,
+                ):
                     check(snapshot, state, events)
-            body = {**receipt, "issuedAt": "2026-01-01T12:00:01Z"}
-            body["receiptDigest"] = canonical_digest(body)
-            with patch.object(snapshot, "identity", return_value=("grant.json", body)):
-                with self.assertRaises(LifecycleError) as caught:
+                self.assertEqual(caught.exception.code, receipt_precision)
+            for issued, expires, code in (
+                ("2026-01-01T11:59:59.0000001Z", instant, "authorization-expired"),
+                ("0001-01-01T00:00:00.000000+01:00", receipt["expiresAt"], "invalid-authorization-receipt"),
+                (instant, "9999-12-31T23:59:59.999999-01:00", "invalid-authorization-receipt"),
+            ):
+                body = {**receipt, "issuedAt": issued, "expiresAt": expires}
+                body["receiptDigest"] = canonical_digest(body)
+                with (
+                    self.subTest(issued=issued, expires=expires),
+                    patch.object(snapshot, "identity", return_value=("grant.json", body)),
+                    self.assertRaises(LifecycleError) as caught,
+                ):
                     check(snapshot, state, events)
-            self.assertEqual(caught.exception.code, "chain-authorization-issued-after-grant")
+                self.assertEqual(caught.exception.code, code)
             self.assertEqual(list(Path(temp).iterdir()), [])
 
     def test_execution_window_requires_live_grant(self):
         start = datetime(2026, 1, 1, 12, tzinfo=UTC)
         event = {"recordedAt": "2026-01-01T12:00:00Z", "payload": {"previousPhase": "READY", "phase": "RUNNING"}}
         check = chain_verification._verify_execution_window
-        check([event], authorized_at=start, expires_at="2026-01-01T12:00:01Z")
+        check([event], authorized_at=start, issued_at=start, expires_at="2026-01-01T12:00:01Z")
         with self.assertRaises(LifecycleError) as caught:
-            check([event], authorized_at=start, expires_at="2026-01-01T12:00:00Z")
+            check([event], authorized_at=start, issued_at=start, expires_at="2026-01-01T12:00:00Z")
         self.assertEqual(caught.exception.code, "authorization-expired")
         with self.assertRaises(LifecycleError) as later:
             check(
-                [event, {"recordedAt": "2026-01-01T12:00:01Z"}], authorized_at=start, expires_at="2026-01-01T12:00:01Z"
+                [event, {"recordedAt": "2026-01-01T12:00:01Z"}],
+                authorized_at=start,
+                issued_at=start,
+                expires_at="2026-01-01T12:00:01Z",
             )
         self.assertEqual(later.exception.code, "authorization-expired")
 
-    def test_fractional_operator_window_inside_a_second_is_partial_coverage(self):
+    def test_fractional_execution_window_compares_exact_order_and_expiry(self):
+        start = datetime(2026, 1, 1, 12, 0, 0, 100_000, tzinfo=UTC)
+        deadline = "2026-01-01T12:00:00.900000Z"
+        check = chain_verification._verify_execution_window
+        event = {"payload": {"previousPhase": "READY", "phase": "RUNNING"}, "recordedAt": "2026-01-01T12:00:00.200000Z"}
+        check(
+            [event, {"recordedAt": "2026-01-01T12:00:00.899999Z"}],
+            authorized_at=start,
+            issued_at=start,
+            expires_at=deadline,
+        )
+        for recorded, code in (
+            ("2026-01-01T12:00:00.900000Z", "authorization-expired"),
+            ("2026-01-01T12:00:00.199999Z", "chain-execution-time-order"),
+        ):
+            with self.subTest(recorded=recorded), self.assertRaises(LifecycleError) as caught:
+                check([event, {"recordedAt": recorded}], authorized_at=start, issued_at=start, expires_at=deadline)
+            self.assertEqual(caught.exception.code, code)
+        legacy = {**event, "recordedAt": "2026-01-01T12:00:00Z"}
+        with self.assertRaises(chain_verification._Incomplete) as caught:
+            check([legacy], authorized_at=start.replace(microsecond=0), issued_at=start, expires_at=deadline)
+        self.assertEqual(caught.exception.code, "chain-authorization-time-precision")
+        with self.assertRaises(LifecycleError) as caught:
+            check([legacy], authorized_at=datetime.fromisoformat(deadline), issued_at=start, expires_at=deadline)
+        self.assertEqual(caught.exception.code, "authorization-expired")
+        with self.assertRaises(LifecycleError) as caught:
+            check(
+                [event, legacy, {"recordedAt": "2026-01-01T12:00:00.199999Z"}],
+                authorized_at=start,
+                issued_at=start,
+                expires_at="2026-01-01T12:00:01Z",
+            )
+        self.assertEqual(caught.exception.code, "chain-execution-time-order")
+        final_time = "2026-01-01T12:00:00.950000Z"
+        prior = check(
+            [event, legacy, {"recordedAt": final_time}],
+            authorized_at=start,
+            issued_at=start,
+            expires_at="2026-01-01T12:00:01Z",
+        )
+        self.assertEqual(prior, datetime.fromisoformat(event["recordedAt"]))
+        observation = chain_verification._operator_event_observation(final_time, prior)
+        with self.assertRaises(LifecycleError) as caught:
+            chain_verification._operator_observation_sample(observation, start, prior)
+        self.assertEqual(caught.exception.code, "chain-operator-signature-mismatch")
+
+    def test_fractional_operator_window_distinguishes_legacy_and_exact_observations(self):
         second = datetime(2026, 1, 1, 12, tzinfo=UTC)
         start = second.replace(microsecond=100_000)
         expiry = second.replace(microsecond=900_000)
-        sample, covered = chain_verification._operator_observation_sample(second, start, expiry)
-        self.assertEqual(sample, start)
-        self.assertFalse(covered)
+        check = chain_verification._operator_observation_sample
+        legacy = chain_verification._operator_event_observation("2026-01-01T12:00:00Z", start)
+        self.assertEqual(legacy, (second, second.replace(microsecond=999_999)))
+        self.assertEqual(check(legacy, start, expiry), (start, False))
+        self.assertEqual(check((start, start), start, expiry), (start, True))
+        for invalid in (second, expiry):
+            with self.subTest(invalid=invalid), self.assertRaises(LifecycleError) as caught:
+                check((invalid, invalid), start, expiry)
+            self.assertEqual(caught.exception.code, "chain-operator-signature-mismatch")
+
+    def test_exact_journal_time_does_not_establish_operator_admission_instant(self):
+        state = operator_state()
+        subject = {"authorizationId": "test-grant"}
+        valid_from = "2026-01-01T12:00:00.500000Z"
+        recorded_at = "2026-01-01T12:00:01.100000Z"
+        signature = envelope(state, "authorize", operation_id="grant", subject=subject, validFrom=valid_from)
+        expected = expected_operator_decision(state, "authorize", operation_id="grant", subject=subject)
+        policy = state["operatorSignaturePolicy"]
+        admitted = verify_operator_envelope(policy, signature, expected, observed_at=valid_from)
+        self.assertTrue(admitted["signatureVerified"])
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve(strict=True)
+            path = "operator-signature.json"
+            write(root / path, signature)
+            raw = (root / path).read_bytes()
+            admitted["artifact"] = {"path": path, "bytes": len(raw), "sha256": sha256(raw).hexdigest()}
+            snapshot = chain_verification._Snapshot(root)
+            legacy = "2026-01-01T12:00:00Z"
+            execution = {"recordedAt": legacy, "payload": {"previousPhase": "READY", "phase": "RUNNING"}}
+            for terminal in (legacy, recorded_at):
+                final_prior = chain_verification._verify_execution_window(
+                    [execution, {"recordedAt": legacy}, {"recordedAt": terminal}],
+                    authorized_at=datetime.fromisoformat(legacy),
+                    issued_at=datetime.fromisoformat("2026-01-01T12:00:00.600000Z"),
+                    expires_at="2026-01-01T12:00:03Z",
+                )
+                observation = chain_verification._operator_event_observation(terminal, final_prior)
+                with self.subTest(terminal=terminal), self.assertRaises(chain_verification._Incomplete) as caught:
+                    chain_verification._signature(snapshot, path, policy, expected, observation, admitted)
+                self.assertEqual(caught.exception.code, "chain-operator-time-precision")
+            with self.assertRaises(LifecycleError) as caught:
+                chain_verification._signature(snapshot, path, policy, expected, observation, {})
+            self.assertEqual(caught.exception.code, "chain-operator-signature-mismatch")
+            fully_covered = chain_verification._operator_event_observation(
+                recorded_at, datetime.fromisoformat(valid_from)
+            )
+            chain_verification._signature(snapshot, path, policy, expected, fully_covered, admitted)
+            self.assertEqual((root / path).read_bytes(), raw)
 
     def test_both_roots_are_verified_with_zero_writes(self):
         with TemporaryDirectory() as temp:
             root = Path(temp).resolve(strict=True)
-            fixture = AnchoredRunFixture(root, operator_required=True, task_bearing=True)
+            fixture = AnchoredRunFixture(root, operator_required=True, task_bearing=True, precise_journal=True)
+            journal = (fixture.repo / fixture.bundle["journal"]).read_bytes().splitlines()
+            adoption, grant = (json.loads(row) for row in journal[:2])
+            recorded = datetime.fromisoformat(grant["recordedAt"])
+            issued = datetime.fromisoformat(fixture.read("receipts/authorization.json")["issuedAt"])
+            self.assertEqual(recorded - issued, timedelta(microseconds=1))
+            self.assertEqual(recorded.replace(microsecond=0), issued.replace(microsecond=0))
             before = inventory(root)
             with (
                 patch("subprocess.Popen", side_effect=AssertionError("offline verifier launched a process")),
                 patch("socket.socket", side_effect=AssertionError("offline verifier opened a socket")),
                 patch("tempfile.gettempdir", side_effect=AssertionError("offline verifier probed a temp directory")),
+                patch.object(chain_verification, "_signature", wraps=chain_verification._signature) as signatures,
             ):
                 result = fixture.verify()
             self.assertEqual(result["exitCode"], 0, result)
             self.assertIn({"check": "operator-signatures", "status": "VERIFIED"}, result["checks"])
+            freeze_observed = fixture.read(fixture.bundle["lock"])["reviewerAdmission"]["observedAt"]
+            self.assertEqual(
+                signatures.call_args_list[0].args[4],
+                (datetime.fromisoformat(freeze_observed), datetime.fromisoformat(adoption["recordedAt"])),
+            )
             self.assertEqual(inventory(root), before)
 
     def test_disabled_operator_profile_is_explicitly_not_applicable(self):
