@@ -13,6 +13,7 @@ import tempfile
 import threading
 import unittest
 import warnings
+from contextlib import closing
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -59,11 +60,10 @@ from tests.accounting.test_workflow_authority_store import DOMAIN, ROOT_SEED
 from tests.contracts.test_workflow_authority import _grant, _issuer, _pin, _signed
 from tests.workflow.test_closing_policy import _context
 
-from .test_closing_resources import ClosingResourceCandidateTests
+from . import test_closing_resources as closing_tests
 from .test_journal import open_scope, operation, receipt
 from .test_normalization import observation
 from .test_opening_balances import import_data
-from contextlib import closing
 
 WRITER = EvidenceRef("test-writer", "a" * 64)
 
@@ -438,7 +438,7 @@ class WorkflowSchemaTests(unittest.TestCase):
                 "previousAcceptedUtc": "2020-01-01T00:00:00.000000Z",
                 "clockQualificationDigest": "a" * 64,
             }
-            inventory, proposal, before, policy_anchor = ClosingResourceCandidateTests._inputs()
+            inventory, proposal, before, policy_anchor = closing_tests.ClosingResourceCandidateTests._inputs()
             inventory.update(budgetScopeId="scope", journalIdentity=journal.journal_identity, taskIds=[])
             proposal.update(budgetScopeId="scope", journalIdentity=journal.journal_identity,
                             inventoryDigest=canonical_digest(inventory), expectedJournalRevision=1,
@@ -803,7 +803,7 @@ class WorkflowSchemaTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, Journal(
             Path(directory) / "ordinary.db", WRITER, storage_version=6,
         ) as journal:
-            _, _, policy, _ = ClosingResourceCandidateTests._inputs()
+            _, _, policy, _ = closing_tests.ClosingResourceCandidateTests._inputs()
             self.assertEqual(journal.open_scope(
                 BudgetScope("scope", "run", "tokens"), policy,
                 OpeningBalance("opening", "source", "tokens", {}, 0, (), WRITER, WRITER),
@@ -1294,7 +1294,7 @@ class WorkflowSchemaTests(unittest.TestCase):
         """A local SQL fixture proves atomic storage, not protected host permission."""
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "migrated-resource.db"
-            inventory, proposal, before, anchor = ClosingResourceCandidateTests._inputs()
+            inventory, proposal, before, anchor = closing_tests.ClosingResourceCandidateTests._inputs()
             with Journal(path, WRITER) as journal:
                 inventory.update(budgetScopeId="scope", journalIdentity=journal.journal_identity, taskIds=[])
                 proposal.update(
