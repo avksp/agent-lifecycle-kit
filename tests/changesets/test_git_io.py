@@ -7,12 +7,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from agent_lifecycle.changesets import git_io
+from agent_lifecycle.changesets import git, git_io
 from agent_lifecycle.changesets.git_io import BoundedProcess, run_bounded_command
 from agent_lifecycle.contracts import LifecycleError
 
@@ -26,6 +27,34 @@ class BoundedGitIOTests(unittest.TestCase):
     @staticmethod
     def command(source: str) -> list[str]:
         return [sys.executable, "-c", source]
+
+    def test_changed_files_keeps_only_valid_windows_group_diagnostics(self) -> None:
+        group = "bounded-process-group-unavailable"
+        for code, stage, number, visible in (
+            (group, "CreateJobObjectW", 8, True),
+            (group, "AssignProcessToJobObject", 87, True),
+            (group, "unexpected", 87, False),
+            (group, "CreateJobObjectW", True, False),
+            (group, "CreateJobObjectW", -1, False),
+            (group, "CreateJobObjectW", 2**32, False),
+            ("bounded-process-output-limit", "CreateJobObjectW", 8, False),
+        ):
+            with self.subTest(code=code, stage=stage, number=number):
+                details = {"nativeStage": stage, "winError": number}
+                cause = LifecycleError(code, "Synthetic failure", {**details, "extra": "private-value"})
+                with (
+                    patch.object(git, "run_bounded_command", side_effect=cause) as run,
+                    self.assertRaises(LifecycleError) as caught,
+                ):
+                    git.changed_files(self.root)
+                run.assert_called_once()
+                error = caught.exception
+                self.assertIs(error.__cause__, cause)
+                self.assertEqual(error.code, "git-command-failed" if code == group else "git-output-limit")
+                self.assertEqual(error.to_json()["details"], details if visible else {})
+                trace = "".join(traceback.format_exception(error))
+                self.assertNotIn("private-value", trace)
+                self.assertEqual(f"nativeStage={stage}, winError={number}" in trace, visible)
 
     def test_both_pipes_are_drained_and_nonzero_exit_is_preserved(self) -> None:
         result = run_bounded_command(
