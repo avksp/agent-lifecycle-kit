@@ -13,8 +13,8 @@ from agent_lifecycle.contracts.deadline_schemas import CLOCK_OBSERVATION_V1, val
 from agent_lifecycle.contracts.deadlines import evaluate_original_permission
 from agent_lifecycle.contracts.schemas import get_schema
 
+from . import test_workflow_authority_store as authority
 from .test_journal import open_scope, operation, receipt
-from .test_workflow_authority_store import WRITER, WorkflowAuthorityStoreTests
 
 
 class DeadlineClockTests(unittest.TestCase):
@@ -50,8 +50,8 @@ class DeadlineClockTests(unittest.TestCase):
         self.assertEqual(before["disposition"], "DATA_CANDIDATE")
         self.assertEqual(expired["disposition"], "REFUSED_OR_NATIVE_INTERSECTION_REQUIRED")
         self.assertIs(expired["nativeAuthorityGranted"], False)
-        with tempfile.TemporaryDirectory() as directory, Journal(Path(directory) / "journal.db", WRITER) as journal:
-            fixture = WorkflowAuthorityStoreTests()
+        with tempfile.TemporaryDirectory() as directory, Journal(Path(directory) / "journal.db", authority.WRITER) as journal:
+            fixture = authority.WorkflowAuthorityStoreTests()
             store, initial = fixture._fixture(journal)
             state = {
                 "schemaVersion": "agent-workflow-state.v4", "runId": "run", "packageId": "package",
