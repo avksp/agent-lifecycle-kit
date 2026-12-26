@@ -309,6 +309,13 @@ PUBLICATION_ENTRIES: tuple[dict[str, Any], ...] = (
         "fieldForm": "version",
     },
     {
+        "id": "plugin-release-impact-version",
+        "path": "src/agent_lifecycle/data/plugin-updates/release-impact.v1.json",
+        "kind": "json-field",
+        "jsonPath": ["version"],
+        "fieldForm": "version",
+    },
+    {
         "id": "changelog-release-version",
         "path": "CHANGELOG.md",
         "kind": "text-changelog-version",

@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.54.0
+
+- Verify linked Git checkout identity when starting a task, recording its
+  result and validating accepted evidence for release.
+- Keep workflow and adapter refusals explicit under optimized Python.
+  Preserve budget waits on current and legacy workflow states.
+- Require the release matrix and quick checks on the exact candidate
+  before publishing artifacts.
+- Build only the selected CLI parser group and defer workflow imports
+  on read-only status and next-command paths.
+
 ## 2.53.0
 
 - Publish a machine-readable candidate stable inventory and mark Preview

@@ -1,0 +1,708 @@
+{
+  "accountingDigest": "15c07bff03dee81c4ba3811221e831df75b1c48146617014b7ad851b6091b187",
+  "blockers": [],
+  "categoryTotals": {
+    "coordination": {
+      "entryCount": 0,
+      "metrics": {
+        "computeMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "elapsedWallMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "steps": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "tokens": {
+          "status": "UNAVAILABLE",
+          "value": null
+        }
+      }
+    },
+    "implementation": {
+      "entryCount": 2,
+      "metrics": {
+        "computeMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "elapsedWallMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "steps": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "tokens": {
+          "status": "UNAVAILABLE",
+          "value": null
+        }
+      }
+    },
+    "pipelineCompliance": {
+      "entryCount": 1,
+      "metrics": {
+        "computeMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "elapsedWallMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "steps": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "tokens": {
+          "status": "UNAVAILABLE",
+          "value": null
+        }
+      }
+    },
+    "productValidation": {
+      "entryCount": 1,
+      "metrics": {
+        "computeMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "elapsedWallMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "steps": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "tokens": {
+          "status": "UNAVAILABLE",
+          "value": null
+        }
+      }
+    }
+  },
+  "entries": [
+    {
+      "costCategory": "pipelineCompliance",
+      "entryId": "r254-december-alkProcess-whole-host-unavailable",
+      "metrics": {
+        "computeMs": {
+          "additive": true,
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "elapsedWallMs": {
+          "additive": true,
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "steps": {
+          "additive": true,
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "tokens": {
+          "additive": true,
+          "status": "UNAVAILABLE",
+          "value": null
+        }
+      },
+      "scope": {
+        "additive": true,
+        "id": "release-2-54-december-alkProcess",
+        "kind": "current-release-whole-host-telemetry-unavailable"
+      },
+      "sourceArtifactDigest": "edb60e71f8e2562c9e48f22734bf319930002b789f733abbd0acf857dcb58c0a",
+      "view": "alkProcess",
+      "workflowMetrics": {
+        "controllerTransitions": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "elapsedWallMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "failedGateCount": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "modelCachedInputTokens": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "modelInputTokens": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "modelOutputTokens": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "modelTurns": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "packetBytes": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "parallelComputeMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "passedGateCount": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "requiredGateCount": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "toolCalls": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "toolOutputBytes": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "toolWallMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        }
+      }
+    },
+    {
+      "costCategory": "implementation",
+      "entryId": "r254-december-implementation-whole-host-unavailable",
+      "metrics": {
+        "computeMs": {
+          "additive": true,
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "elapsedWallMs": {
+          "additive": true,
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "steps": {
+          "additive": true,
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "tokens": {
+          "additive": true,
+          "status": "UNAVAILABLE",
+          "value": null
+        }
+      },
+      "scope": {
+        "additive": true,
+        "id": "release-2-54-december-implementation",
+        "kind": "current-release-whole-host-telemetry-unavailable"
+      },
+      "sourceArtifactDigest": "edb60e71f8e2562c9e48f22734bf319930002b789f733abbd0acf857dcb58c0a",
+      "view": "implementation",
+      "workflowMetrics": {
+        "controllerTransitions": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "elapsedWallMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "failedGateCount": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "modelCachedInputTokens": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "modelInputTokens": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "modelOutputTokens": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "modelTurns": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "packetBytes": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "parallelComputeMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "passedGateCount": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "requiredGateCount": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "toolCalls": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "toolOutputBytes": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "toolWallMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        }
+      }
+    },
+    {
+      "costCategory": "productValidation",
+      "entryId": "r254-december-audit-whole-host-unavailable",
+      "metrics": {
+        "computeMs": {
+          "additive": true,
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "elapsedWallMs": {
+          "additive": true,
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "steps": {
+          "additive": true,
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "tokens": {
+          "additive": true,
+          "status": "UNAVAILABLE",
+          "value": null
+        }
+      },
+      "scope": {
+        "additive": true,
+        "id": "release-2-54-december-audit",
+        "kind": "current-release-whole-host-telemetry-unavailable"
+      },
+      "sourceArtifactDigest": "edb60e71f8e2562c9e48f22734bf319930002b789f733abbd0acf857dcb58c0a",
+      "view": "audit",
+      "workflowMetrics": {
+        "controllerTransitions": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "elapsedWallMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "failedGateCount": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "modelCachedInputTokens": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "modelInputTokens": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "modelOutputTokens": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "modelTurns": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "packetBytes": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "parallelComputeMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "passedGateCount": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "requiredGateCount": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "toolCalls": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "toolOutputBytes": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "toolWallMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        }
+      }
+    },
+    {
+      "costCategory": "implementation",
+      "entryId": "r254-december-postAuditRemediation-whole-host-unavailable",
+      "metrics": {
+        "computeMs": {
+          "additive": true,
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "elapsedWallMs": {
+          "additive": true,
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "steps": {
+          "additive": true,
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "tokens": {
+          "additive": true,
+          "status": "UNAVAILABLE",
+          "value": null
+        }
+      },
+      "scope": {
+        "additive": true,
+        "id": "release-2-54-december-postAuditRemediation",
+        "kind": "current-release-whole-host-telemetry-unavailable"
+      },
+      "sourceArtifactDigest": "edb60e71f8e2562c9e48f22734bf319930002b789f733abbd0acf857dcb58c0a",
+      "view": "postAuditRemediation",
+      "workflowMetrics": {
+        "controllerTransitions": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "elapsedWallMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "failedGateCount": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "modelCachedInputTokens": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "modelInputTokens": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "modelOutputTokens": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "modelTurns": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "packetBytes": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "parallelComputeMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "passedGateCount": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "requiredGateCount": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "toolCalls": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "toolOutputBytes": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "toolWallMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        }
+      }
+    }
+  ],
+  "entryCount": 4,
+  "exclusions": [],
+  "generatedBy": "agent-lifecycle metrics release-accounting",
+  "liveCallsStarted": false,
+  "productionPromotionClaimed": false,
+  "provenance": {
+    "confidencePromotionClaimed": false,
+    "identities": {
+      "controllerVersion": {
+        "declared": null,
+        "observed": [],
+        "status": "UNAVAILABLE"
+      },
+      "coreVersion": {
+        "declared": null,
+        "observed": [],
+        "status": "UNAVAILABLE"
+      },
+      "hostPluginVersion": {
+        "declared": null,
+        "observed": [],
+        "status": "UNAVAILABLE"
+      },
+      "measurementDigest": {
+        "declared": null,
+        "observed": [],
+        "status": "UNAVAILABLE"
+      },
+      "runAlkVersion": {
+        "declared": null,
+        "observed": [],
+        "status": "UNAVAILABLE"
+      },
+      "runId": {
+        "declared": null,
+        "observed": [],
+        "status": "UNAVAILABLE"
+      },
+      "skillPackageVersion": {
+        "declared": null,
+        "observed": [],
+        "status": "UNAVAILABLE"
+      },
+      "sourceRevision": {
+        "declared": null,
+        "observed": [],
+        "status": "UNAVAILABLE"
+      }
+    },
+    "sourceArtifactDigests": [
+      "ef7c260f244bbf45580482a05b55bbc15425a01030676f4fbdfcb10d56af350f"
+    ],
+    "status": "REPORTED"
+  },
+  "releaseId": "2.54.0",
+  "schemaVersion": "agent-release-accounting.v1",
+  "sourceArtifacts": [
+    {
+      "bytes": 6766,
+      "path": "december-accounting-source.json",
+      "payloadDigest": "edb60e71f8e2562c9e48f22734bf319930002b789f733abbd0acf857dcb58c0a",
+      "schemaVersion": "agent-release-accounting-source.v1",
+      "sha256": "ef7c260f244bbf45580482a05b55bbc15425a01030676f4fbdfcb10d56af350f"
+    }
+  ],
+  "status": "PASS",
+  "totals": {
+    "entryCount": 4,
+    "metrics": {
+      "computeMs": {
+        "status": "UNAVAILABLE",
+        "value": null
+      },
+      "elapsedWallMs": {
+        "status": "UNAVAILABLE",
+        "value": null
+      },
+      "steps": {
+        "status": "UNAVAILABLE",
+        "value": null
+      },
+      "tokens": {
+        "status": "UNAVAILABLE",
+        "value": null
+      }
+    }
+  },
+  "views": {
+    "alkProcess": {
+      "entryCount": 1,
+      "metrics": {
+        "computeMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "elapsedWallMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "steps": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "tokens": {
+          "status": "UNAVAILABLE",
+          "value": null
+        }
+      }
+    },
+    "audit": {
+      "entryCount": 1,
+      "metrics": {
+        "computeMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "elapsedWallMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "steps": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "tokens": {
+          "status": "UNAVAILABLE",
+          "value": null
+        }
+      }
+    },
+    "implementation": {
+      "entryCount": 1,
+      "metrics": {
+        "computeMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "elapsedWallMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "steps": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "tokens": {
+          "status": "UNAVAILABLE",
+          "value": null
+        }
+      }
+    },
+    "postAuditRemediation": {
+      "entryCount": 1,
+      "metrics": {
+        "computeMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "elapsedWallMs": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "steps": {
+          "status": "UNAVAILABLE",
+          "value": null
+        },
+        "tokens": {
+          "status": "UNAVAILABLE",
+          "value": null
+        }
+      }
+    }
+  },
+  "workflowEconomics": {
+    "derivedAggregateStatuses": [
+      "MIXED",
+      "PARTIAL"
+    ],
+    "enclosingElapsedWall": {
+      "status": "UNAVAILABLE",
+      "value": null
+    },
+    "metrics": {
+      "controllerTransitions": {
+        "status": "UNAVAILABLE",
+        "value": null
+      },
+      "elapsedWallMs": {
+        "status": "UNAVAILABLE",
+        "value": null
+      },
+      "failedGateCount": {
+        "status": "UNAVAILABLE",
+        "value": null
+      },
+      "modelCachedInputTokens": {
+        "status": "UNAVAILABLE",
+        "value": null
+      },
+      "modelInputTokens": {
+        "status": "UNAVAILABLE",
+        "value": null
+      },
+      "modelOutputTokens": {
+        "status": "UNAVAILABLE",
+        "value": null
+      },
+      "modelTurns": {
+        "status": "UNAVAILABLE",
+        "value": null
+      },
+      "packetBytes": {
+        "status": "UNAVAILABLE",
+        "value": null
+      },
+      "parallelComputeMs": {
+        "status": "UNAVAILABLE",
+        "value": null
+      },
+      "passedGateCount": {
+        "status": "UNAVAILABLE",
+        "value": null
+      },
+      "requiredGateCount": {
+        "status": "UNAVAILABLE",
+        "value": null
+      },
+      "toolCalls": {
+        "status": "UNAVAILABLE",
+        "value": null
+      },
+      "toolOutputBytes": {
+        "status": "UNAVAILABLE",
+        "value": null
+      },
+      "toolWallMs": {
+        "status": "UNAVAILABLE",
+        "value": null
+      }
+    },
+    "productionPromotionClaimed": false,
+    "schemaVersion": "agent-workflow-resource-summary.v1",
+    "sourceAvailabilityStatuses": [
+      "MEASURED",
+      "ESTIMATED",
+      "TIME_WINDOW_ONLY",
+      "UNAVAILABLE"
+    ],
+    "sourceCount": 4,
+    "status": "PASS",
+    "summaryDigest": "33ff60133bed4b3ff98dec672b4af3f65911508c0693682e0ee8657869b4d0af"
+  }
+}
