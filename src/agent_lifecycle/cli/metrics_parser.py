@@ -11,8 +11,7 @@ _BASELINE_PROFILE = builtin_profile_path("lifecycle-baselines.v1.json")
 MODES = ("light", "standard", "strict", "release")
 
 
-def add_metrics_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    metrics = subparsers.add_parser("metrics", help="resource and lifecycle metrics commands")
+def add_metrics_parser(metrics: argparse.ArgumentParser) -> None:
     metrics_sub = metrics.add_subparsers(dest="metrics_command", required=True)
     progress = metrics_sub.add_parser("goal-progress", help="derive bounded qualified progress observations")
     progress.add_argument("--input", required=True)

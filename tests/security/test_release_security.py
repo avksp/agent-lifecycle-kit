@@ -74,6 +74,10 @@ _EXACT_NON_SECRET_LITERALS = {
     "tests/benchmarks/test_evaluator.py": {
         "@marker": ("6df6862599a9393c9372b253e47c3b909a95f201859383b9bc099f08b9b44bf5",),
     },
+    "tests/cli/test_artifact_authoring_commands.py": {
+        "@marker": ("dea2ffe0f674a1cda3052b16570838b594326b2e5ce3d4dce0fee57becd07194",),
+        "account_key": ("6fa11642e53a9c8d846823d1d72678018dc805f4c538e64c936876b9bb4e787d",),
+    },
     "tests/cli/test_import_security_boundaries.py": {
         "Cookie": ("6420fecfd1ef703e3e675cd820edef648a67742bc35c90bf05d675fbb17cb37a",),
     },
@@ -113,6 +117,11 @@ _EXACT_NON_SECRET_LITERALS = {
         ),
     },
     "tests/contracts/test_redaction.py": {
+        "account_key": (
+            "1b688def7c66fd527af8d8b7b9ebfc663e6b9dbd6987c51c181a03d2c484773c",
+            "6fa11642e53a9c8d846823d1d72678018dc805f4c538e64c936876b9bb4e787d",
+            "800d38b0c1dfc3dc941ca035e1feb0bbd8722afc7578efb8de9e665a37e9d295",
+        ),
         "Cookie": (
             "6420fecfd1ef703e3e675cd820edef648a67742bc35c90bf05d675fbb17cb37a",
             "77d7f39b36df946b63da988f2921db83f6c125dd979e972fb168b76ec3e95615",

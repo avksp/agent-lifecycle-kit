@@ -9,8 +9,7 @@ from agent_lifecycle.resources import builtin_profile_path
 _SMALL_CONTEXT_PROFILE = builtin_profile_path("small-context-profile.v1.json")
 
 
-def _add_plan_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    plan = subparsers.add_parser("plan", help="plan commands")
+def _add_plan_parser(plan: argparse.ArgumentParser) -> None:
     plan_sub = plan.add_subparsers(dest="plan_command", required=True)
     plan_sub.add_parser("package-profiles", help="describe tier obligations without granting authority")
     scaffold = plan_sub.add_parser("scaffold", help="create a full S2 draft in a new directory")
@@ -156,8 +155,7 @@ def _add_plan_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPar
     transition.add_argument("--out")
 
 
-def _add_task_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    task = subparsers.add_parser("task", help="task commands")
+def _add_task_parser(task: argparse.ArgumentParser) -> None:
     task_sub = task.add_subparsers(dest="task_command", required=True)
     create = task_sub.add_parser(
         "artifact-create", help="create canonical structured input without acceptance authority"

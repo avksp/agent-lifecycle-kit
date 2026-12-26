@@ -115,6 +115,32 @@ class ArtifactAuthoringCliTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertFalse((root / "x.json").exists())
 
+    def test_create_json_preserves_qualified_rust_prose_and_refuses_mixed_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "input.json"
+            out = root / "new/artifact.json"
+            args = ["task", "artifact-create", "--kind", "json", "--input", str(source), "--out"]
+            payload = {"findings": [{"evidence": "account_key::held(app)"}]}
+            original = canonical_bytes(payload) + b"\n"
+            source.write_bytes(original)
+            code, result = _run_cli([*args, str(out)])
+            self.assertEqual(code, 0)
+            self.assertFalse(result["authoritative"])
+            self.assertEqual(out.read_bytes(), original)
+            self.assertEqual(source.read_bytes(), original)
+
+            payload["findings"].append({"message": "Authorization: " + "Bearer synthetic-placeholder"})
+            mixed = canonical_bytes(payload) + b"\n"
+            source.write_bytes(mixed)
+            refused = root / "absent/artifact.json"
+            code, result = _run_cli([*args, str(refused)])
+            self.assertEqual(code, 2)
+            self.assertEqual(result["code"], "artifact-sensitive-input")
+            self.assertFalse(refused.parent.exists())
+            self.assertTrue(source.read_bytes() == mixed)
+            self.assertEqual(out.read_bytes(), original)
+
     def test_freeze_prepare_real_cli_preserves_inputs_and_creates_no_review_or_lock(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

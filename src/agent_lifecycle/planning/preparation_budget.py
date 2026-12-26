@@ -23,17 +23,18 @@ def _time(value: str) -> datetime:
     return parsed
 
 
-def _require_observation(snapshot: dict[str, Any], now: datetime) -> int:
+def _require_observation(snapshot: dict[str, Any], now: datetime) -> tuple[int, bool]:
     previous = _time(snapshot["previousObservedAt"])
     observed = _time(snapshot["observedAt"])
     until = _time(snapshot["validUntil"])
-    prior_gross = _tokens(snapshot["previousGrossTokens"])
-    gross = _tokens(snapshot["grossTokens"])
+    readings = (snapshot["previousGrossTokens"], snapshot["grossTokens"])
+    known = [_tokens(value) for value in readings if value is not None]
     if not previous < observed <= now < until or until - observed > _MAX_FRESHNESS:
         raise ValueError("Snapshot times are stale, out of order, or outside the freshness bound")
-    if gross < prior_gross:
+    if len(known) == 2 and known[1] < known[0]:
         raise ValueError("Gross tokens decreased")
-    return gross
+    # Without a reading only a nonnegative floor is known. Never report it as measured usage.
+    return (known[-1] if known else 0), len(known) != 2
 
 
 def _group(rows: list[dict[str, Any]], seen: set[str], amount: str) -> tuple[int, bool]:
@@ -65,26 +66,29 @@ def evaluate_preparation_budget(
     try:
         if snapshot["schemaVersion"] != BUDGET_SCHEMA:
             raise ValueError("Unknown snapshot format")
-        gross = _require_observation(snapshot, now)
+        gross_floor, missing_gross = _require_observation(snapshot, now)
         ceiling = _tokens(snapshot["ceilingTokens"])
         seen: set[str] = set()
         reserved, _ = _group(snapshot["reserves"], seen, "tokens")
         unreported, unknown = _group(snapshot["startedAbsentFromGross"], seen, "unreportedTokens")
-        lower = gross + reserved + unreported
+        lower = gross_floor + reserved + unreported
     except (AttributeError, KeyError, TypeError, ValueError):
         return _decision("DEFERRED", "BUDGET_OBSERVATION_INVALID")
 
     if lower > ceiling:
         return _decision("INSUFFICIENT", "BUDGET_LOWER_BOUND_EXCEEDS_CEILING", lower=lower)
     bound = snapshot.get("coldCacheBound")
-    if unknown or not _bound_matches(bound, packet_sha256, command_digest):
+    if not _bound_matches(bound, packet_sha256, command_digest):
         return _decision("DEFERRED", "BUDGET_UPPER_BOUND_UNQUALIFIED", lower=lower)
     try:
-        upper = lower + _tokens(bound["tokens"])
+        projected = lower + _tokens(bound["tokens"])
     except (KeyError, TypeError, ValueError):
         return _decision("DEFERRED", "BUDGET_UPPER_BOUND_UNQUALIFIED", lower=lower)
-    if upper > ceiling:
+    upper = None if missing_gross or unknown else projected
+    if projected > ceiling:
         return _decision("DEFERRED", "BUDGET_UPPER_BOUND_EXCEEDS_CEILING", lower=lower, upper=upper)
+    if upper is None:
+        return _decision("READY", "BUDGET_USAGE_UNAVAILABLE", lower=lower)
     return _decision("READY", "BUDGET_FITS_WITH_COLD_CACHE", lower=lower, upper=upper)
 
 

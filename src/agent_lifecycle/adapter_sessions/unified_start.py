@@ -244,7 +244,9 @@ def _start_lifecycle_core(
             task_file=task_file, task_text=task_text, max_input_bytes=max_input_bytes
         )
     except LifecycleError as exc:
-        return _blocked(adapter_id=adapter_id, mode=mode, input_summary=_empty_input(), code=exc.code)
+        return _blocked(
+            adapter_id=adapter_id, mode=mode, input_summary=_empty_input(), code=exc.code, limit=exc.details.get("cap")
+        )
     structured_frozen = _is_frozen_input(payload)
     if mode == "implement" and not structured_frozen:
         return _blocked(

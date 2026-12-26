@@ -24,6 +24,7 @@ from agent_lifecycle.adapter_sessions.local_launch_profile import (
     validate_local_launch_profile,
 )
 from agent_lifecycle.adapter_sessions.qualification import load_shipped_launch_profile, qualified_profile_output_path
+from agent_lifecycle.cli.start import check_start_outputs
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_json_object, write_json_create
 from agent_lifecycle.contracts.thread_bridge_schemas import (
     resolve_thread_operation_status,
@@ -82,8 +83,7 @@ def _add_preparation_commands(
     recover.add_argument("--out")
 
 
-def add_adapter_parser(subparsers: argparse._SubParsersAction) -> None:
-    adapter = subparsers.add_parser("adapter", help="adapter commands")
+def add_adapter_parser(adapter: argparse.ArgumentParser) -> None:
     adapter_sub = adapter.add_subparsers(dest="adapter_command")
     adapter_validate = adapter_sub.add_parser("validate")
     adapter_validate.add_argument("--descriptor", required=True)
@@ -507,6 +507,7 @@ def _dispatch_adapter_task(args: argparse.Namespace) -> dict[str, Any]:
     if args.adapter_task_command != "start":
         raise LifecycleError("command-not-implemented", "adapter task command is not implemented")
     project_profile, project_profile_path = _project_profile_input(args)
+    check_start_outputs(args.candidate_out, args.out)
     payload = start_adapter_task(
         adapter_id=args.adapter,
         task_file=Path(args.task_file) if args.task_file else None,

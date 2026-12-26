@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import time
 
 from agent_lifecycle.cli.dispatch import dispatch, require_known_arguments
 from agent_lifecycle.cli.errors import to_lifecycle_error
@@ -48,9 +49,12 @@ def _measured_main(argv: list[str]) -> int:
 
 
 def _main(raw_argv: list[str]) -> int:
+    started = time.monotonic()
     parser = build_parser(raw_argv)
     args, remainder = parser.parse_known_args(raw_argv)
     try:
+        if args.command == "plan":
+            args.bash_deadline = started + 0.9
         if args.command == "neutrality":
             from agent_lifecycle.neutrality.cli import main as neutrality_main
 

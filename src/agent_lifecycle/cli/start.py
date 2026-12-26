@@ -3,13 +3,35 @@
 from __future__ import annotations
 
 import argparse
+import unicodedata
 from pathlib import Path
 from typing import Any
 
 from agent_lifecycle.adapter_sessions import start_lifecycle
 from agent_lifecycle.cli.project import discover_project_profile
 from agent_lifecycle.contracts import LifecycleError, write_json_create
+from agent_lifecycle.contracts.authority_io import authority_location
+from agent_lifecycle.contracts.ownership_paths import output_path_exists
 from agent_lifecycle.project import load_project_preset, merge_preset_defaults
+
+
+def check_start_outputs(candidate: str | None, receipt: str | None) -> None:
+    """Check the requested pair before delegation. Exclusive creation still guards each write."""
+    if not candidate or not receipt:
+        return
+    paths = []
+    for flag, name in (("--candidate-out", candidate), ("--out", receipt)):
+        path = Path(name)
+        if path.anchor == "//":
+            raise LifecycleError("start-output-conflict", f"Use a single leading slash for {flag}.")
+        root, relative = authority_location(path)
+        info = root.stat()
+        if output_path_exists(root, relative, (info.st_dev, info.st_ino)):
+            raise LifecycleError("start-output-conflict", f"{flag} already exists. Choose a new output path.")
+        paths.append(Path(unicodedata.normalize("NFC", str(root / relative)).casefold()))
+    left, right = paths
+    if left.is_relative_to(right) or right.is_relative_to(left):
+        raise LifecycleError("start-output-conflict", "Choose separate file paths for --candidate-out and --out.")
 
 
 def dispatch_start(args: argparse.Namespace, remainder: list[str]) -> dict[str, Any]:
@@ -34,6 +56,7 @@ def dispatch_start(args: argparse.Namespace, remainder: list[str]) -> dict[str, 
             "Provide --adapter, a project default adapter or approved stage bindings",
             {"initCommand": "agent-lifecycle project profile init --out .alk/project-profile.json"},
         )
+    check_start_outputs(args.candidate_out, args.out)
     payload = start_lifecycle(
         adapter_id=adapter_id,
         mode=args.mode,

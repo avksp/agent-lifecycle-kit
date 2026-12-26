@@ -4,14 +4,94 @@ import json
 import unittest
 from pathlib import Path
 
-from agent_lifecycle.contracts import canonical_digest
-from agent_lifecycle.planning.manifest_contract import validate_plan_manifest_contract
+from agent_lifecycle.contracts import canonical_bytes, canonical_digest
+from agent_lifecycle.planning.manifest_contract import plan_artifact_root_diagnostics, validate_plan_manifest_contract
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "tests/planning/fixtures/canonical-plan-manifest.v1.json"
 
 
 class ManifestContractTests(unittest.TestCase):
+    def test_artifact_root_advisory_requires_a_concrete_covered_path_and_unique_owner(self) -> None:
+        manifest = {
+            "package": {"artifactRoot": "work/current"},
+            "acceptance": {
+                "evidence": [
+                    {"id": "inside", "required": True, "artifactPath": "work/current/check.json"},
+                    {"id": "optional", "required": False, "artifactPath": "work/current-old/check.json"},
+                    {"id": "unowned", "required": True, "artifactPath": "work/current-old/check.json"},
+                    {"id": "ambiguous", "required": True, "artifactPath": "work/current-old/check.json"},
+                    {"id": "uncovered", "required": True, "artifactPath": "work/current-old-other/check.json"},
+                    {"id": "uri", "required": True, "artifactPath": "https://example.test/check.json"},
+                    {"id": "template", "required": True, "artifactPath": "work/current-old/{attempt}/check.json"},
+                    {"id": "partial", "required": True},
+                    {"id": "duplicate", "required": True, "artifactPath": "work/current-old/check.json"},
+                    {"id": "duplicate", "required": True, "artifactPath": "work/current-old/other.json"},
+                    {"id": "drift", "required": True, "artifactPath": "work/current-old/check.json"},
+                    {"id": "drift", "required": True},
+                    {"id": "drift", "required": False, "artifactPath": "work/current-old/optional.json"},
+                ]
+            },
+            "workstreams": [
+                {
+                    "id": "WS-01",
+                    "evidenceIds": [
+                        "inside",
+                        "optional",
+                        "ambiguous",
+                        "uncovered",
+                        "uri",
+                        "template",
+                        "partial",
+                        "duplicate",
+                        "drift",
+                        None,
+                    ],
+                    "writes": ["src/product.py", "work/current", "work/current-old"],
+                },
+                {"id": "WS-02", "evidenceIds": ["ambiguous"], "writes": ["tests"]},
+                {"id": "WS-03", "evidenceIds": None, "writes": ["notes"]},
+            ],
+        }
+        before = canonical_digest(manifest)
+        [diagnostic] = plan_artifact_root_diagnostics(manifest)
+        self.assertEqual(diagnostic["code"], "plan-evidence-outside-artifact-root")
+        self.assertEqual(diagnostic["severity"], "warning")
+        self.assertEqual(
+            diagnostic["context"],
+            {
+                "evidenceId": "drift",
+                "workstreamId": "WS-01",
+                "artifactRoot": "work/current",
+                "artifactPath": "work/current-old/check.json",
+                "sourceField": "acceptance.evidence[10].artifactPath",
+                "taskArtifactPaths": "defaulted",
+            },
+        )
+        self.assertEqual(canonical_digest(manifest), before)
+        manifest["package"]["artifactRoot"] = "../unresolved"
+        self.assertEqual(plan_artifact_root_diagnostics(manifest), [])
+
+    def test_artifact_root_advisory_bounds_the_serialized_list(self) -> None:
+        task = {"id": "WS-01", "writes": ["work/other"], "evidenceIds": ["first", "second"]}
+        entries = [
+            {"id": evidence_id, "required": True, "artifactPath": f"work/other/{evidence_id}.json"}
+            for evidence_id in task["evidenceIds"]
+        ]
+        manifest = {
+            "package": {"artifactRoot": "work/current"},
+            "acceptance": {"evidence": entries},
+            "workstreams": [task],
+        }
+        budget = 64 * 1024
+        initial = plan_artifact_root_diagnostics(manifest)
+        slack = budget - len(canonical_bytes(initial))
+        task["evidenceIds"][1] = entries[1]["id"] = "second" + "x" * slack
+        self.assertEqual(len(canonical_bytes(plan_artifact_root_diagnostics(manifest))), budget)
+
+        task["evidenceIds"][1] = entries[1]["id"] = entries[1]["id"] + "x"
+        self.assertEqual(plan_artifact_root_diagnostics(manifest), initial[:1])
+
     def test_artifact_roles_are_closed_and_paths_are_unique_and_safe(self) -> None:
         cases = [
             [],

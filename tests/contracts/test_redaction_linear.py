@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import time
 import unittest
-from collections.abc import Callable
 from functools import partial
 
 from agent_lifecycle.contracts.redaction import REDACTED_VALUE, redact_text, redact_text_with_stats
+from tests.contracts.redaction_timing import measure_series
 
 _KEY = "api" + "_key"
 _COOKIE_KEY = "coo" + "kie"
@@ -14,18 +13,6 @@ REDACTED = REDACTED_VALUE
 
 _BACKSLASH = "\\"
 _QUOTE = '"'
-
-
-def _fastest(action: Callable[[], object], *, rounds: int = 5, batch: int = 10) -> float:
-    """Best per-call seconds for ``action`` across ``rounds`` batches of ``batch`` calls."""
-
-    best = float("inf")
-    for _ in range(rounds):
-        started = time.perf_counter()
-        for _ in range(batch):
-            action()
-        best = min(best, (time.perf_counter() - started) / batch)
-    return best
 
 
 class EscapedQuotePrefixLinearTimeTests(unittest.TestCase):
@@ -80,8 +67,12 @@ class EscapedQuotePrefixLinearTimeTests(unittest.TestCase):
         self.assertEqual(stats["secretLikeMarkersRedacted"], 0)
 
     def _assert_linear(self, prefix: str, unit: str, suffix: str = "") -> None:
-        seconds = {reps: _fastest(partial(redact_text, prefix + unit * reps + suffix)) for reps in (1000, 2000, 4000)}
-        for reps, elapsed in seconds.items():
+        wall, seconds = measure_series(
+            {reps: partial(redact_text, prefix + unit * reps + suffix) for reps in (1000, 2000, 4000)},
+            rounds=5,
+            batch=10,
+        )
+        for reps, elapsed in wall.items():
             self.assertLess(elapsed, 0.05, f"{prefix!r} + {unit!r} x{reps}{suffix!r} took {elapsed:.4f}s")
         for smaller, larger in ((1000, 2000), (2000, 4000)):
             ratio = seconds[larger] / seconds[smaller]

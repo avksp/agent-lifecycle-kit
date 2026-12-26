@@ -31,10 +31,9 @@ from agent_lifecycle.project import (
 )
 
 
-def add_project_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+def add_project_parser(project: argparse.ArgumentParser) -> None:
     """Register project-local configuration commands on the root parser."""
 
-    project = subparsers.add_parser("project", help="project-local ALK configuration")
     project_sub = project.add_subparsers(dest="project_command", required=True)
     archive = project_sub.add_parser("archive", help="inventory or snapshot a closed local package")
     archive_sub = archive.add_subparsers(dest="archive_command", required=True)

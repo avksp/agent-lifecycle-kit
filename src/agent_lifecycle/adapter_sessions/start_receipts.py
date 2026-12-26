@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from sys import maxsize
 from typing import Any
 
 from agent_lifecycle.adapter_sessions.contracts import build_lifecycle_start_receipt
@@ -263,6 +264,31 @@ def _empty_input() -> dict[str, Any]:
     return {"type": "NONE", "label": None, "digest": sha256_hex(b""), "byteCount": 0, "rawTextStored": False}
 
 
+def _limit_details(item: dict[str, Any]) -> dict[str, Any]:
+    """Project only known measurements. A bounded read cannot give the full file size."""
+    code = item.get("code")
+    cap = item.get("cap")
+    if type(cap) is not int or not 0 < cap <= maxsize:
+        return {}
+    if code == "start-task-input-too-large":
+        field, size = "minimumInputBytes", cap + 1
+    elif code == "planning-import-input-cap-exceeded":
+        observed = item.get("inputBytes")
+        if type(observed) is not int or not cap < observed <= maxsize:
+            return {}
+        field, size = "inputBytes", observed
+    else:
+        return {}
+    return {
+        "cap": cap,
+        field: size,
+        "message": (
+            f"Input is at least {size} bytes (limit {cap} bytes). "
+            "Shorten the input or use a short reference to the source."
+        ),
+    }
+
+
 def _blocker_summaries(value: Any) -> list[dict[str, Any]]:
     if not isinstance(value, list):
         return []
@@ -284,16 +310,19 @@ def _blocker_summaries(value: Any) -> list[dict[str, Any]]:
                 for field in ("profileCommand", "preflightCommand", "preparationCommand"):
                     if isinstance(context.get(field), str):
                         summary[field] = context[field]
+            summary.update(_limit_details(item))
             summaries.append(summary)
     return summaries
 
 
-def _blocked(*, adapter_id: str, mode: str, input_summary: dict[str, Any], code: str) -> dict[str, Any]:
+def _blocked(
+    *, adapter_id: str, mode: str, input_summary: dict[str, Any], code: str, limit: int | None = None
+) -> dict[str, Any]:
     return build_lifecycle_start_receipt(
         status="BLOCKED",
         adapter_id=adapter_id,
         requested_mode=mode,
         action="BLOCKED",
         input_summary=input_summary,
-        blockers=[{"code": code}],
+        blockers=[{"code": code, **_limit_details({"code": code, "cap": limit})}],
     )

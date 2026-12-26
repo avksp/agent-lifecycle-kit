@@ -22,7 +22,7 @@ class CliStartupImportBoundaryTests(unittest.TestCase):
             f"unexpected import family: {family}",
         )
 
-    def _run_and_trace(self, argv: list[str]) -> tuple[str, set[str]]:
+    def _run_and_trace(self, argv: list[str], *, cwd: Path = ROOT) -> tuple[str, set[str]]:
         script = (
             "import json, sys\nfrom agent_lifecycle.cli.main import main\n"
             "try:\n    code=main(sys.argv[1:])\n"
@@ -32,7 +32,7 @@ class CliStartupImportBoundaryTests(unittest.TestCase):
         env = dict(os.environ)
         env["PYTHONPATH"] = str(ROOT / "src")
         result = subprocess.run(
-            [sys.executable, "-c", script, *argv], cwd=ROOT, env=env, capture_output=True, text=True, check=False
+            [sys.executable, "-c", script, *argv], cwd=cwd, env=env, capture_output=True, text=True, check=False
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout, set(json.loads(result.stderr))
@@ -52,6 +52,25 @@ class CliStartupImportBoundaryTests(unittest.TestCase):
         self.assertNotIn("agent_lifecycle.neutrality.scanner", modules)
         self.assertNotIn("agent_lifecycle.adapter_sessions.launcher", modules)
         self.assertNotIn("agent_lifecycle.workflow.controller", modules)
+
+    def test_plugin_check_skips_launch_and_plan_assessment(self) -> None:
+        from tests.contracts.test_plugin_update_schemas import make_request
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "request.json").write_text(json.dumps(make_request(mode="off")), encoding="utf-8")
+            stdout, modules = self._run_and_trace(["plugin-update", "check", "--request", "request.json"], cwd=root)
+            self.assertEqual(json.loads(stdout)["status"], "OFF")
+            self._assert_module_family_absent(modules, "agent_lifecycle.adapter_sessions")
+            self.assertNotIn("agent_lifecycle.planning.update_impact", modules)
+
+    def test_root_help_skips_nested_parser_families(self) -> None:
+        for flag in ("-h", "--help"):
+            with self.subTest(flag=flag):
+                stdout, modules = self._run_and_trace([flag])
+                self.assertIn("workflow commands", stdout)
+                for family in ("planning_parsers", "lifecycle_parsers", "adapter", "project"):
+                    self.assertNotIn(f"agent_lifecycle.cli.{family}", modules)
 
     def test_named_help_skips_other_parser_families_and_dispatch_handlers(self) -> None:
         for argv, selected, unrelated in (
@@ -89,6 +108,7 @@ class CliStartupImportBoundaryTests(unittest.TestCase):
                     self.assertNotIn("agent_lifecycle.workflow.controller", modules)
                     self.assertNotIn("agent_lifecycle.workflow.task_transitions", modules)
                     self.assertNotIn("agent_lifecycle.cli.dispatch_lifecycle", modules)
+                    self._assert_module_family_absent(modules, "agent_lifecycle.changesets")
             self.assertEqual(state.read_bytes(), before)
             self.assertFalse(state.with_name("events.jsonl").exists())
 

@@ -18,8 +18,7 @@ from agent_lifecycle.followup import (
 from agent_lifecycle.workflow.state import load_state
 
 
-def add_followup_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    followup = subparsers.add_parser("followup", help="follow-up register commands")
+def add_followup_parser(followup: argparse.ArgumentParser) -> None:
     followup_sub = followup.add_subparsers(dest="followup_command", required=True)
     check = followup_sub.add_parser("check")
     check.add_argument("--register", required=True)

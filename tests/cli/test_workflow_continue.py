@@ -7,10 +7,12 @@ import shutil
 import tempfile
 import time
 import unittest
-from contextlib import ExitStack, chdir
+from contextlib import ExitStack, chdir, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest import mock
 
+from agent_lifecycle.cli import main
 from agent_lifecycle.contracts.workflow_storage_context import StorageOperation
 from tests.workflow.test_continuation_batch import _write_batch_bundle
 from tests.workflow.test_transaction_projection import _bundle as _initialization_bundle
@@ -21,6 +23,67 @@ from .helpers import _run_cli
 
 
 class WorkflowContinueCliTests(unittest.TestCase):
+    def test_workflow_init_help_describes_package_root_base_and_defaults(self) -> None:
+        stdout = StringIO()
+        with redirect_stdout(stdout), self.assertRaises(SystemExit) as exited:
+            main(["workflow", "init", "--help"])
+        self.assertEqual(exited.exception.code, 0)
+        help_text = " ".join(stdout.getvalue().split())
+        self.assertIn("Path relative to the directory containing the state file.", help_text)
+        self.assertIn("With --manifest, defaults to the relative path to the selected repository root.", help_text)
+        self.assertIn("Without --manifest, defaults to '.'.", help_text)
+
+    def test_composed_initialization_cli_resolves_package_root_from_state_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            manifest = _initialization_bundle(root)
+            state = "work/controller/run.state.json"
+            args = [
+                "workflow",
+                "init",
+                "--state",
+                state,
+                "--manifest",
+                str(manifest),
+                "--run-id",
+                "unit-run",
+                "--package-id",
+                "canonical-fixture",
+            ]
+            before = _inventory(root)
+            wrong_roots = [(".", "work/controller")]
+            if os.name == "posix":
+                wrong_roots.append(("bad\udcff", r"work/controller/bad\udcff"))
+            with chdir(root):
+                for selector, resolved in wrong_roots:
+                    with self.subTest(selector=selector):
+                        code, refused = _run_cli([*args, "--package-root", selector])
+                        self.assertEqual(code, 2, refused)
+                        self.assertEqual(refused["code"], "execution-target-selector-mismatch")
+                        self.assertEqual(
+                            refused["details"],
+                            {
+                                "stateDirectory": "work/controller",
+                                "resolvedPackageRoot": resolved,
+                                "expectedPackageRoot": root.as_posix(),
+                            },
+                        )
+                        self.assertEqual(before, _inventory(root))
+                        self.assertFalse((root / "work").exists())
+
+                code, derived = _run_cli(args)
+                self.assertEqual(code, 0, derived)
+                self.assertEqual(before, _inventory(root))
+                self.assertFalse((root / "work").exists())
+                code, explicit = _run_cli([*args, "--package-root", "../.."])
+                self.assertEqual(code, 0, explicit)
+                self.assertEqual(before, _inventory(root))
+                self.assertFalse((root / "work").exists())
+
+            self.assertEqual(derived["statePath"], state)
+            self.assertEqual(derived["planIdentity"]["statePackageRoot"], "../..")
+            self.assertEqual(derived["bindingDigest"], explicit["bindingDigest"])
+
     def test_composed_cli_guard_and_selector_refusals_leave_every_output_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

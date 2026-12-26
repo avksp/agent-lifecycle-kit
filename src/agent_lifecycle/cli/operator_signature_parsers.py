@@ -7,8 +7,7 @@ import argparse
 from agent_lifecycle.contracts.operator_signature_schemas import KINDS
 
 
-def add_operator_signature_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    group = subparsers.add_parser("operator-signature", help="prepare or verify public detached decisions")
+def add_operator_signature_parser(group: argparse.ArgumentParser) -> None:
     actions = group.add_subparsers(dest="operator_signature_command", required=True)
     for action in ("request", "verify"):
         parser = actions.add_parser(action)

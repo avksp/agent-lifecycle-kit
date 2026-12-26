@@ -10,8 +10,10 @@ import unittest
 from contextlib import chdir
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from agent_lifecycle.contracts import canonical_bytes, canonical_digest, sha256_hex
+from agent_lifecycle.contracts.paths import read_stable_repository_file
 from tests.cli.helpers import _run_cli
 from tests.cli.test_artifact_authoring_commands import _write_draft
 from tests.cli.test_external_consumer_contract import PublicCliConsumer
@@ -197,6 +199,117 @@ class PlanReviewAdmissionTests(unittest.TestCase):
         self.assertEqual(code, 0, lock)
         self.assertTrue(lock["filesystemVerified"])
 
+    def test_unknown_usage_warns_and_allows_bound_review_and_lock(self) -> None:
+        f = self.fixture
+        f.snapshot["startedAbsentFromGross"] = [{"operationId": "subscription", "unreportedTokens": None}]
+        f.write_budget(f.snapshot)
+        code, receipt = f.preflight()
+        self.assertEqual((code, receipt["status"]), (0, "READY"))
+        self.assertEqual(receipt["budgetDecision"], {
+            "status": "READY", "reasonCode": "BUDGET_USAGE_UNAVAILABLE",
+            "lowerBoundTokens": 90, "upperBoundTokens": None,
+        })
+        self.assertEqual((f.root / "work/preflight.json").read_bytes(), canonical_bytes(receipt) + b"\n")
+        self.assertFalse(receipt["authorityClaimed"] or receipt["modelCallsStarted"])
+        self.assertFalse((f.root / "unexpected-launch").exists())
+        code, lock = f.lock(strict=True, packet_hash=f.packet_hash)
+        self.assertEqual(code, 0, lock)
+        self.assertTrue(lock["filesystemVerified"])
+
+    def test_unknown_usage_keeps_measured_amounts_and_distinguishes_zero(self) -> None:
+        f = self.fixture
+        for index, (prior, current, amount, floor) in enumerate(
+            [(79, None, 1, 90), (None, 79, 1, 90), (None, None, 3, 13), (79, 80, 0, 90)]
+        ):
+            with self.subTest(index=index):
+                f.write_budget(dict(f.snapshot, previousGrossTokens=prior, grossTokens=current,
+                                    startedAbsentFromGross=[{"operationId": "partial", "unreportedTokens": amount}]))
+                code, receipt = f.preflight(f"work/preflight-{index}.json")
+                self.assertEqual((code, receipt["status"]), (0, "READY"))
+                decision = receipt["budgetDecision"]
+                self.assertEqual(decision["lowerBoundTokens"], floor)
+                self.assertEqual(decision["upperBoundTokens"], 100 if amount == 0 else None)
+
+    def test_unknown_usage_preserves_independent_refusals(self) -> None:
+        f = self.fixture
+        f.snapshot["startedAbsentFromGross"] = [
+            {"operationId": "subscription", "unreportedTokens": None},
+            {"operationId": "known", "unreportedTokens": 2},
+        ]
+        for change, status, reason in (
+            ({"ceilingTokens": 91}, "INSUFFICIENT", "BUDGET_LOWER_BOUND_EXCEEDS_CEILING"),
+            ({}, "DEFERRED", "BUDGET_UPPER_BOUND_EXCEEDS_CEILING"),
+            ({"coldCacheBound": dict(f.snapshot["coldCacheBound"], commandDigest="a" * 64)},
+             "DEFERRED", "BUDGET_UPPER_BOUND_UNQUALIFIED"),
+            ({"grossTokens": False}, "DEFERRED", "BUDGET_OBSERVATION_INVALID"),
+            ({"grossTokens": 78}, "DEFERRED", "BUDGET_OBSERVATION_INVALID"),
+            ({"reserves": [{"operationId": "subscription", "tokens": 2}]}, "DEFERRED", "BUDGET_OBSERVATION_INVALID"),
+        ):
+            with self.subTest(change=change):
+                f.write_budget({**f.snapshot, **change})
+                result = self.assert_budget_refusal(status, reason)["budgetDecision"]
+                self.assertIsNone(result["upperBoundTokens"])
+                if reason != "BUDGET_OBSERVATION_INVALID":
+                    self.assertEqual(result["lowerBoundTokens"], 92)
+
+    def test_unknown_usage_does_not_hide_changed_review_command_at_lock(self) -> None:
+        f = self.fixture
+        f.snapshot["startedAbsentFromGross"] = [{"operationId": "subscription", "unreportedTokens": None}]
+        for estimate, ceiling, status, reason in [
+            (11, 100, "DEFERRED", "BUDGET_UPPER_BOUND_EXCEEDS_CEILING"),
+            (10, 89, "INSUFFICIENT", "BUDGET_LOWER_BOUND_EXCEEDS_CEILING"),
+        ]:
+            f.write_budget(dict(f.snapshot, ceilingTokens=ceiling,
+                                coldCacheBound=dict(f.snapshot["coldCacheBound"], tokens=estimate)))
+            self.assertIsNone(self.assert_budget_refusal(status, reason)["budgetDecision"]["upperBoundTokens"])
+        f.write_budget(f.snapshot)
+        self.assertEqual(f.preflight()[1]["status"], "READY")
+        f.command["argv"].append("changed")
+        write_json(f.root / "request.json", f.request)
+        code, result = f.lock(strict=True, packet_hash=f.packet_hash)
+        self.assertEqual((code, result["code"]), (2, "review-preflight-report-mismatch"))
+        self.assertFalse((f.root / f.manifest).with_name("plan.lock.json").exists())
+
+    def test_declared_review_input_is_checked_before_receipt_and_lock(self) -> None:
+        f = self.fixture
+        path = f.root / "reference.md"
+        original = path.read_bytes()
+        f.request["requiredInputs"] = [{"path": "reference.md", "bytes": len(original), "sha256": sha256_hex(original)}]
+        write_json(f.root / "request.json", f.request)
+        path.unlink()
+        before = f.inventory()
+        code, result = f.preflight()
+        self.assertEqual(code, 2, result)
+        self.assertEqual(result["code"], "review-preflight-input-drift")
+        self.assertEqual(f.inventory(), before)
+        self.assertFalse((f.root / "work/preflight.json").exists())
+
+        path.write_bytes(original)
+        code, receipt = f.preflight()
+        self.assertEqual(code, 0, receipt)
+        self.assertEqual(receipt["status"], "READY")
+        self.assertEqual(receipt["commandDigest"], canonical_digest(f.command))
+        self.assertFalse((f.root / "unexpected-launch").exists())
+        path.write_bytes(original.swapcase())
+        code, result = f.lock(strict=True, packet_hash=f.packet_hash)
+        self.assertEqual(code, 2, result)
+        self.assertEqual(result["code"], "review-preflight-input-drift")
+        self.assertFalse((f.root / f.manifest).with_name("plan.lock.json").exists())
+
+    def test_invalid_declared_inputs_leave_preflight_unchanged(self) -> None:
+        f = self.fixture
+        raw = (f.root / "reference.md").read_bytes()
+        exact = {"path": "reference.md", "bytes": len(raw), "sha256": sha256_hex(raw)}
+        for inputs in (None, [exact, exact], [{**exact, "bytes": 262145}], [{**exact, "path": chr(0xD800)}]):
+            with self.subTest(inputs=inputs):
+                f.request["requiredInputs"] = inputs
+                (f.root / "request.json").write_text(json.dumps(f.request, ensure_ascii=True), encoding="utf-8")
+                before = f.inventory()
+                code, result = f.preflight()
+                self.assertEqual(code, 2, result)
+                self.assertEqual(result["code"], "review-preflight-inputs-invalid")
+                self.assertEqual(f.inventory(), before)
+
     def test_started_work_above_lower_bound_refuses_exact_fit(self) -> None:
         f = self.fixture
         f.snapshot.update(grossTokens=90, startedAbsentFromGross=[{"operationId": "started", "unreportedTokens": 1}])
@@ -324,3 +437,25 @@ class PlanReviewAdmissionTests(unittest.TestCase):
         self.assertEqual((code, receipt["code"]), (2, "review-preflight-review-exists"))
         self.assertEqual(f.inventory(), before)
         self.assertEqual(report.readlink(), target_before)
+
+
+class InProcessReviewAdmissionInputErrors(unittest.TestCase):
+    def test_unavailable_review_input_reports_a_typed_error_without_a_receipt(self) -> None:
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        f = ReviewAdmissionFixture(Path(directory).resolve())
+        raw = (f.root / "reference.md").read_bytes()
+        f.request["requiredInputs"] = [{"path": "reference.md", "bytes": len(raw), "sha256": sha256_hex(raw)}]
+        write_json(f.root / "request.json", f.request)
+        before = f.inventory()
+
+        def read(root, relative, **kwargs):
+            if relative == "reference.md":
+                raise PermissionError("fixture permission denied")
+            return read_stable_repository_file(root, relative, **kwargs)
+
+        with patch("agent_lifecycle.cli.plan_lock_commands.read_stable_repository_file", side_effect=read):
+            code, result = f.preflight()
+        self.assertEqual(code, 2, result)
+        self.assertEqual(result["code"], "review-preflight-input-drift")
+        self.assertEqual(result["details"], {"index": 0, "cause": "repository-input-read-failed"})
+        self.assertEqual(f.inventory(), before)

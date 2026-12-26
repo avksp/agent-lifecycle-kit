@@ -94,6 +94,44 @@ class CliPlanVerificationTests(unittest.TestCase):
                 self.assertFalse((root / "unexpected-command").exists())
                 self.assertEqual({path.name: path.read_bytes() for path in manifest_path.parent.iterdir()}, original)
 
+    def test_plan_check_bounds_display_only_artifact_root_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest_path, lock_path, _ = _write_inputs(Path(tmp))
+            manifest = json.loads(manifest_path.read_bytes())
+            manifest["package"]["artifactRoot"] = "work/current"
+            workstream = manifest["workstreams"][0]
+            workstream["writes"].append("work/current-old")
+            workstream["artifactPaths"] = {
+                "result": "work/accepted/{attempt}/result.json",
+                "review": "work/accepted/{attempt}/review.json",
+            }
+            evidence_ids = [f"EV-{index:02}" for index in range(1, 21)]
+            oversized_id = "EV-" + "x" * (64 * 1024)
+            workstream["evidenceIds"] = [oversized_id, *evidence_ids]
+            manifest["acceptance"]["evidence"] = [
+                {"id": evidence_id, "required": True, "artifactPath": f"work/current-old/{evidence_id}.json"}
+                for evidence_id in evidence_ids
+            ]
+            manifest["acceptance"]["evidence"].insert(
+                0, {"id": oversized_id, "required": True, "artifactPath": "work/current-old/large-id.json"}
+            )
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            lock = json.loads(lock_path.read_bytes())
+            lock["manifestHash"] = canonical_digest(manifest)
+            lock_path.write_text(json.dumps(lock), encoding="utf-8")
+            before = manifest_path.read_bytes(), lock_path.read_bytes()
+
+            code, payload = _run_cli(["plan", "check", "--manifest", str(manifest_path), "--lock", str(lock_path)])
+
+            self.assertEqual(code, 0, payload)
+            self.assertEqual(payload["manifest"]["planDigest"], lock["manifestHash"])
+            self.assertEqual(payload["blockers"], [])
+            diagnostics = payload["diagnostics"]
+            self.assertEqual([item["context"]["evidenceId"] for item in diagnostics], evidence_ids[:16])
+            self.assertEqual({item["severity"] for item in diagnostics}, {"info"})
+            self.assertEqual({item["context"]["taskArtifactPaths"] for item in diagnostics}, {"explicit"})
+            self.assertEqual((manifest_path.read_bytes(), lock_path.read_bytes()), before)
+
     def test_plan_verify_rejects_malformed_path_lists_with_exact_loci(self) -> None:
         cases = (
             ("readOnly", False, "boolean", False),

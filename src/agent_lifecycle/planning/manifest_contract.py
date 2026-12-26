@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from typing import Any
 
-from agent_lifecycle.contracts import LifecycleError, canonical_digest
+from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest
 from agent_lifecycle.contracts.authority_text import require_manifest_text
 from agent_lifecycle.contracts.immutable_input_schemas import validate_a5_plan_policy, validate_a5_policy
 from agent_lifecycle.contracts.operator_signature_schemas import require_operator_authority
 from agent_lifecycle.contracts.ownership_paths import (
     authority_paths_overlap,
+    is_under_authority_path,
     normalize_authority_path,
     require_declared_output_footprint,
     require_manifest_authority_paths,
@@ -205,6 +207,8 @@ _JSON_TYPE_NAMES = {
     int: "integer",
     float: "number",
 }
+_MAX_ARTIFACT_ROOT_DIAGNOSTICS = 16
+_MAX_ARTIFACT_ROOT_DIAGNOSTIC_BYTES = 64 * 1024
 
 
 def validate_plan_manifest_contract(manifest: dict[str, Any]) -> dict[str, Any]:
@@ -328,6 +332,94 @@ def require_plan_artifact_paths(manifest: dict[str, Any]) -> None:
     blockers = _artifact_path_blockers(manifest)
     if blockers:
         raise LifecycleError("plan-artifact-paths-invalid", "plan artifact paths are invalid", {"blockers": blockers})
+
+
+def plan_artifact_root_diagnostics(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    """Describe out-of-root evidence in manifest order within the display budget."""
+    package = manifest.get("package")
+    acceptance = manifest.get("acceptance")
+    workstreams = manifest.get("workstreams")
+    evidence = acceptance.get("evidence") if isinstance(acceptance, dict) else None
+    root = _concrete_evidence_path(package.get("artifactRoot")) if isinstance(package, dict) else None
+    if root is None or not isinstance(evidence, list) or not isinstance(workstreams, list):
+        return []
+
+    owners = _diagnostic_evidence_owners(workstreams)
+    declarations = _required_artifact_declarations(evidence)
+    declared = Counter(evidence_id for _, evidence_id, _ in declarations)
+    diagnostics: list[dict[str, Any]] = []
+    remaining_bytes = _MAX_ARTIFACT_ROOT_DIAGNOSTIC_BYTES - len(b"[]")
+    for index, evidence_id, path in declarations:
+        if declared[evidence_id] != 1 or is_under_authority_path(path, root):
+            continue
+        assigned = owners.get(evidence_id, [])
+        if len(assigned) != 1:
+            continue
+        workstream_id, writes, explicit = assigned[0]
+        if not isinstance(workstream_id, str) or not workstream_id.strip():
+            continue
+        if not any(is_under_authority_path(path, prefix) for prefix in writes):
+            continue
+        diagnostic = {
+            "code": "plan-evidence-outside-artifact-root",
+            "severity": "info" if explicit else "warning",
+            "message": "Required evidence in the workstream's writes is outside package.artifactRoot.",
+            "context": {
+                "evidenceId": evidence_id,
+                "workstreamId": workstream_id,
+                "artifactRoot": root,
+                "artifactPath": path,
+                "sourceField": f"acceptance.evidence[{index}].artifactPath",
+                "taskArtifactPaths": "explicit" if explicit else "defaulted",
+            },
+        }
+        separator_bytes = 1 if diagnostics else 0
+        diagnostic_bytes = len(canonical_bytes(diagnostic)) + separator_bytes
+        if diagnostic_bytes > remaining_bytes:
+            continue
+        remaining_bytes -= diagnostic_bytes
+        diagnostics.append(diagnostic)
+        if len(diagnostics) == _MAX_ARTIFACT_ROOT_DIAGNOSTICS:
+            break
+    return diagnostics
+
+
+def _diagnostic_evidence_owners(workstreams: list[Any]) -> dict[str, list[tuple[Any, list[str], bool]]]:
+    owners: dict[str, list[tuple[Any, list[str], bool]]] = defaultdict(list)
+    for workstream in workstreams:
+        evidence_ids = workstream.get("evidenceIds") if isinstance(workstream, dict) else None
+        if not isinstance(evidence_ids, list):
+            continue
+        writes = workstream.get("writes")
+        prefixes = [_concrete_evidence_path(path) for path in writes] if isinstance(writes, list) else []
+        owner = (workstream.get("id"), [path for path in prefixes if path is not None], "artifactPaths" in workstream)
+        for evidence_id in {item for item in evidence_ids if isinstance(item, str) and item}:
+            owners[evidence_id].append(owner)
+    return owners
+
+
+def _required_artifact_declarations(evidence: list[Any]) -> list[tuple[int, str, str]]:
+    declarations = []
+    for index, entry in enumerate(evidence):
+        if not isinstance(entry, dict) or entry.get("required") is not True:
+            continue
+        evidence_id = entry.get("id")
+        if not isinstance(evidence_id, str) or not evidence_id.strip():
+            continue
+        path = _concrete_evidence_path(entry.get("artifactPath"))
+        if path is not None:
+            declarations.append((index, evidence_id, path))
+    return declarations
+
+
+def _concrete_evidence_path(path: Any) -> str | None:
+    if not isinstance(path, str) or "{" in path or "}" in path:
+        return None
+    try:
+        return normalize_authority_path(path)
+    except LifecycleError:
+        # A display advisory cannot add validation to a previously accepted plan.
+        return None
 
 
 def _artifact_path_blockers(manifest: dict[str, Any]) -> list[dict[str, Any]]:

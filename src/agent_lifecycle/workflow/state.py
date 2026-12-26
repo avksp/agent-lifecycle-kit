@@ -7,7 +7,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from agent_lifecycle.changesets.git_meta import GIT_META_PIN_PATHS, capture_git_meta_pins
 from agent_lifecycle.contracts import LifecycleError
 from agent_lifecycle.contracts.canonical import canonical_bytes, canonical_digest, prepare_json_object
 from agent_lifecycle.contracts.persistence import replace_private_json as write_json_replace_private
@@ -165,6 +164,8 @@ _GIT_META_PIN_DIGEST = re.compile(r"[0-9a-f]{64}")
 def record_git_meta_pins(task: dict[str, Any], repository_root: Path) -> dict[str, str | None]:
     """Pin the repository-local Git metadata that shapes Git reports on the task's state."""
 
+    from agent_lifecycle.changesets.git_meta import capture_git_meta_pins
+
     pins = capture_git_meta_pins(repository_root)
     task[GIT_META_PINS_FIELD] = dict(pins)
     return pins
@@ -180,6 +181,9 @@ def require_git_meta_pins(task: dict[str, Any], repository_root: Path) -> None:
 
     if GIT_META_PINS_FIELD not in task:
         return
+
+    from agent_lifecycle.changesets.git_meta import GIT_META_PIN_PATHS, capture_git_meta_pins
+
     pinned = task[GIT_META_PINS_FIELD]
     if (
         not isinstance(pinned, dict)

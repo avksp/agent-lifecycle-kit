@@ -22,10 +22,9 @@ def _add_operator_claim_argument(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _add_start_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+def _add_start_parser(start: argparse.ArgumentParser) -> None:
     from agent_lifecycle.adapter_sessions import START_MODES
 
-    start = subparsers.add_parser("start", help="start or resume an ALK lifecycle action")
     start.add_argument("--adapter")
     start.add_argument(
         "--stage",
@@ -77,8 +76,7 @@ def _add_start_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPa
     )
 
 
-def _add_host_launch_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    host_launch = subparsers.add_parser("host-launch", help="inspect or preflight an operator-local host profile")
+def _add_host_launch_parser(host_launch: argparse.ArgumentParser) -> None:
     host_launch_sub = host_launch.add_subparsers(dest="host_launch_command", required=True)
     for command in ("inspect", "preflight"):
         child = host_launch_sub.add_parser(command)
@@ -97,8 +95,7 @@ def _add_host_launch_parser(subparsers: argparse._SubParsersAction[argparse.Argu
     qualification.add_argument("--out")
 
 
-def _add_schema_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    schema = subparsers.add_parser("schema", help="inspect bundled JSON schemas")
+def _add_schema_parser(schema: argparse.ArgumentParser) -> None:
     schema_sub = schema.add_subparsers(dest="schema_command", required=True)
     schema_list = schema_sub.add_parser("list")
     schema_list.add_argument("--scope", choices=["all", "core"], default="all")
@@ -106,11 +103,10 @@ def _add_schema_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentP
     show.add_argument("schema_id")
 
 
-def _add_review_mesh_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+def _add_review_mesh_parser(review_mesh: argparse.ArgumentParser) -> None:
     from agent_lifecycle.contracts.review_mesh_schemas import REVIEW_MESH_MODE_IDS
     from agent_lifecycle.review_mesh.operator_templates import REVIEW_MESH_OPERATOR_TEMPLATE_IDS
 
-    review_mesh = subparsers.add_parser("review-mesh", help="optional Review Mesh commands")
     review_mesh_sub = review_mesh.add_subparsers(dest="review_mesh_command", required=True)
     template_list = review_mesh_sub.add_parser("template-list")
     template_list.add_argument("--out")
@@ -262,7 +258,13 @@ def _add_workflow_state_parsers(
     workflow_init.add_argument("--state", required=True)
     workflow_init.add_argument("--run-id", required=True)
     workflow_init.add_argument("--package-id", required=True)
-    workflow_init.add_argument("--package-root")
+    workflow_init.add_argument(
+        "--package-root",
+        help=(
+            "Path relative to the directory containing the state file. With --manifest, "
+            "defaults to the relative path to the selected repository root. Without --manifest, defaults to '.'."
+        ),
+    )
     workflow_init.add_argument("--event-log")
     workflow_init.add_argument("--manifest")
     workflow_init.add_argument("--source-revision")
@@ -288,12 +290,20 @@ def _add_workflow_state_parsers(
     workflow_legacy.add_argument("--output", "--out", dest="output", required=True)
     workflow_legacy.add_argument("--expected-sha256")
     workflow_legacy.add_argument("--max-input-bytes", type=int, default=1_048_576)
-    workflow_status = workflow_sub.add_parser("status")
-    workflow_status.add_argument("--state", required=True)
-    workflow_status.add_argument("--digest-prefix-length", type=int)
-    workflow_status.add_argument("--full", action="store_true")
-    workflow_next = workflow_sub.add_parser("next")
-    workflow_next.add_argument("--state", required=True)
+    workflow_status = workflow_sub.add_parser("status", help="show compact workflow status")
+    workflow_status.add_argument("--state", required=True, help="path to the workflow state file")
+    workflow_status.add_argument(
+        "--digest-prefix-length",
+        type=int,
+        help="minimum display prefix length (4 to 64) for digests, preserving full hashes",
+    )
+    workflow_status.add_argument(
+        "--full",
+        action="store_true",
+        help="include the complete workflow state in the response",
+    )
+    workflow_next = workflow_sub.add_parser("next", help="show the next action without changing workflow state")
+    workflow_next.add_argument("--state", required=True, help="path to the workflow state file")
     workflow_run = workflow_sub.add_parser("run")
     workflow_run.add_argument("--state", required=True)
     workflow_run.add_argument("--manifest", required=True)
@@ -427,11 +437,12 @@ def _add_workflow_review_parsers(
         help="retain REWORK evidence and pause for a replacement plan when retry is disabled or exhausted",
     )
     add_progress_hook_args(workflow_outcome)
+    source_help = "Full plan base from workflow status (sourceRevision). The checked commit may differ."
     workflow_final_outcome = workflow_sub.add_parser("final-audit-outcome")
     workflow_final_outcome.add_argument("--state", required=True)
     workflow_final_outcome.add_argument("--operation-id", required=True)
     workflow_final_outcome.add_argument("--expected-revision", required=True, type=int)
-    workflow_final_outcome.add_argument("--source-revision", required=True)
+    workflow_final_outcome.add_argument("--source-revision", required=True, help=source_help)
     workflow_final_outcome.add_argument("--final-audit", required=True)
     workflow_final_outcome.add_argument(
         "--verdict",
@@ -447,7 +458,7 @@ def _add_workflow_review_parsers(
     _add_operator_claim_argument(workflow_finalize)
     workflow_finalize.add_argument("--operation-id", required=True)
     workflow_finalize.add_argument("--expected-revision", required=True, type=int)
-    workflow_finalize.add_argument("--source-revision", required=True)
+    workflow_finalize.add_argument("--source-revision", required=True, help=source_help)
     workflow_finalize.add_argument("--final-audit", required=True)
     workflow_finalize.add_argument("--proof", required=True)
     workflow_finalize.add_argument("--proof-integrity")
@@ -461,18 +472,11 @@ def _add_workflow_review_parsers(
     add_progress_hook_args(workflow_finalize)
 
 
-def _add_workflow_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+def _add_workflow_parser(workflow: argparse.ArgumentParser) -> None:
     from agent_lifecycle.cli.workflow_task_parsers import add_workflow_task_parsers
 
-    workflow = subparsers.add_parser("workflow", help="workflow commands")
     workflow_sub = workflow.add_subparsers(dest="workflow_command", required=True)
     _add_workflow_state_parsers(workflow_sub)
     _add_workflow_control_parsers(workflow_sub)
     add_workflow_task_parsers(workflow_sub)
     _add_workflow_review_parsers(workflow_sub)
-
-
-def _add_project_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    from agent_lifecycle.cli.project import add_project_parser
-
-    add_project_parser(subparsers)
