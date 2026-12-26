@@ -61,21 +61,20 @@ class RiskExecutionGateTests(unittest.TestCase):
             deadline = datetime.fromisoformat(task["attemptDeadlineAt"].replace("Z", "+00:00"))
             self.assertEqual((deadline - started).total_seconds(), 120)
 
-    def test_task_result_enforces_all_bound_caps(self) -> None:
-        overages = {
-            "billableTokens": (1001, "model-usage-validation-failed"),
-            "invocations": (3, "risk-usage-cap-exceeded"),
-            "wallSeconds": (121, "risk-usage-cap-exceeded"),
-        }
-        for metric, (value, expected_code) in overages.items():
-            with self.subTest(metric=metric), tempfile.TemporaryDirectory() as tmp:
+    def test_token_warning_does_not_waive_other_caps(self) -> None:
+        for metric, value, tokens in (("invocations", 3, 120), ("wallSeconds", 121, 120),
+                                      ("invocations", 3, 1001), ("wallSeconds", 121, 1001)):
+            with self.subTest(metric=metric, tokens=tokens), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 state_path, profile, result_path, usage_path = _started_risk_attempt(root)
                 receipt = _model_usage_receipt(profile["modelRoute"])
                 receipt["usage"]["invocations"] = 1
+                receipt["usage"]["billableTokens"] = tokens
                 receipt["usage"][metric] = value
                 write_json_create(root / usage_path, receipt)
 
+                events = root / "events.jsonl"
+                before = state_path.read_bytes(), events.read_bytes()
                 with self.assertRaises(LifecycleError) as raised:
                     commit_task_result(
                         state_path,
@@ -88,8 +87,32 @@ class RiskExecutionGateTests(unittest.TestCase):
                         reason="done",
                     )
 
-                self.assertEqual(raised.exception.code, expected_code)
+                self.assertEqual(raised.exception.code, "risk-usage-cap-exceeded")
+                self.assertEqual((state_path.read_bytes(), events.read_bytes()), before)
                 self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["tasks"][0]["status"], "RUNNING")
+
+    def test_risk_overrun_keeps_comparison_and_missing_invocation_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state, profile, result_path, usage_path = _started_risk_attempt(root)
+            receipt = _model_usage_receipt(profile["modelRoute"])
+            receipt["usage"] = {"billableTokens": 1001}
+            write_json_create(root / usage_path, receipt)
+            commit_task_result(
+                state, task_id="WS-01", operation_id="result-op", expected_revision=2,
+                source_revision="source", result_path=result_path, model_usage_receipt_path=usage_path,
+                reason="done",
+            )
+            task = json.loads(state.read_bytes())["tasks"][0]
+            self.assertEqual(task["status"], "VERIFYING")
+            risk = task["modelUsageReceipt"]["riskValidation"]
+            digest = risk.pop("validationDigest")
+            self.assertEqual(digest, canonical_digest(risk))
+            self.assertEqual(risk["status"], "FAIL")
+            self.assertEqual({w["code"] for w in risk["warnings"]},
+                             {"model-usage-unavailable", "model-usage-token-overrun"})
+            failed = [c for c in risk["checks"] if c["status"] == "FAIL"]
+            self.assertEqual(failed, [{"id": "risk-cap-billableTokens", "status": "FAIL", "value": 1001, "limit": 1000}])
 
     def test_invalid_reported_invocations_are_rejected(self) -> None:
         for value in (-1, True, "1", 1.5):

@@ -613,6 +613,117 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
             self.assertEqual(stored_task["modelUsageReceipt"]["modelClass"], "standard-code")
             self.assertEqual(stored_task["modelUsageReceipt"]["validation"]["status"], "PASS")
 
+    def _usage_attempt(self, root, tokens, *, ceiling=None, extra=None, binding=None, version=WORKFLOW_STATE_V7):
+        state = _write_state(root, phase="RUNNING", schema_version=version)
+        route = _model_route()
+        _set_task_model_route(state, route)
+        start_task(state, task_id="WS-01", operation_id="start-op", expected_revision=1,
+                   source_revision="source", reason="launch")
+        if binding:
+            data = json.loads(state.read_bytes())
+            caps = {"maxBillableTokens": 100, "maxInvocations": 2, "maxWallSeconds": 120}
+            data["tasks"][0][binding] = {"resourceCaps": caps}
+            _write_canonical_fixture(state, data)
+        base = "work/WS-01/attempt-1/"
+        result = _result(attempt=1)
+        receipt = _model_usage_receipt(route)
+        receipt["usage"] = {"billableTokens": tokens}
+        receipt.update(extra or {})
+        write_json_create(root / base / "task-result.json", result)
+        write_json_create(root / base / "model-usage-receipt.json", receipt)
+        if ceiling is not None:
+            limits = {"billableTokens": ceiling, "toolCalls": 1}
+            write_json_create(root / "limits.json", {"hardCeilings": {"S1": limits, "S2": limits}})
+        args = dict(task_id="WS-01", operation_id="result-op", expected_revision=2, source_revision="source",
+                    result_path=base + "task-result.json", model_usage_receipt_path=base + "model-usage-receipt.json",
+                    budget_targets_path="limits.json" if ceiling is not None else None, reason="done")
+        return state, args, receipt, result
+
+    def test_token_comparisons_survive_review_and_acceptance(self) -> None:
+        route = {"id": "route-max-billable-tokens", "limit": 120000}
+        hard = {"id": "hard-ceiling-billableTokens", "limit": 100, "tier": "S1"}
+        for tokens, ceiling, failures in (
+            (120000, 120000, []), (120001, None, [route]), (101, 100, [hard]), (120001, 100, [route, hard]),
+        ):
+            with self.subTest(tokens=tokens, ceiling=ceiling), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state, args, receipt, result = self._usage_attempt(root, tokens, ceiling=ceiling)
+                commit_task_result(state, **args)
+                task = json.loads(state.read_bytes())["tasks"][0]
+                self.assertEqual(task["status"], "VERIFYING")
+                recorded = task["modelUsageReceipt"]
+                self.assertEqual(recorded["usage"], receipt["usage"])
+                validation = recorded["validation"]
+                self.assertEqual(validation["status"], "FAIL" if failures else "PASS")
+                self.assertEqual(validation["warnings"][0]["code"], "model-usage-unavailable")
+                expected = [dict(item, status="FAIL", value=tokens) for item in failures]
+                self.assertEqual([c for c in validation.get("checks", []) if c["status"] == "FAIL"], expected)
+                warnings = [{"code": "model-usage-token-overrun", "checks": expected}] if failures else []
+                self.assertEqual(validation["warnings"][1:], warnings)
+                review_path = "work/WS-01/attempt-1/task-review.json"
+                write_json_create(root / review_path, _review(attempt=1, result_hash=canonical_digest(result)))
+                accept_task(state, task_id="WS-01", operation_id="accept-op", expected_revision=3,
+                            review_path=review_path, reason="accepted")
+                accepted = json.loads(state.read_bytes())["tasks"][0]
+                self.assertEqual(accepted["status"], "ACCEPTED")
+                self.assertEqual(accepted["modelUsageReceipt"], recorded)
+                self.assertEqual(accepted["modelRoute"], _model_route())
+
+    def test_absent_null_and_zero_tokens_remain_distinct_at_commit(self) -> None:
+        missing = ["cumulativeContextBytes", "inputTokens", "outputTokens", "toolCalls", "wallSeconds"]
+        for usage in ({}, {"billableTokens": None}, {"billableTokens": 0}):
+            with self.subTest(usage=usage), tempfile.TemporaryDirectory() as tmp:
+                state, args, _, _ = self._usage_attempt(Path(tmp), None, extra={"usage": usage})
+                commit_task_result(state, **args)
+                task = json.loads(state.read_bytes())["tasks"][0]
+                self.assertEqual(task["status"], "VERIFYING")
+                recorded = task["modelUsageReceipt"]
+                self.assertEqual(recorded["usage"], usage)
+                validation = recorded["validation"]
+                self.assertEqual(validation["status"], "PASS")
+                fields = ["billableTokens", *missing] if usage.get("billableTokens") is None else missing
+                self.assertEqual(validation["warnings"], [{"code": "model-usage-unavailable", "fields": fields}])
+
+    def test_token_warnings_do_not_waive_other_failures(self) -> None:
+        forged = {"warnings": [{"code": "model-usage-token-overrun"}]}
+        for tokens, limit, extra, version in (
+            (True, 0, {}, WORKFLOW_STATE_V7), (-1, 0, {}, WORKFLOW_STATE_V7),
+            (120001, True, {}, WORKFLOW_STATE_V7), (120001, -1, {}, WORKFLOW_STATE_V7),
+            (120001, 100, {"sddTier": "S2"}, WORKFLOW_STATE_V7),
+            (120001, 100, {**forged, "usage": {"billableTokens": 120001, "toolCalls": 2}}, WORKFLOW_STATE_V7),
+            (120001, 100, {**forged, "routeDecisionDigest": "8" * 64}, WORKFLOW_STATE_V7),
+            (120001, 100, {**forged, "attestation": {"source": "host", "status": "MISSING"}}, WORKFLOW_STATE_V7),
+            (120001, None, {}, WORKFLOW_STATE_V3),
+        ):
+            with self.subTest(tokens=tokens, limit=limit, extra=extra), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state, args, _, _ = self._usage_attempt(root, tokens, ceiling=limit, extra=extra, version=version)
+                events = root / "events.jsonl"
+                before = state.read_bytes(), events.read_bytes()
+                with self.assertRaises(LifecycleError):
+                    commit_task_result(state, **args)
+                self.assertEqual((state.read_bytes(), events.read_bytes()), before)
+
+    def test_independent_risk_or_strategy_overrun_does_not_change_route_status(self) -> None:
+        from agent_lifecycle.workflow.risk_execution_gate import validate_attempt_risk_usage
+
+        for binding in ("attemptRiskExecutionProfile", "attemptExecutionStrategy"):
+            with self.subTest(binding=binding), tempfile.TemporaryDirectory() as tmp:
+                state, args, receipt, _ = self._usage_attempt(Path(tmp), 101, binding=binding)
+                with self.assertRaises(LifecycleError):
+                    validate_attempt_risk_usage(json.loads(state.read_bytes())["tasks"][0], receipt)
+                commit_task_result(state, **args)
+                task = json.loads(state.read_bytes())["tasks"][0]
+                self.assertEqual(task["status"], "VERIFYING")
+                self.assertEqual(task["modelUsageReceipt"]["validation"]["status"], "PASS")
+                risk = task["modelUsageReceipt"]["riskValidation"]
+                digest = risk.pop("validationDigest")
+                self.assertEqual(digest, canonical_digest(risk))
+                self.assertEqual(risk["status"], "FAIL")
+                self.assertEqual(risk["warnings"][0]["checks"], [
+                    {"id": "risk-cap-billableTokens", "value": 101, "limit": 100, "status": "FAIL"}
+                ])
+
     def test_commit_result_rejects_model_usage_receipt_lineage_drift(self) -> None:
         # NEG-R03-08 Usage Receipt Drift
         with tempfile.TemporaryDirectory() as tmp:

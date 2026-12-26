@@ -16,7 +16,7 @@ from agent_lifecycle.policy.risk_execution import (
 )
 from agent_lifecycle.workflow.artifacts import artifact_identity, package_root
 from agent_lifecycle.workflow.attempt_budget_limits import USAGE_CAPS, cap_status
-from agent_lifecycle.workflow.model_usage import validate_attempt_model_route
+from agent_lifecycle.workflow.model_usage import token_overrun_warning, validate_attempt_model_route
 
 
 def load_task_risk_profile(
@@ -208,6 +208,17 @@ def validate_attempt_risk_usage(
 ) -> dict[str, Any] | None:
     """Enforce risk or adopted-strategy caps after usage validation succeeds."""
 
+    result = _evaluate_attempt_risk_usage(task, receipt, limited_validation=limited_validation)
+    if result and result["status"] == "FAIL":
+        raise LifecycleError(
+            "risk-usage-cap-exceeded", "risk-aware usage exceeded its bound caps", {"checks": result["checks"]}
+        )
+    return result
+
+
+def _evaluate_attempt_risk_usage(
+    task: dict[str, Any], receipt: dict[str, Any], *, limited_validation: dict[str, Any] | None
+) -> dict[str, Any] | None:
     profile = task.get("attemptRiskExecutionProfile")
     if not isinstance(profile, dict):
         profile = task.get("riskExecutionProfile")
@@ -264,17 +275,20 @@ def _validate_host_risk_usage(binding: dict[str, Any], receipt: dict[str, Any]) 
         value, limit = usage.get(metric), caps.get(field)
         status = cap_status(value, limit)
         checks.append({"id": "risk-cap-" + metric, "status": status, "value": value, "limit": limit})
-    if any(item["status"] == "FAIL" for item in checks):
+    warning = token_overrun_warning(checks, risk=True)
+    if not warning and any(item["status"] == "FAIL" for item in checks):
         raise LifecycleError("risk-usage-cap-exceeded", "risk-aware usage exceeded its bound caps", {"checks": checks})
-    body = {
+    body: dict[str, Any] = {
         "schemaVersion": "agent-risk-execution-usage-validation.v1",
-        "status": "PASS",
+        "status": "FAIL" if warning else "PASS",
         "profileDigest": binding.get("profileDigest"),
         "strategyDigest": binding.get("strategyDigest"),
         "checks": checks,
     }
+    if warning:
+        body["warnings"] = [warning]
     if invocations is None:
-        body["warnings"] = [{"code": "model-usage-unavailable", "fields": ["invocations"]}]
+        body.setdefault("warnings", []).append({"code": "model-usage-unavailable", "fields": ["invocations"]})
     return {**body, "validationDigest": canonical_digest(body)}
 
 
