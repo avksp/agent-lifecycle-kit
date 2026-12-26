@@ -413,6 +413,47 @@ class WorkflowContinuationTests(unittest.TestCase):
             self.assertEqual(len(events), 3)
             self.assertEqual(events[-1]["eventType"], "task-accepted")
 
+    def test_run_hold_precedes_deferred_audit_without_authorizing_rework(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest, state, result, review = _block_pending_review(root, audit_required=True, exhausted=True)
+            audit = build_implementation_audit_report(
+                manifest_path=manifest,
+                state_path=state,
+                task_id="WS-01",
+                result_path=result,
+                review_path=review,
+                changed_paths=[],
+            )
+            self.assertEqual(audit["verdict"], "REWORK")
+            path = "work/WS-01/attempt-1/implementation-audit.json"
+            write_json_create(root / path, audit)
+
+            def snapshot() -> dict[Path, bytes]:
+                return {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+            before = snapshot()
+            native = next_action(load_state(state))
+            for apply in (False, True):
+                receipt = _continue(
+                    manifest,
+                    state,
+                    operation_id="inspect",
+                    expected_revision=5,
+                    apply=apply,
+                    inputs={"review": review, "implementationAudit": path},
+                )
+                self.assertEqual(receipt["status"], "BLOCKED")
+                self.assertIsNone(receipt["action"])
+                self.assertNotIn("reviewRecoveryEligible", receipt)
+                self.assertFalse(any(receipt[k] for k in ("stateWritten", "modelCallsStarted", "hostLaunchStarted")))
+                self.assertEqual(snapshot(), before)
+                expected = ["implementation-audit-required"]
+                if not apply:
+                    self.assertEqual(receipt["nextAction"]["projectedAction"], native)
+                    expected.insert(0, "REMEDIATION_LIMIT_REACHED")
+                self.assertEqual([b["code"] for b in receipt["blockers"]], expected)
+
     def test_native_review_interruption_projects_recovery_eligibility_before_audit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -718,7 +759,7 @@ class WorkflowContinuationTests(unittest.TestCase):
 
 
 def _block_pending_review(
-    root: Path, *, audit_required: bool, pause_external: bool = False
+    root: Path, *, audit_required: bool, pause_external: bool = False, exhausted: bool = False
 ) -> tuple[Path, Path, str, str]:
     bundle = _write_audit_bundle(root, phase="RUNNING", task_status="READY", audit_required=audit_required)
     state_path = Path(bundle["statePath"])
@@ -763,9 +804,9 @@ def _block_pending_review(
         state_path,
         operation_id="interrupt",
         expected_revision=revision,
-        blocker_code="review-response-missing",
-        review_task_id="WS-01",
-        reason="review response missing",
+        blocker_code="REMEDIATION_LIMIT_REACHED" if exhausted else "review-response-missing",
+        review_task_id=None if exhausted else "WS-01",
+        reason="attempt limit reached" if exhausted else "review response missing",
     )
     return manifest_path, state_path, result_path, review_path
 

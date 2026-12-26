@@ -38,7 +38,7 @@ from agent_lifecycle.planning.task_compatibility import (
 from agent_lifecycle.planning.validation import validate_plan_manifest
 from agent_lifecycle.review_mesh.remediation import native_remedy_context
 from agent_lifecycle.specification import validate_completion_check
-from agent_lifecycle.workflow.adoption_paths import registered_outputs, require_available_revision_paths
+from agent_lifecycle.workflow.adoption_paths import default_artifacts, registered_outputs, require_available_revision_paths
 from agent_lifecycle.workflow.artifacts import (
     artifact_identity,
     package_root,
@@ -475,7 +475,7 @@ def _build_tasks(
             "reviewMesh": dict(workstream.get("reviewMesh", {}))
             if isinstance(workstream.get("reviewMesh"), dict)
             else None,
-            "artifactPaths": workstream.get("artifactPaths", _default_artifacts(manifest, task_id)),
+            "artifactPaths": workstream.get("artifactPaths", default_artifacts(manifest, task_id)),
             "controllerGates": _task_gates(gates, task_id),
             "packet": packets.get(task_id),
             "required": workstream.get("required", True),
@@ -730,12 +730,6 @@ def _copy_accepted_runtime(
     for key in preserved_keys:
         if key in source:
             target[key] = source[key]
-
-
-def _default_artifacts(manifest: dict[str, Any], task_id: str) -> dict[str, str]:
-    artifact_root = manifest["package"]["artifactRoot"].rstrip("/")
-    base = f"{artifact_root}/workflow/work/{task_id}/attempt-{{attempt}}"
-    return {"result": f"{base}/task-result.json", "review": f"{base}/task-review.json"}
 
 
 def _archive_prior_snapshot(state: dict[str, Any]) -> None:

@@ -8,6 +8,10 @@ from pathlib import Path
 from typing import Any
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_json_object
+from agent_lifecycle.contracts.evidence_receipt_schemas import (
+    build_evidence_command_validator,
+    validate_expected_evidence,
+)
 from agent_lifecycle.contracts.operator_signature import operator_observed_at, verify_operator_freeze
 from agent_lifecycle.contracts.ownership_paths import repository_authority_name, require_declared_output_footprint
 from agent_lifecycle.contracts.paths import normalize_repo_path
@@ -30,6 +34,7 @@ def build_plan_verification(
     workflow_state: dict[str, Any] | None = None,
     repository_root: Path | None = None,
     package_root: Path | None = None,
+    prepared_candidate: bool = False,
 ) -> dict[str, Any]:
     """Build one bounded receipt without executing manifest validation commands."""
 
@@ -37,7 +42,7 @@ def build_plan_verification(
     blockers: list[dict[str, Any]] = []
     checks: dict[str, Any] = {}
 
-    manifest_check = _check("manifest", lambda: validate_plan_manifest(manifest))
+    manifest_check = _check("manifest", lambda: _validate_verification_manifest(manifest, prepared_candidate))
     checks["manifest"] = manifest_check
     _extend_blockers(blockers, manifest_check)
 
@@ -134,6 +139,39 @@ def require_plan_verification_pass(receipt: dict[str, Any]) -> dict[str, Any]:
             {"verification": receipt},
         )
     return receipt
+
+
+def _validate_verification_manifest(manifest: dict[str, Any], prepared_candidate: bool) -> dict[str, Any]:
+    validated = validate_plan_manifest(manifest)
+    if not prepared_candidate and manifest.get("status") not in {"DRAFT", "REOPENED"}:
+        return validated
+    acceptance = manifest.get("acceptance")
+    evidence = acceptance.get("evidence") if isinstance(acceptance, dict) else None
+    if not isinstance(evidence, list):
+        return validated
+    require_command_mapping = build_evidence_command_validator(manifest)
+    for index, entry in enumerate(evidence):
+        descriptor = entry.get("validation") if isinstance(entry, dict) else None
+        if not isinstance(descriptor, dict):
+            continue
+        origin = descriptor.get("originValidation") if descriptor.get("kind") == "composite-applicability" else None
+        if descriptor.get("kind") != "command-observation" and (
+            not isinstance(origin, dict) or origin.get("kind") != "command-observation"
+        ):
+            continue
+        try:
+            require_command_mapping(validate_expected_evidence(descriptor))
+        except LifecycleError as error:
+            context = {"locus": f"acceptance.evidence[{index}].validation", "cause": error.code}
+            evidence_id = entry.get("id")
+            if isinstance(evidence_id, str) and len(evidence_id) <= 128 and evidence_id.isprintable():
+                context["evidenceId"] = evidence_id
+            raise LifecycleError(
+                "plan-evidence-command-invalid",
+                "Typed evidence command declaration is invalid",
+                context,
+            ) from error
+    return validated
 
 
 def _check(label: str, operation: Callable[[], Any]) -> dict[str, Any]:

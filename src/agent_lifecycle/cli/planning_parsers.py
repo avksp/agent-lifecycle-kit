@@ -47,6 +47,7 @@ def _add_plan_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPar
     plan_check = plan_sub.add_parser("check")
     plan_check.add_argument("--manifest", required=True)
     plan_check.add_argument("--lock")
+    plan_check.add_argument("--previous-state", help="preview first-attempt output overlaps from the package root")
     plan_check.add_argument("--require-completeness", action="store_true")
     plan_check.add_argument("--completeness-profile")
     lock_create = plan_sub.add_parser(

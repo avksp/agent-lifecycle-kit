@@ -20,6 +20,9 @@ from agent_lifecycle.contracts.evidence_receipt_schemas import (
     load_evidence_receipt_bytes,
     validate_expected_evidence,
 )
+from agent_lifecycle.contracts.evidence_receipt_schemas import (
+    require_evidence_command_inventory as _validate_command_inventory,
+)
 from agent_lifecycle.contracts.paths import normalize_repo_path, read_stable_repository_file
 from agent_lifecycle.quality.validation_ladder import require_release_full_validation_receipt
 from agent_lifecycle.workflow.artifacts import artifact_identity, evidence_artifact_path, require_artifact_identity
@@ -201,21 +204,6 @@ def _validate_typed_task_evidence(
         "suppliedEvidence": supplied,
         "missingEvidenceIds": sorted(set(required) - seen),
     }
-
-
-def _validate_command_inventory(manifest: dict[str, Any], descriptor: dict[str, Any]) -> None:
-    if descriptor["kind"] == "composite-applicability" and "originValidation" in descriptor:
-        _validate_command_inventory(manifest, descriptor["originValidation"])
-        return
-    if descriptor["kind"] != "command-observation":
-        return
-    validation = manifest.get("validation")
-    commands = validation.get("commands") if isinstance(validation, dict) else None
-    if not isinstance(commands, list) or any(not isinstance(item, str) for item in commands):
-        raise LifecycleError("evidence-contract-invalid", "frozen command inventory is unavailable")
-    for digest in descriptor["requirements"]["commandDigests"]:
-        if sum(canonical_digest(command) == digest for command in commands) != 1:
-            raise LifecycleError("evidence-contract-invalid", "required command mapping is missing or ambiguous")
 
 
 def _expected_task_evidence_subject(

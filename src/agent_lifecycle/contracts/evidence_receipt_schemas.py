@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
+from collections.abc import Callable
 from typing import Any, NoReturn
 
 from agent_lifecycle.contracts.canonical import canonical_bytes, canonical_digest, load_json_object
@@ -21,6 +23,33 @@ _MAX_INT = 9_007_199_254_740_991
 _MAX_REF = 8_388_608
 _KINDS = {"command-observation": COMMAND_V1, "composite-applicability": COMPOSITE_V1, "async-observation": ASYNC_V1}
 _STATUS = {"PASS", "FAIL", "SKIPPED"}
+
+
+def require_evidence_command_inventory(manifest: dict[str, Any], descriptor: dict[str, Any]) -> None:
+    """Require each command from a validated descriptor to resolve uniquely."""
+    build_evidence_command_validator(manifest)(descriptor)
+
+
+def build_evidence_command_validator(manifest: dict[str, Any]) -> Callable[[dict[str, Any]], None]:
+    """Reuse the command counts while checking descriptors of one manifest."""
+    inventory: Counter[str] | None = None
+
+    def require_mapping(descriptor: dict[str, Any]) -> None:
+        nonlocal inventory
+        if descriptor["kind"] == "composite-applicability" and "originValidation" in descriptor:
+            descriptor = descriptor["originValidation"]
+        if descriptor["kind"] != "command-observation":
+            return
+        if inventory is None:
+            validation = manifest.get("validation")
+            commands = validation.get("commands") if isinstance(validation, dict) else None
+            if not isinstance(commands, list) or any(not isinstance(item, str) for item in commands):
+                raise LifecycleError("evidence-contract-invalid", "frozen command inventory is unavailable")
+            inventory = Counter(canonical_digest(command) for command in commands)
+        if any(inventory[digest] != 1 for digest in descriptor["requirements"]["commandDigests"]):
+            raise LifecycleError("evidence-contract-invalid", "required command mapping is missing or ambiguous")
+
+    return require_mapping
 
 
 def _schema(schema_id: str, required: list[str], properties: dict[str, Any]) -> dict[str, Any]:
@@ -770,8 +799,10 @@ def classify_evidence_candidate(
 
 __all__ = [
     "EVIDENCE_RECEIPT_SCHEMAS",
+    "build_evidence_command_validator",
     "classify_evidence_candidate",
     "load_evidence_receipt_bytes",
+    "require_evidence_command_inventory",
     "validate_artifact_ref",
     "validate_evidence_receipt_shape",
     "validate_expected_evidence",

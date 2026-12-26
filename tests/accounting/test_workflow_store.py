@@ -950,6 +950,35 @@ class WorkflowSchemaTests(unittest.TestCase):
                              ("COMMITTED", {"ok": True}, "PENDING"))
             self.assertEqual(journal._db.execute("SELECT COUNT(*) FROM workflow_transitions").fetchone()[0], 1)
 
+    def test_replay_does_not_borrow_publication_from_a_later_revision(self) -> None:
+        for status, ack in (("ACK", "a" * 64), ("PENDING", None)):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                with Journal(Path(directory) / "new.db", WRITER) as journal:
+                    binding = self._binding(journal)
+                    state = dict(self._state(), stateRevision=2)
+                    store = WorkflowStore(journal, binding, canonical_digest(binding))
+                    db = journal._db
+                    with journal._transaction():
+                        db.execute("INSERT INTO workflow_bindings VALUES(?,?,?)",
+                                   ("run", canonical_digest(binding), canonical(binding)))
+                        db.execute("INSERT INTO workflow_states VALUES(?,?,?,?,?)",
+                                   ("run", 2, digest(state), canonical(state), 1))
+                        db.execute("INSERT INTO workflow_projection_outbox VALUES(?,?,?,?,?,?,?)",
+                                   ("run", 1, digest(state), "d" * 64, "{}", status, ack))
+                        for revision in (1, 2):
+                            result = {"revision": revision}
+                            db.execute("INSERT INTO workflow_transitions VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                       ("run", str(revision), "e" * 64, revision - 1, revision,
+                                        digest(result), canonical(result), None, None, None))
+                    before = db.total_changes
+                    old = store.reconcile_operation("1", "e" * 64)
+                    self.assertEqual(old, {
+                        "status": "COMMITTED", "result": {"revision": 1},
+                        "resultDigest": digest({"revision": 1}), "publicationStatus": "UNAVAILABLE",
+                    })
+                    self.assertEqual(store.reconcile_operation("2", "e" * 64)["publicationStatus"], status)
+                    self.assertEqual(db.total_changes, before)
+
     def test_committed_replay_survives_unavailable_projection_without_new_permission(self) -> None:
         with tempfile.TemporaryDirectory() as directory, Journal(Path(directory) / "new.db", WRITER) as journal:
             binding, state = self._binding(journal), self._state()

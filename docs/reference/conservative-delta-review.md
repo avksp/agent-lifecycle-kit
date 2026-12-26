@@ -4,6 +4,22 @@ Release 2.22 can reuse complete independent plan-review coverage while asking
 each required reviewer to assess the changes and confirm current applicability.
 It selects review scope; it does not launch a model or accept a plan.
 
+## Check outputs before reviewing a revision
+
+From the package root, run this before sending the draft for independent review.
+
+```bash
+agent-lifecycle plan check --manifest tasks/my-plan-r2/plan.manifest.json --previous-state run.state.json
+```
+
+Include `revisionOutputs` with the review packet. It compares standard task packet paths,
+first-attempt results and reviews after a reset, and declared evidence paths with
+existing entries and retained records. Check `unassessedEvidenceIds` separately.
+Moving only the evidence files can leave the packet and task paths unchanged.
+Consider a revision-specific `package.artifactRoot` and update custom templates.
+The report is advisory. Overlap does not prove an overwrite, and an empty list
+does not reserve paths or replace checks during adoption and execution.
+
 ## Select a review packet
 
 ```bash

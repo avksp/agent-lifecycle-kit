@@ -61,7 +61,7 @@ v2; составное проверенное ревью может создат
 ## Подготовьте и подпишите решение
 
 Семейство CLI `operator-signature` содержит действия `request` и `verify`.
-Укажите `--kind freeze`, `authorize`, `accept`, или `cancel`.
+Укажите `--kind freeze`, `authorize`, `accept`, `cancel` или `budget-amendment`.
 
 Для freeze передайте `--manifest`. Для остальных решений передайте `--state`,
 `--subject` и точный будущий `--operation-id`. Для `authorize` используйте квитанцию
@@ -69,6 +69,9 @@ v2; составное проверенное ревью может создат
 Для `cancel` передайте объект JSON с
 `schemaVersion` равным `agent-workflow-cancellation.v1`, `stateDigest` из поля
 `identity.canonicalJson.sha256` команды `workflow status` и точным `reason`.
+Для `budget-amendment` передайте предложение об изменении бюджета в `--subject`.
+Команда проверяет подпись для указанного предложения, операции и состояния.
+Она не оценивает допустимость лимитов, не меняет бюджет и не возобновляет работу.
 Для `request` также нужны `--signer-fingerprint`, `--valid-from`, `--expires-at`.
 Результат содержит открытый payload и `signingMessageHex`. Он не подписывает
 запрос и не выдаёт разрешение.

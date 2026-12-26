@@ -91,8 +91,9 @@ class RiskExecutionGateTests(unittest.TestCase):
                 self.assertEqual(raised.exception.code, expected_code)
                 self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["tasks"][0]["status"], "RUNNING")
 
-    def test_subscription_still_requires_risk_invocation_count(self) -> None:
-        for counters in ({}, {"invocations": None}):
+    def test_invalid_reported_invocations_are_rejected(self) -> None:
+        for value in (-1, True, "1", 1.5):
+            counters = {"invocations": value}
             with self.subTest(counters=counters), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 state_path, profile, result_path, usage_path = _started_risk_attempt(root)
@@ -111,40 +112,45 @@ class RiskExecutionGateTests(unittest.TestCase):
                         model_usage_receipt_path=usage_path,
                         reason="done",
                     )
-                self.assertEqual(raised.exception.code, "risk-usage-invocations-missing")
+                self.assertEqual(raised.exception.code, "risk-usage-invocations-invalid")
                 self.assertEqual(state_path.read_bytes(), before)
 
     def test_attested_subscription_result_with_missing_counters_preserves_known_usage(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            state_path, profile, result_path, usage_path = _started_risk_attempt(root)
-            receipt = _model_usage_receipt(profile["modelRoute"])
-            receipt["usage"] = {"invocations": 1, "billableTokens": None}
-            write_json_create(root / usage_path, receipt)
-            commit_task_result(
-                state_path,
-                task_id="WS-01",
-                operation_id="result-op",
-                expected_revision=2,
-                source_revision="source",
-                result_path=result_path,
-                model_usage_receipt_path=usage_path,
-                reason="done",
-            )
-            task = json.loads(state_path.read_text(encoding="utf-8"))["tasks"][0]
-            self.assertEqual(task["status"], "VERIFYING")
-            stored = task["modelUsageReceipt"]
-            self.assertEqual(stored["usage"], receipt["usage"])
-            self.assertIn("billableTokens", stored["validation"]["warnings"][0]["fields"])
-            checks = {c["id"]: c["status"] for c in stored["riskValidation"]["checks"]}
-            self.assertEqual(
-                checks,
-                {
-                    "risk-cap-invocations": "PASS",
-                    "risk-cap-wallSeconds": "UNAVAILABLE",
-                    "risk-cap-billableTokens": "UNAVAILABLE",
-                },
-            )
+        for counters in ({}, {"invocations": None}, {"invocations": 1, "billableTokens": None}):
+            with self.subTest(counters=counters), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state_path, profile, result_path, usage_path = _started_risk_attempt(root)
+                receipt = _model_usage_receipt(profile["modelRoute"])
+                receipt["usage"] = counters
+                write_json_create(root / usage_path, receipt)
+                commit_task_result(
+                    state_path,
+                    task_id="WS-01",
+                    operation_id="result-op",
+                    expected_revision=2,
+                    source_revision="source",
+                    result_path=result_path,
+                    model_usage_receipt_path=usage_path,
+                    reason="done",
+                )
+                task = json.loads(state_path.read_text(encoding="utf-8"))["tasks"][0]
+                self.assertEqual(task["status"], "VERIFYING")
+                stored = task["modelUsageReceipt"]
+                self.assertEqual(stored["usage"], receipt["usage"])
+                self.assertIn("billableTokens", stored["validation"]["warnings"][0]["fields"])
+                checks = {c["id"]: c["status"] for c in stored["riskValidation"]["checks"]}
+                self.assertEqual(
+                    checks,
+                    {
+                        "risk-cap-invocations": "PASS" if counters.get("invocations") is not None else "UNAVAILABLE",
+                        "risk-cap-wallSeconds": "UNAVAILABLE",
+                        "risk-cap-billableTokens": "UNAVAILABLE",
+                    },
+                )
+
+                if counters.get("invocations") is None:
+                    self.assertEqual(stored["riskValidation"]["warnings"][0]["fields"], ["invocations"])
+                    self.assertTrue(all(check["value"] is None for check in stored["riskValidation"]["checks"]))
 
     def test_valid_attested_usage_records_risk_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -198,7 +204,9 @@ class RiskExecutionGateTests(unittest.TestCase):
             state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             profile = _risk_profile(operation_id="start-op")
             profile["usageEvidence"]["hostAttestationRequired"] = False
-            profile["profileDigest"] = canonical_digest({key: value for key, value in profile.items() if key != "profileDigest"})
+            profile["profileDigest"] = canonical_digest(
+                {key: value for key, value in profile.items() if key != "profileDigest"}
+            )
             profile_path = "work/WS-01/risk-profile.json"
             write_json_create(root / profile_path, profile)
 

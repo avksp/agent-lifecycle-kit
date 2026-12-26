@@ -14,6 +14,86 @@ from tests.cli.helpers import _run_cli  # noqa: E402
 
 
 class CliPlanVerificationTests(unittest.TestCase):
+    def test_preflight_matches_typed_evidence_commands_without_running_them(self) -> None:
+        from contextlib import chdir
+
+        from tests.cli.test_artifact_authoring_commands import _write_draft
+
+        for variant in ("unique", "stale", "ambiguous", "stale-composite-origin"):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                manifest_path, manifest = _write_draft(root)
+                command = f"{sys.executable} -c \"from pathlib import Path; Path('unexpected-command').touch()\""
+                manifest["validation"]["commands"] = [command, command] if variant == "ambiguous" else [command]
+                descriptor = {
+                    "schemaVersion": "agent-expected-evidence.v1",
+                    "kind": "command-observation",
+                    "scope": "TASK",
+                    "producerRequirement": "DECLARED",
+                    "components": [
+                        {
+                            "id": "alk",
+                            "repositoryPath": ".",
+                            "configurationPaths": [],
+                            "oraclePaths": ["oracle.txt"],
+                            "buildArtifactPath": None,
+                        }
+                    ],
+                    "requirements": {
+                        "commandDigests": [
+                            canonical_digest("previous command" if variant.startswith("stale") else command)
+                        ],
+                        "caseIds": ["case-1"],
+                    },
+                }
+                if variant == "stale-composite-origin":
+                    descriptor = {
+                        **descriptor,
+                        "schemaVersion": "agent-expected-evidence.v2",
+                        "kind": "composite-applicability",
+                        "requirements": {"allowHistoryOnlyChange": True},
+                        "originValidation": descriptor,
+                    }
+                manifest["acceptance"]["evidence"] = [
+                    {
+                        "id": "EV-01",
+                        "required": True,
+                        "artifactPath": "work/fixture/EV-01.json",
+                        "validation": descriptor,
+                    }
+                ]
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                original = {path.name: path.read_bytes() for path in manifest_path.parent.iterdir()}
+                args = ["--manifest", "plan/plan.manifest.json", "--repository-root", str(root)]
+
+                with chdir(root):
+                    code, verification = _run_cli(["plan", "verify", *args])
+                    freeze_code, freeze = _run_cli(["plan", "freeze-prepare", *args, "--out", "candidates/probe"])
+                if variant == "unique":
+                    self.assertEqual(code, 0, verification)
+                    self.assertEqual(freeze_code, 0, freeze)
+                    receipt = verification
+                else:
+                    self.assertEqual(code, 2, verification)
+                    self.assertEqual(freeze_code, 2, freeze)
+                    self.assertEqual(freeze["code"], "freeze-prepare-preflight-failed")
+                    receipt = verification["details"]["verification"]
+                    [blocker] = receipt["checks"]["manifest"]["blockers"]
+                    self.assertEqual(blocker["code"], "plan-evidence-command-invalid")
+                    self.assertEqual(
+                        blocker["context"],
+                        {
+                            "locus": "acceptance.evidence[0].validation",
+                            "cause": "evidence-contract-invalid",
+                            "evidenceId": "EV-01",
+                        },
+                    )
+                    self.assertIn(blocker, freeze["details"]["blockers"])
+                    self.assertFalse((root / "candidates").exists())
+                self.assertFalse(receipt["executedCommands"])
+                self.assertFalse((root / "unexpected-command").exists())
+                self.assertEqual({path.name: path.read_bytes() for path in manifest_path.parent.iterdir()}, original)
+
     def test_plan_verify_rejects_malformed_path_lists_with_exact_loci(self) -> None:
         cases = (
             ("readOnly", False, "boolean", False),

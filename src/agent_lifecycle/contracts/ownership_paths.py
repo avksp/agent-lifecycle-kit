@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import stat
 import unicodedata
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -145,6 +146,18 @@ def _filesystem_identity(parent: _Directory, name: str) -> tuple[int, int, int] 
     return info.st_dev, info.st_ino, info.st_mode
 
 
+def output_path_exists(root: Path, name: str, identity: tuple[int, int]) -> bool:
+    """Inspect one declared output under held parents without opening its contents."""
+    anchor, relative = authority_location(root / normalize_authority_path(name), root=root)
+    try:
+        with _parent(anchor, relative, expected_authority_identity=identity) as (parent, leaf):
+            return _filesystem_identity(parent, leaf) is not None
+    except AuthorityDescendantMissing:
+        return False
+    except OSError:
+        raise LifecycleError("filesystem-policy-unavailable", "Cannot inspect the output path") from None
+
+
 def observed_authority_paths(
     paths: list[str],
     *,
@@ -275,13 +288,18 @@ def compiler_output_paths(
 ) -> list[str]:
     """Enumerate every compiler write before the first directory or file creation."""
 
+    return list(iter_compiler_output_paths(manifest, output_dir=output_dir, small=small))
+
+
+def iter_compiler_output_paths(
+    manifest: dict[str, Any], *, output_dir: Path | None = None, small: bool = False
+) -> Iterator[str]:
     package = manifest.get("package")
     if not isinstance(package, dict) or not isinstance(package.get("artifactRoot"), str):
         raise LifecycleError("invalid-plan-manifest", "package.artifactRoot is required")
     artifact_root = normalize_authority_path(package["artifactRoot"])
     directory = output_dir or Path(artifact_root) / "workflow" / ("small-model-packets" if small else "task-packets")
     suffix = ".small-model-packet.json" if small else ".task-packet.json"
-    paths = []
     for task in manifest.get("workstreams", []):
         if not isinstance(task, dict):
             continue
@@ -289,9 +307,8 @@ def compiler_output_paths(
         if not isinstance(task_id, str) or not task_id or "/" in task_id or "\\" in task_id:
             raise LifecycleError("invalid-authority-path", "packet task ID must be a single path component")
         normalize_authority_path(task_id)
-        paths.append((directory / f"{task_id}{suffix}").as_posix())
-    paths.append((directory / "index.json").as_posix())
-    return paths
+        yield (directory / f"{task_id}{suffix}").as_posix()
+    yield (directory / "index.json").as_posix()
 
 
 def require_output_footprint(
@@ -371,4 +388,5 @@ __all__ = [
     "authority_paths_overlap",
     "is_under_authority_path",
     "normalize_authority_path",
+    "output_path_exists",
 ]

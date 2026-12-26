@@ -11,6 +11,7 @@ from agent_lifecycle.contracts.paths import normalize_repo_path
 from agent_lifecycle.contracts.persistence import persist_json_artifact, prepared_artifact_identity
 from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3
 from agent_lifecycle.workflow.artifacts import artifact_identity, package_root
+from agent_lifecycle.workflow.attempt_budget_limits import require_file_budget_route, validate_attempt_limits
 from agent_lifecycle.workflow.budget_policy import (
     ALLOWED_BUDGET_ACTIONS,
     select_auto_budget_action,
@@ -53,6 +54,7 @@ def pause_for_budget_decision(
     task = find_task(state, task_id)
     if task.get("status") != "RUNNING":
         raise LifecycleError("invalid-task-status", f"task {task_id} is not RUNNING")
+    require_file_budget_route(state, task)
     route = _attempt_route(task)
     if route is None:
         raise LifecycleError("budget-decision-not-required", "task has no model route")
@@ -358,6 +360,8 @@ def _read_cap_deltas(root: Path, cap_deltas_path: str | None, action: str) -> di
     deltas = read_json_object(root / deltas_rel, label="cap deltas")
     if not isinstance(deltas, dict):
         raise LifecycleError("invalid-cap-deltas", "cap deltas must be an object")
+    if action == "continue-same-route":
+        validate_attempt_limits(deltas, partial=True)
     return deltas
 
 

@@ -152,6 +152,7 @@ def prepare_freeze_candidate(
         acceptance_markdown=markdown.decode("utf-8") if markdown is not None else None,
         repository_root=root,
         package_root=root / target,
+        prepared_candidate=True,
     )
     blockers = [
         item
@@ -395,6 +396,7 @@ def _check_prepared_structure(root: Path, manifest: dict[str, Any], plan_root: s
         acceptance_markdown=markdown,
         repository_root=root,
         package_root=root / plan_root,
+        prepared_candidate=True,
     )
     blockers = [
         row

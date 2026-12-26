@@ -306,8 +306,10 @@ def _project_review_interruption(
             "continuation-state-changed", "workflow state changed while continuation was being projected"
         )
     blocker = state.get("blocker")
-    if not has_current_workflow_semantics(state) or not _is_native_review_interruption(blocker):
+    if not has_current_workflow_semantics(state):
         return None
+    if not _is_native_review_interruption(blocker):
+        return _project_run_hold(state, preflight, operation_id)
     next_action = build_managed_next_action(state)
     blockers = next_action["blockers"]
     subject = blocker.get("reviewSubject")
@@ -360,6 +362,30 @@ def _project_review_interruption(
         blockers=blockers,
         deadline=deadline,
         review_recovery_eligible=eligible,
+    )
+
+
+def _project_run_hold(state: dict[str, Any], preflight: dict[str, Any], operation_id: str) -> dict[str, Any] | None:
+    """Keep the current owner decision ahead of deferred audit inputs in PROJECT."""
+    blocker = state.get("blocker")
+    if (
+        preflight["status"] == "PASS"
+        or not isinstance(blocker, dict)
+        or blocker.get("scope") != "run"
+        or blocker.get("recoveryRoute") != "resolve-run"
+    ):
+        return None
+    action = build_managed_next_action(state)
+    if action["type"] != "request-human-decision":
+        return None
+    return _receipt(
+        status="BLOCKED",
+        operation_id=operation_id,
+        apply=False,
+        state_before=preflight["state"],
+        plan=preflight["plan"],
+        next_action=action,
+        blockers=[*action["blockers"], *preflight["blockers"]],
     )
 
 

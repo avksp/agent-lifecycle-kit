@@ -36,6 +36,7 @@ from agent_lifecycle.workflow.artifacts import (
     require_artifact_identity,
     validate_attempt_history,
 )
+from agent_lifecycle.workflow.attempt_budget_limits import require_file_budget_route
 from agent_lifecycle.workflow.authorization import read_registration_inputs, verify_retained_result_registration
 from agent_lifecycle.workflow.gates import record_gate_receipts, validate_controller_gates
 from agent_lifecycle.workflow.implementation_audit_gate import (
@@ -288,6 +289,7 @@ def _prepare_task_result(
     task = find_task(state, task_id)
     if task.get("status") != "RUNNING":
         raise LifecycleError("invalid-task-status", f"task {task_id} is not RUNNING")
+    require_file_budget_route(state, task)
     validate_attempt_history(state_path, state, task)
     journal = _require_current_a5_admission(state_path, state, task, operation_id, retained=retained)
     gate_receipts = validate_controller_gates(

@@ -19,12 +19,12 @@ from agent_lifecycle.contracts.plugin_update_validation import (
     validate_release_impact,
     validate_update_request,
 )
+from agent_lifecycle.contracts.workflow_state_schemas import RUN_PHASES
 from agent_lifecycle.planning.verification import build_plan_verification
 
 _DYNAMIC_COMMAND = re.compile(r"[$`{};<>]|&&|\|\|")
-_ACTIVE_PHASES = frozenset(
-    {"RUNNING", "VERIFYING", "FINAL_AUDIT", "PAUSED", "BLOCKED", "READY", "AWAITING_AUTHORIZATION"}
-)
+# Keep the established advice for historical PAUSED and VERIFYING inputs.
+_DEFERRED_PHASES = (RUN_PHASES - {"COMPLETE", "FAILED", "CANCELLED"}) | {"PAUSED", "VERIFYING"}
 _STATE_SCHEMAS = frozenset(
     {"agent-workflow-state.v4", "agent-workflow-state.v5", "agent-workflow-state.v6", "agent-workflow-state.v7"}
 )
@@ -257,7 +257,7 @@ def _lifecycle(manifest: dict[str, Any], state: dict[str, Any] | None) -> dict[s
         phase = state["phase"]
         if phase == "COMPLETE":
             return {"stage": phase, "action": "PRESERVE_IMMUTABLE_HISTORY"}
-        if phase in _ACTIVE_PHASES:
+        if phase in _DEFERRED_PHASES:
             return {"stage": phase, "action": "DEFER_ACTIVATION"}
         return {"stage": phase, "action": "UNKNOWN_STATE_DEFER_ACTIVATION"}
     status = manifest.get("status", "UNKNOWN")

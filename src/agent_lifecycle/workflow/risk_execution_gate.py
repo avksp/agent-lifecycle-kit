@@ -15,6 +15,7 @@ from agent_lifecycle.policy.risk_execution import (
     resolve_risk_tier,
 )
 from agent_lifecycle.workflow.artifacts import artifact_identity, package_root
+from agent_lifecycle.workflow.attempt_budget_limits import USAGE_CAPS, cap_status
 from agent_lifecycle.workflow.model_usage import validate_attempt_model_route
 
 
@@ -54,6 +55,52 @@ def validate_task_risk_profile(
 ) -> dict[str, Any]:
     """Validate profile digest, workflow lineage, route and resource caps."""
 
+    limited = _validate_profile_lineage(state, task, profile, operation_id, source_revision, repository_root)
+    plan_tier = profile.get("planRiskTier")
+    resolved_tier = profile.get("resolvedRiskTier")
+    if plan_tier not in RISK_TIERS or resolved_tier not in RISK_TIERS:
+        raise LifecycleError("risk-profile-tier-invalid", "risk execution profile tier is unsupported")
+    requested_risk = profile.get("requestedRisk")
+    if requested_risk not in RISK_REQUESTS or resolve_risk_tier(plan_tier, requested_risk) != resolved_tier:
+        raise LifecycleError(
+            "risk-profile-tier-mismatch", "resolved risk tier does not match the requested and plan tiers"
+        )
+    adapter_id = profile.get("adapterId")
+    if not isinstance(adapter_id, str) or not adapter_id:
+        raise LifecycleError("risk-profile-adapter-invalid", "risk execution profile adapterId is required")
+    task_adapter_id = task.get("adapterId")
+    if isinstance(task_adapter_id, str) and task_adapter_id and task_adapter_id != adapter_id:
+        raise LifecycleError("risk-profile-adapter-mismatch", "risk execution profile adapterId changed for the task")
+    _validate_quality_floor(profile.get("qualityFloorDecision"), resolved_tier)
+    route = _validated_profile_route(profile, operation_id, resolved_tier)
+    if not limited:
+        _validate_usage_evidence(profile.get("usageEvidence"), resolved_tier)
+    if not _digest_string(profile.get("policyDigest")):
+        raise LifecycleError("risk-profile-policy-digest-invalid", "risk execution profile policyDigest is invalid")
+    host_digest = profile.get("hostProfileDigest")
+    if resolved_tier in {"S1", "S2"} and (
+        not _digest_string(host_digest) or route.get("hostProfileDigest") != host_digest
+    ):
+        raise LifecycleError(
+            "risk-profile-host-digest-mismatch", "risk execution host profile digest is missing or inconsistent"
+        )
+    if profile.get("blockers") != []:
+        raise LifecycleError("risk-profile-blocked", "PASS risk execution profile must not contain blockers")
+    for field in ("modelCallsStarted", "hostLaunchStarted", "productionPromotionClaimed"):
+        if profile.get(field) is not False:
+            raise LifecycleError("risk-profile-authority-invalid", f"risk execution profile {field} must be false")
+    return {
+        "schemaVersion": "agent-risk-execution-profile-validation.v1",
+        "status": "PASS",
+        "profileDigest": profile["profileDigest"],
+        "routeDecisionDigest": route["decisionDigest"],
+        "resolvedRiskTier": resolved_tier,
+    }
+
+
+def _validate_profile_lineage(
+    state: dict, task: dict, profile: dict, operation_id: str, source_revision: str, repository_root: Path | None
+) -> bool:
     limited = profile.get("schemaVersion") == "agent-risk-execution-profile.v2"
     if not limited and {"usageMode", "sourceUsagePolicyDigest"}.intersection(profile):
         raise LifecycleError(
@@ -94,22 +141,10 @@ def validate_task_risk_profile(
             raise LifecycleError("risk-profile-lineage-mismatch", f"risk execution profile {field} mismatch")
     if state.get("sourceRevision") != source_revision:
         raise LifecycleError("risk-profile-lineage-mismatch", "workflow state sourceRevision mismatch")
-    plan_tier = profile.get("planRiskTier")
-    resolved_tier = profile.get("resolvedRiskTier")
-    if plan_tier not in RISK_TIERS or resolved_tier not in RISK_TIERS:
-        raise LifecycleError("risk-profile-tier-invalid", "risk execution profile tier is unsupported")
-    requested_risk = profile.get("requestedRisk")
-    if requested_risk not in RISK_REQUESTS or resolve_risk_tier(plan_tier, requested_risk) != resolved_tier:
-        raise LifecycleError(
-            "risk-profile-tier-mismatch", "resolved risk tier does not match the requested and plan tiers"
-        )
-    adapter_id = profile.get("adapterId")
-    if not isinstance(adapter_id, str) or not adapter_id:
-        raise LifecycleError("risk-profile-adapter-invalid", "risk execution profile adapterId is required")
-    task_adapter_id = task.get("adapterId")
-    if isinstance(task_adapter_id, str) and task_adapter_id and task_adapter_id != adapter_id:
-        raise LifecycleError("risk-profile-adapter-mismatch", "risk execution profile adapterId changed for the task")
-    _validate_quality_floor(profile.get("qualityFloorDecision"), resolved_tier)
+    return limited
+
+
+def _validated_profile_route(profile: dict, operation_id: str, resolved_tier: str) -> dict:
     route = profile.get("modelRoute")
     if not isinstance(route, dict) or not route:
         raise LifecycleError("risk-profile-route-missing", "risk execution profile modelRoute is required")
@@ -122,35 +157,13 @@ def validate_task_risk_profile(
     caps = profile.get("resourceCaps")
     if not isinstance(caps, dict):
         raise LifecycleError("risk-profile-caps-missing", "risk execution profile resourceCaps is required")
-    for field in ("maxBillableTokens", "maxInvocations", "maxWallSeconds"):
+    for _, field in USAGE_CAPS:
         value = caps.get(field)
         if not isinstance(value, int) or isinstance(value, bool) or value < 1:
             raise LifecycleError("risk-profile-cap-invalid", f"resourceCaps.{field} must be a positive integer")
     if caps["maxBillableTokens"] != route.get("maxBillableTokens"):
         raise LifecycleError("risk-profile-token-cap-mismatch", "risk token cap must match the model route")
-    if not limited:
-        _validate_usage_evidence(profile.get("usageEvidence"), resolved_tier)
-    if not _digest_string(profile.get("policyDigest")):
-        raise LifecycleError("risk-profile-policy-digest-invalid", "risk execution profile policyDigest is invalid")
-    host_digest = profile.get("hostProfileDigest")
-    if resolved_tier in {"S1", "S2"} and (
-        not _digest_string(host_digest) or route.get("hostProfileDigest") != host_digest
-    ):
-        raise LifecycleError(
-            "risk-profile-host-digest-mismatch", "risk execution host profile digest is missing or inconsistent"
-        )
-    if profile.get("blockers") != []:
-        raise LifecycleError("risk-profile-blocked", "PASS risk execution profile must not contain blockers")
-    for field in ("modelCallsStarted", "hostLaunchStarted", "productionPromotionClaimed"):
-        if profile.get(field) is not False:
-            raise LifecycleError("risk-profile-authority-invalid", f"risk execution profile {field} must be false")
-    return {
-        "schemaVersion": "agent-risk-execution-profile-validation.v1",
-        "status": "PASS",
-        "profileDigest": profile["profileDigest"],
-        "routeDecisionDigest": route["decisionDigest"],
-        "resolvedRiskTier": resolved_tier,
-    }
+    return route
 
 
 def apply_task_risk_profile(task: dict[str, Any], profile: dict[str, Any], identity: dict[str, Any]) -> None:
@@ -185,14 +198,6 @@ def clear_task_risk_profile(task: dict[str, Any]) -> None:
     attempt_route = task.get("attemptModelRoute")
     if isinstance(attempt_route, dict) and attempt_route.get("decisionDigest") == profile.get("routeDecisionDigest"):
         task.pop("attemptModelRoute", None)
-
-
-def _risk_cap_status(value: Any, limit: Any) -> str:
-    if type(limit) is not int or limit < 0:
-        return "FAIL"
-    if value is None:
-        return "UNAVAILABLE"
-    return "PASS" if type(value) is int and 0 <= value <= limit else "FAIL"
 
 
 def validate_attempt_risk_usage(
@@ -235,11 +240,7 @@ def validate_attempt_risk_usage(
             "usageMode": "SOURCE_AUTHORING_LIMITED",
             "checks": [
                 {"id": "risk-cap-" + metric, "status": "UNAVAILABLE", "value": None, "limit": caps[field]}
-                for metric, field in (
-                    ("billableTokens", "maxBillableTokens"),
-                    ("invocations", "maxInvocations"),
-                    ("wallSeconds", "maxWallSeconds"),
-                )
+                for metric, field in USAGE_CAPS
             ],
         }
         return {**body, "validationDigest": canonical_digest(body)}
@@ -251,27 +252,17 @@ def _validate_host_risk_usage(binding: dict[str, Any], receipt: dict[str, Any]) 
     if not isinstance(usage, dict):
         raise LifecycleError("risk-usage-missing", "risk-aware task requires usage metrics")
     invocations = usage.get("invocations")
-    if not isinstance(invocations, int) or isinstance(invocations, bool) or invocations < 0:
+    if invocations is not None and (type(invocations) is not int or invocations < 0):
         raise LifecycleError(
-            "risk-usage-invocations-missing", "risk-aware usage requires a non-negative invocations metric"
+            "risk-usage-invocations-invalid", "Reported invocations must be a non-negative integer or null"
         )
     caps = binding.get("resourceCaps")
     if not isinstance(caps, dict):
         raise LifecycleError("risk-profile-caps-missing", "attempt risk profile resourceCaps is missing")
-    metrics = {
-        "billableTokens": usage.get("billableTokens"),
-        "invocations": invocations,
-        "wallSeconds": usage.get("wallSeconds"),
-    }
-    cap_fields = {
-        "billableTokens": "maxBillableTokens",
-        "invocations": "maxInvocations",
-        "wallSeconds": "maxWallSeconds",
-    }
-    checks: list[dict[str, Any]] = []
-    for metric, value in metrics.items():
-        limit = caps.get(cap_fields[metric])
-        status = _risk_cap_status(value, limit)
+    checks = []
+    for metric, field in USAGE_CAPS:
+        value, limit = usage.get(metric), caps.get(field)
+        status = cap_status(value, limit)
         checks.append({"id": "risk-cap-" + metric, "status": status, "value": value, "limit": limit})
     if any(item["status"] == "FAIL" for item in checks):
         raise LifecycleError("risk-usage-cap-exceeded", "risk-aware usage exceeded its bound caps", {"checks": checks})
@@ -282,6 +273,8 @@ def _validate_host_risk_usage(binding: dict[str, Any], receipt: dict[str, Any]) 
         "strategyDigest": binding.get("strategyDigest"),
         "checks": checks,
     }
+    if invocations is None:
+        body["warnings"] = [{"code": "model-usage-unavailable", "fields": ["invocations"]}]
     return {**body, "validationDigest": canonical_digest(body)}
 
 

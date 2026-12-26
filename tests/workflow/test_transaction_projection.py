@@ -181,6 +181,26 @@ class InitializationTransactionTests(unittest.TestCase):
             self.assertEqual(result["status"], "PASS")
             self.assertEqual(json.loads((root / "runtime/run.state.json").read_bytes())["packageRoot"], "..")
 
+    def test_default_package_root_is_portable_for_deep_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            plan = _bundle(root)
+            state = root / "work/run/run.state.json"
+            with chdir(root):
+                args = {**_kwargs(root, plan), "state_path": state}
+                before = _inventory(root)
+                with self.assertRaises(LifecycleError):
+                    initialization.project_workflow_initialization(**args, package_root=r"..\..")
+                self.assertEqual(_inventory(root), before)
+                projected = initialization.project_workflow_initialization(**args)
+                explicit = initialization.project_workflow_initialization(**args, package_root="../..")
+                self.assertEqual(projected["bindingDigest"], explicit["bindingDigest"])
+                result = initialization.initialize_compiled_workflow(
+                    **args, projected_target_digest=projected["bindingDigest"], operation_id="deep-adopt"
+                )
+            self.assertEqual(result["status"], "PASS")
+            self.assertEqual(json.loads(state.read_bytes())["packageRoot"], "../..")
+
     def test_tp01_draft_projection_is_read_only_and_cannot_apply(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

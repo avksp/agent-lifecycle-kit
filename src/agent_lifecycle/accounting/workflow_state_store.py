@@ -27,7 +27,10 @@ from agent_lifecycle.contracts.workflow_authority_schemas import (
     validate_install_snapshot_request,
 )
 from agent_lifecycle.contracts.workflow_state_schemas import (
+    COMMITTED_RESULT_V1,
     validate_adoption_selection,
+    validate_committed_result,
+    validate_projection_status,
     validate_runtime_binding,
     validate_transition_request,
     validate_workflow_state,
@@ -42,6 +45,7 @@ from .contracts import (
     STORAGE_SCHEMA_VERSION,
     JournalHandle,
     JournalUnavailable,
+    Projection,
     _local_identity,
     _projection,
     canonical,
@@ -281,6 +285,38 @@ def _apply_delta_encoded(before: dict | None, delta: dict) -> tuple[dict, str]:
         raise JournalUnavailable("Invalid state delta encoding") from exc
 
 
+def _matches_publication(payload: dict, outbox: sqlite3.Row, revision: int, result: dict | None) -> bool:
+    ack_sha256 = payload["ackRef"]["sha256"] if payload["ackRef"] is not None else None
+    if result is not None and any(
+        payload[key] != result[key] for key in ("runId", "eventBundleDigest", "committedProofEnvelopeRef")
+    ):
+        return False
+    return (
+        payload["runId"] == outbox["run_id"]
+        and payload["workflowRevision"] == revision
+        and payload["generation"] == outbox["generation"]
+        and payload["stateDigest"] == outbox["state_digest"]
+        and payload["status"] == outbox["status"]
+        and payload["eventBundleDigest"] == outbox["event_digest"]
+        and ack_sha256 == outbox["ack_digest"]
+    )
+
+
+def _bound_result(result: Any, row: sqlite3.Row) -> dict | None:
+    if not isinstance(result, dict) or result.get("schemaVersion") != COMMITTED_RESULT_V1:
+        return None
+    validate_committed_result(result)
+    if (
+        result["runId"] != row["run_id"]
+        or result["operationId"] != row["operation_id"]
+        or result["requestDigest"] != row["request_digest"]
+        or result["beforeRevision"] != row["before_revision"]
+        or result["afterRevision"] != row["after_revision"]
+    ):
+        raise ValueError("Committed result differs from transition")
+    return result
+
+
 class WorkflowStore:
     """Pinned read/reconcile port over one Journal; write operations require further gates."""
 
@@ -328,12 +364,14 @@ class WorkflowStore:
         journal = self._journal
         journal._check_owner()
         db = journal._db
+        started = False
         try:
             if db.in_transaction:
                 raise JournalUnavailable("Nested workflow read refused", write_outcome="NOT_STARTED")
             if _local_identity(journal._path) != journal._database_identity:
                 raise JournalUnavailable("Journal identity changed", write_outcome="NOT_STARTED")
             db.execute("BEGIN")
+            started = True
             row = db.execute("SELECT version FROM schema_metadata WHERE singleton=1").fetchone()
             if (
                 row is None
@@ -346,7 +384,7 @@ class WorkflowStore:
             raise JournalUnavailable("Authoritative workflow read unavailable", write_outcome="NOT_STARTED") from exc
         finally:
             try:
-                if db.in_transaction:
+                if started and db.in_transaction:
                     db.execute("ROLLBACK")
             except sqlite3.Error as exc:
                 raise JournalUnavailable("Workflow read cleanup unavailable", write_outcome="NOT_STARTED") from exc
@@ -385,14 +423,31 @@ class WorkflowStore:
         return state, row
 
     def _publication_status(self, db: sqlite3.Connection, row: sqlite3.Row) -> str:
+        return self._projection_metadata(db, row["projection_generation"], row["state_digest"])[0]
+
+    def _budget_projection(self, db: sqlite3.Connection, row: sqlite3.Row) -> dict:
+        """Require typed current metadata for proposals. File publication is a separate check."""
+        return self._projection_metadata(
+            db, row["projection_generation"], row["state_digest"], revision=row["revision"]
+        )[1]
+
+    def _projection_metadata(
+        self,
+        db: sqlite3.Connection,
+        generation: int,
+        state_digest: str,
+        *,
+        revision: int | None = None,
+        result: dict | None = None,
+    ) -> tuple[str, dict]:
         run_id = self._binding["runId"]
         outbox = db.execute(
             "SELECT * FROM workflow_projection_outbox WHERE run_id=? AND generation=?",
-            (run_id, row["projection_generation"]),
+            (run_id, generation),
         ).fetchone()
         if (
             outbox is None
-            or outbox["state_digest"] != row["state_digest"]
+            or outbox["state_digest"] != state_digest
             or outbox["status"] not in {"ACK", "PENDING"}
             or (outbox["status"] == "ACK") != (outbox["ack_digest"] is not None)
             or type(outbox["event_digest"]) is not str
@@ -408,9 +463,13 @@ class WorkflowStore:
             payload = json.loads(encoded)
             if type(payload) is not dict or canonical(payload) != encoded:
                 raise ValueError("Invalid projection payload")
-        except (TypeError, ValueError, RecursionError) as exc:
+            if revision is not None and not _matches_publication(
+                validate_projection_status(payload), outbox, revision, result
+            ):
+                raise ValueError("Projection differs from committed result")
+        except (TypeError, ValueError, RecursionError, LifecycleError) as exc:
             raise JournalUnavailable("Invalid workflow projection payload", write_outcome="NOT_STARTED") from exc
-        return outbox["status"]
+        return outbox["status"], payload
 
     def _read_run(self, db: sqlite3.Connection) -> dict:
         state, row = self._read_authoritative_state(db)
@@ -467,41 +526,18 @@ class WorkflowStore:
             raise JournalUnavailable("Selected accounting identity differs", write_outcome="NOT_STARTED")
         scope = self._binding["budgetScopeId"]
         with self._read_snapshot() as db:
-            row = db.execute("SELECT data,revision FROM scope_state WHERE scope=?", (scope,)).fetchone()
-            if row is None or row["revision"] != selection["expectedAccountingRevision"]:
-                raise JournalUnavailable("Existing accounting revision differs", write_outcome="NOT_STARTED")
-            replay, revision, _, _ = self._journal._live_facts(scope)
-            if (
-                revision != row["revision"]
-                or canonical(replay) != row["data"]
-                or digest(replay) != selection["expectedAccountingStateDigest"]
-                or replay["scope"]["budget_scope_id"] != scope
-                or replay["scope"]["run_id"] != self._binding["runId"]
-                or type(replay["scope"].get("unit_definition_id")) is not str
-                or not replay["scope"]["unit_definition_id"]
-            ):
-                raise JournalUnavailable("Existing accounting replay differs", write_outcome="NOT_STARTED")
-            projection = _projection(replay, revision)
-            if (
-                not replay.get("opening_complete")
-                or not replay.get("qualified")
-                or replay.get("unresolved_reasons")
-                or replay.get("input_unavailable")
-                or projection.spent is None
-                or projection.active_reservations is None
-                or projection.protected_closeout is None
-                or projection.gate_status not in {"READY", "BOUND_BROKEN"}
-            ):
-                raise JournalUnavailable(
-                    "Existing accounting scope is not fully qualified", write_outcome="NOT_STARTED"
-                )
+            replay, projection = self._replay_qualified_scope(
+                db,
+                expected_revision=selection["expectedAccountingRevision"],
+                expected_digest=selection["expectedAccountingStateDigest"],
+            )
             return {
                 "schemaVersion": "agent-workflow-adoption-accounting-candidate.v1",
                 "status": "DATA_CANDIDATE",
                 "budgetScopeId": scope,
                 "runId": self._binding["runId"],
                 "unitDefinitionId": replay["scope"]["unit_definition_id"],
-                "revision": revision,
+                "revision": projection.journal_revision,
                 "stateDigest": digest(replay),
                 "knownSpent": projection.known_spent,
                 "activeReservations": projection.active_reservations,
@@ -514,6 +550,119 @@ class WorkflowStore:
                 "financialAdmission": False,
                 "nativePermissionGranted": False,
             }
+
+    def read_budget_amendment_context(self, task_id: str) -> dict:
+        """Read a pinned proposal snapshot without granting additional capacity."""
+        with self._read_snapshot() as db:
+            state, row = self._read_authoritative_state(db)
+            publication = self._budget_projection(db, row)
+            if publication["status"] != "ACK":
+                raise JournalUnavailable(
+                    "Budget amendment requires an acknowledged workflow", write_outcome="NOT_STARTED"
+                )
+            if type(task_id) is not str or not any(task["id"] == task_id for task in state["tasks"]):
+                raise JournalUnavailable("Budget amendment requires a workflow task", write_outcome="NOT_STARTED")
+            replay, projection = self._replay_qualified_scope(db)
+            policy = replay["policy"]
+            task = projection.tasks.get(task_id)
+            if task is None or task_id not in policy["task_caps"] or projection.gate_status != "READY":
+                raise JournalUnavailable(
+                    "Budget amendment requires ready accounting for its task", write_outcome="NOT_STARTED"
+                )
+            return {
+                "projection": publication,
+                "stateDigest": digest(state),
+                "canonicalStatePath": self._binding["canonicalStatePath"],
+                "packageRoot": state.get("packageRoot", "."),
+                "accounting": {
+                    "bindingDigest": self._binding_digest,
+                    "journalIdentity": self._binding["journalIdentity"],
+                    "budgetScopeId": projection.scope_key,
+                    "unitDefinitionId": replay["scope"]["unit_definition_id"],
+                    "revision": projection.journal_revision,
+                    "stateDigest": digest(replay),
+                    "policyId": policy["policy_id"],
+                    "policyRevision": policy["revision"],
+                    "policyDigest": digest(policy),
+                    "runLimit": policy["run_cap"],
+                    "spent": projection.spent,
+                    "activeReservations": projection.active_reservations,
+                    "protectedCloseout": projection.protected_closeout,
+                    "taskLimit": policy["task_caps"][task_id],
+                    "taskSpent": task["spent"],
+                    "taskReservations": task["active_reservations"],
+                    "taskProtectedCloseout": task["protected_closeout"],
+                },
+            }
+
+    def require_current_budget_amendment_context(
+        self, state_digest: str, accounting_revision: int, operation_id: str, projection: dict
+    ) -> None:
+        """Check freshness in one snapshot. A writer must recheck before committing."""
+        if type(operation_id) is not str or not 1 <= len(operation_id) <= 256 or not operation_id.strip():
+            raise JournalUnavailable("Invalid budget amendment operation", write_outcome="NOT_STARTED")
+        with self._read_snapshot() as db:
+            state, row = self._read_authoritative_state(db)
+            scope = self._binding["budgetScopeId"]
+            financial = db.execute("SELECT revision FROM scope_state WHERE scope=?", (scope,)).fetchone()
+            if (
+                type(accounting_revision) is not int
+                or digest(state) != state_digest
+                or not isinstance(projection, dict)
+                or projection.get("status") != "ACK"
+                or digest(self._budget_projection(db, row)) != digest(projection)
+                or financial is None
+                or financial["revision"] != accounting_revision
+            ):
+                raise JournalUnavailable(
+                    "Budget amendment context changed during verification", write_outcome="NOT_STARTED"
+                )
+            if (
+                db.execute(
+                    "SELECT 1 FROM workflow_transitions WHERE run_id=? AND operation_id=?",
+                    (self._binding["runId"], operation_id),
+                ).fetchone()
+                is not None
+            ):
+                raise JournalUnavailable(
+                    "Budget amendment operation already recorded. Reconcile separately", write_outcome="NOT_STARTED"
+                )
+
+    def _replay_qualified_scope(
+        self,
+        db: sqlite3.Connection,
+        *,
+        expected_revision: int | None = None,
+        expected_digest: str | None = None,
+    ) -> tuple[dict, Projection]:
+        scope = self._binding["budgetScopeId"]
+        row = db.execute("SELECT data,revision FROM scope_state WHERE scope=?", (scope,)).fetchone()
+        if row is None or (expected_revision is not None and row["revision"] != expected_revision):
+            raise JournalUnavailable("Existing accounting revision differs", write_outcome="NOT_STARTED")
+        replay, revision, _, _ = self._journal._live_facts(scope)
+        if (
+            revision != row["revision"]
+            or canonical(replay) != row["data"]
+            or (expected_digest is not None and digest(replay) != expected_digest)
+            or replay["scope"]["budget_scope_id"] != scope
+            or replay["scope"]["run_id"] != self._binding["runId"]
+            or type(replay["scope"].get("unit_definition_id")) is not str
+            or not replay["scope"]["unit_definition_id"]
+        ):
+            raise JournalUnavailable("Existing accounting replay differs", write_outcome="NOT_STARTED")
+        projection = _projection(replay, revision)
+        if (
+            not replay.get("opening_complete")
+            or not replay.get("qualified")
+            or replay.get("unresolved_reasons")
+            or replay.get("input_unavailable")
+            or projection.spent is None
+            or projection.active_reservations is None
+            or projection.protected_closeout is None
+            or projection.gate_status not in {"READY", "BOUND_BROKEN"}
+        ):
+            raise JournalUnavailable("Existing accounting scope is not fully qualified", write_outcome="NOT_STARTED")
+        return replay, projection
 
     def read_current_authority_candidate(self, authority_input: dict) -> dict:
         """Read pinned signed authority history without a qualified clock or grant."""
@@ -785,6 +934,20 @@ class WorkflowStore:
             current = self._read_run(db)
             return _read_current_closing_resource_data(db, self._binding, current, closing_window_id)
 
+    def _replay_publication(
+        self, db: sqlite3.Connection, state: sqlite3.Row, revision: int, result: dict | None
+    ) -> str:
+        """Report stored metadata only. This does not verify publication files or grant authority."""
+        current = revision == state["revision"]
+        if result is None:
+            return self._publication_status(db, state) if current else "UNAVAILABLE"
+        generation = result["projectionGeneration"]
+        if current != (generation == state["projection_generation"]):
+            return "UNAVAILABLE"
+        if current and result["stateDigest"] != state["state_digest"]:
+            return "UNAVAILABLE"
+        return self._projection_metadata(db, generation, result["stateDigest"], revision=revision, result=result)[0]
+
     def reconcile_operation(self, operation_id: str, request_digest: str) -> dict:
         if (
             type(operation_id) is not str
@@ -803,28 +966,49 @@ class WorkflowStore:
                 return {"status": "NOT_COMMITTED"}
             if row["request_digest"] != request_digest:
                 return {"status": "CONFLICT"}
-            try:
-                result = json.loads(row["result_json"])
-                if (
-                    canonical(result) != row["result_json"]
-                    or digest(result) != row["result_digest"]
-                    or row["after_revision"] > state_row["revision"]
-                ):
-                    raise ValueError("Transition result digest mismatch")
-            except (TypeError, ValueError, RecursionError) as exc:
-                raise JournalUnavailable(
-                    "Invalid authoritative transition result", write_outcome="NOT_STARTED"
-                ) from exc
-            try:
-                publication_status = self._publication_status(db, state_row)
-            except JournalUnavailable:
-                publication_status = "UNAVAILABLE"
-            return {
-                "status": "COMMITTED",
-                "result": result,
-                "resultDigest": row["result_digest"],
-                "publicationStatus": publication_status,
-            }
+            return self._committed_operation(db, state_row, row)
+
+    def read_budget_amendment_result(self, operation_id: str, state_digest: str) -> dict:
+        """Read only a prior budget transition from this exact workflow snapshot."""
+        with self._read_snapshot() as db:
+            state, current = self._read_authoritative_state(db)
+            entry = state["operationLedger"].get(operation_id)
+            if (
+                current["state_digest"] != state_digest
+                or not isinstance(entry, dict)
+                or entry.get("eventType") != "budget-decision-applied"
+            ):
+                raise JournalUnavailable("Expected a pinned budget decision", write_outcome="NOT_STARTED")
+            row = db.execute(
+                "SELECT * FROM workflow_transitions WHERE run_id=? AND operation_id=?",
+                (self._binding["runId"], operation_id),
+            ).fetchone()
+            if row is None or row["after_revision"] != entry.get("stateRevision"):
+                raise JournalUnavailable("Missing prior budget transition", write_outcome="NOT_STARTED")
+            return self._committed_operation(db, current, row)
+
+    def _committed_operation(self, db: sqlite3.Connection, state_row: sqlite3.Row, row: sqlite3.Row) -> dict:
+        try:
+            result = json.loads(row["result_json"])
+            if (
+                canonical(result) != row["result_json"]
+                or digest(result) != row["result_digest"]
+                or row["after_revision"] > state_row["revision"]
+            ):
+                raise ValueError("Transition result digest mismatch")
+            bound = _bound_result(result, row)
+        except (TypeError, ValueError, RecursionError, LifecycleError) as exc:
+            raise JournalUnavailable("Invalid authoritative transition result", write_outcome="NOT_STARTED") from exc
+        try:
+            publication_status = self._replay_publication(db, state_row, row["after_revision"], bound)
+        except JournalUnavailable:
+            publication_status = "UNAVAILABLE"
+        return {
+            "status": "COMMITTED",
+            "result": result,
+            "resultDigest": row["result_digest"],
+            "publicationStatus": publication_status,
+        }
 
     def install_authority_snapshot(self, request: dict, *, artifact_root: Path) -> dict:
         """Allow only signed safety revocation; never bootstrap or expand authority."""
