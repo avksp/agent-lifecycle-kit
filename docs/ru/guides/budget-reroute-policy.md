@@ -26,6 +26,21 @@
 
 `meteredAskThreshold` допустим только в `budgetModes.metered`. Subscription и local используют tokens, invocations и wall-clock caps; они не должны наследовать денежные thresholds.
 
+## Проверка ручной политики до запуска
+
+Выполните `agent-lifecycle workflow budget-policy-check --policy policy.json`.
+При корректной структуре ответ сохраняет статус `PASS` и код выхода 0.
+В 2.54 необязательное поле `warningCodes` предупреждает о двух ситуациях.
+
+- `manual-no-applicable-action` означает, что разрешено только
+  `continue-same-route`, а применить новый лимит нельзя.
+- `manual-no-critical-review-action` означает, что остаётся только
+  `reroute-cheaper`, запрещённое для критического ревью.
+
+Команда не получает сведения о задаче. До запуска убедитесь, что есть
+разрешённое действие и необходимые для него документы. Проверка сохраняет
+политику и не снимает ручную паузу.
+
 ## Ручная пауза
 
 ```bash

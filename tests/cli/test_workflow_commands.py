@@ -923,6 +923,25 @@ class CliWorkflowCommandTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(payload["schemaVersion"], "agent-lifecycle-budget-exceeded-policy-validation.v1")
             self.assertEqual(payload["status"], "PASS")
+            self.assertNotIn("warningCodes", payload)
+
+    def test_manual_policy_advisories_preserve_cli_success(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "policy.json"
+            for actions, warning in (
+                (["continue-same-route"], "manual-no-applicable-action"),
+                (["reroute-cheaper"], "manual-no-critical-review-action"),
+                (["reroute-cheaper", "continue-same-route"], "manual-no-critical-review-action"),
+            ):
+                for forbid in (False, True):
+                    with self.subTest(actions=actions, forbid=forbid):
+                        policy = _budget_policy()
+                        policy.update(allowedActions=actions, forbidDowngradeForCriticalReview=forbid)
+                        path.write_text(json.dumps(policy), encoding="utf-8")
+                        code, result = _run_cli(["workflow", "budget-policy-check", "--policy", str(path)])
+                        self.assertEqual((code, result["status"]), (0, "PASS"))
+                        self.assertEqual(result["allowedActions"], actions)
+                        self.assertEqual(result["warningCodes"], [warning])
 
     def test_workflow_budget_decision_cli_pauses_overrun(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

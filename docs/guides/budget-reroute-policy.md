@@ -30,6 +30,21 @@ Budget accounting supports three resource modes:
 and local modes should use tokens, invocations and wall-clock caps; they must
 not inherit currency-denominated thresholds.
 
+## Check a manual policy before starting
+
+Run `agent-lifecycle workflow budget-policy-check --policy policy.json`.
+A valid policy still returns `PASS` and exit code 0. In 2.54, the optional
+`warningCodes` field flags two cases.
+
+- `manual-no-applicable-action` means the only action is `continue-same-route`,
+  which cannot apply a new limit.
+- `manual-no-critical-review-action` means the only remaining option is
+  `reroute-cheaper`, which is forbidden for critical reviews.
+
+The check has no task context. Confirm that an authorized action and its
+required inputs are available before starting. The check does not change
+the policy or lift a manual pause.
+
 ## Manual pause
 
 ```bash
