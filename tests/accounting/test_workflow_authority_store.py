@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import suppress
 from multiprocessing.synchronize import Barrier, Lock
 from pathlib import Path
 
@@ -55,16 +56,40 @@ def _rotation_process(path: str, binding: dict, request: dict, artifact_root: st
         store = WorkflowStore(journal, binding, canonical_digest(binding))
         snapshot = json.loads((Path(artifact_root) / request["snapshotRef"]["path"]).read_text())
         install_attempt_ns = time.monotonic_ns()
-        with journal._transaction():
-            store._require_binding(journal._db)
-            result = install_successor_snapshot(
-                journal._db,
-                store._binding,
-                store._binding_digest,
-                snapshot,
-                request["operationId"],
-                request["expectedAuthorityEpoch"],
-            )
+        entered_ns = None
+        install_status = None
+        try:
+            with journal._transaction():
+                entered_ns = time.monotonic_ns()
+                store._require_binding(journal._db)
+                result = install_successor_snapshot(
+                    journal._db,
+                    store._binding,
+                    store._binding_digest,
+                    snapshot,
+                    request["operationId"],
+                    request["expectedAuthorityEpoch"],
+                )
+            install_status = result["status"]
+        finally:
+            finished_ns = time.monotonic_ns()
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                # Keep diagnostics outside the transaction and preserve the original failure.
+                admission = journal.last_write_admission
+                event = {
+                    "pid": os.getpid(),
+                    "ready_ns": ready_ns,
+                    "install_attempt_ns": install_attempt_ns,
+                    "entered_ns": entered_ns,
+                    "finished_ns": finished_ns,
+                    "admission": admission.get("status"),
+                    "wait_seconds": admission.get("wait_seconds"),
+                    "polls": admission.get("polls"),
+                    "transaction_outcome": admission.get("transaction_outcome"),
+                    "install_status": install_status,
+                }
+                with suppress(OSError, TypeError, ValueError):
+                    os.write(2, ("epoch-contention " + json.dumps(event) + "\n").encode("ascii"))
         return {
             **result,
             "_fixture_pid": os.getpid(),

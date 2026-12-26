@@ -108,10 +108,11 @@ class ProcessCleanupTests(unittest.TestCase):
             release.wait(5)
 
         try:
+            # Process creation shares this deadline. Leave time for the observer to enter.
             began = time.monotonic()
             result = run_process(
                 [sys.executable, "-c", "import time; time.sleep(30)"],
-                env=dict(os.environ), timeout_seconds=0.1, cleanup_grace_seconds=0.2,
+                env=dict(os.environ), timeout_seconds=0.8, cleanup_grace_seconds=0.2,
                 stdin_text="private",
                 on_started=block_start, on_input=lambda _event: None,
             )
@@ -125,6 +126,21 @@ class ProcessCleanupTests(unittest.TestCase):
             self.assertIsNone(result["inputObservation"])
         finally:
             release.set()
+
+    def test_r69h_already_expired_observer_skips_callback(self) -> None:
+        lease = process_module._ObserverSlots(1).acquire()
+        self.assertIsNotNone(lease)
+        called = threading.Event()
+        try:
+            timed_out, error = process_module._observe_process_before_deadline(
+                lambda _event: called.set(), {}, time.monotonic() - 1, lease
+            )
+            self.assertTrue(timed_out)
+            self.assertIsNone(error)
+            self.assertFalse(called.is_set())
+            self.assertEqual(lease.threads, [])
+        finally:
+            lease.process_finished()
 
     @unittest.skipUnless(os.name == "posix", "process-group fixture uses POSIX sessions")
     def test_r11_observer_slot_exhaustion_refuses_before_popen(self) -> None:
@@ -581,14 +597,31 @@ class ProcessCleanupTests(unittest.TestCase):
             entered.set()
             release.wait(5)
 
+        write_stdin = process_module._write_observed_stdin
+
+        def write_then_wait(process, *args, **kwargs):
+            observation = write_stdin(process, *args, **kwargs)
+            # Establish the real child exit before blocking the input observer.
+            # Only the fixture wait is excluded from the observer's clock.
+            start_ns = time.monotonic_ns()
+            process.wait(timeout=1)
+            elapsed_ns = time.monotonic_ns() - start_ns
+            clock.monotonic_ns.side_effect = lambda: time.monotonic_ns() - elapsed_ns
+            clock.monotonic.side_effect = lambda: time.monotonic() - elapsed_ns / 1_000_000_000
+            return observation
+
         try:
             began = time.monotonic()
-            result = run_process(
-                [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
-                env=dict(os.environ), timeout_seconds=0.2, cleanup_grace_seconds=0.2,
-                stdin_text="private",
-                on_started=lambda _event: None, on_input=block_input,
-            )
+            with (
+                patch.object(process_module, "time", wraps=time) as clock,
+                patch.object(process_module, "_write_observed_stdin", write_then_wait),
+            ):
+                result = run_process(
+                    [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+                    env=dict(os.environ), timeout_seconds=0.2, cleanup_grace_seconds=0.2,
+                    stdin_text="private",
+                    on_started=lambda _event: None, on_input=block_input,
+                )
             self.assertTrue(entered.is_set())
             self.assertLess(time.monotonic() - began, 1.5)
             self.assertTrue(result["timedOut"])

@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from agent_lifecycle.changesets import git_io
 from agent_lifecycle.neutrality.errors import NeutralityError
 from agent_lifecycle.neutrality.git_objects import _pretty_object, iter_git_objects
 from agent_lifecycle.neutrality.policy import load_policy
@@ -52,15 +53,15 @@ class GitTreeFormatTests(unittest.TestCase):
                         self.git(root, "config", "core.quotepath", str(quote_paths).lower())
                         expected = self.git(root, "cat-file", "-p", tree.decode())
                         self.assertEqual(_pretty_object(raw, "tree", len(tree) // 2, quote_paths), expected)
-                        real_popen = subprocess.Popen
+                        real_spawn = git_io._spawn
                         children: list[subprocess.Popen] = []
 
-                        def capture(*args, child_list=children, launch=real_popen, **kwargs):
+                        def capture(*args, child_list=children, launch=real_spawn, **kwargs):
                             child = launch(*args, **kwargs)
                             child_list.append(child)
                             return child
 
-                        with patch("agent_lifecycle.changesets.git_io.subprocess.Popen", side_effect=capture):
+                        with patch("agent_lifecycle.changesets.git_io._spawn", side_effect=capture):
                             actual = dict(iter_git_objects(root, load_policy(policy_file)))
                         self.assertEqual(actual[tree.decode()], expected)
                         self.assertEqual(len(children), 3)

@@ -35,6 +35,10 @@ def command(argv, root, deadline, records, *, timeout=120, logs=None, owned_gate
     }
     records.append(record)
     chunks, process = ([], None)
+
+    def started_child():
+        record["processStarted"] = True
+
     try:
         if owned_gate:
             argv = owned_gate_argv(argv, max_bytes=max_bytes)
@@ -46,8 +50,8 @@ def command(argv, root, deadline, records, *, timeout=120, logs=None, owned_gate
             max_stdout_bytes=max_bytes,
             max_stderr_bytes=max_bytes,
             writable=owned_gate,
+            on_started=started_child,
         )
-        record["processStarted"] = True
         if owned_gate:
             record["gatePid"] = process.process.pid
             process.write_request(b"G")
@@ -66,6 +70,7 @@ def command(argv, root, deadline, records, *, timeout=120, logs=None, owned_gate
             getattr(exc, "code", None)
             in ("bounded-process-timeout", "bounded-process-argv-invalid", "bounded-process-limit-invalid")
             and process is None
+            and record["processStarted"] is None
         ):
             record["processStarted"] = False
         record["transportError"] = f"{type(exc).__name__}: {exc}"

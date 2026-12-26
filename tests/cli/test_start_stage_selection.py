@@ -34,10 +34,10 @@ class StartStageSelectionTests(unittest.TestCase):
                         self.assertEqual(result["effectiveProfile"]["defaultAdapter"], adapter)
                         self.assertFalse(result["hostLaunchStarted"])
                         self.assertFalse(result["modelCallsStarted"])
-                    code, error = _run_cli(args + ["--adapter", "other"])
+                    code, error = _run_cli([*args, "--adapter", "other"])
                     self.assertNotEqual(code, 0)
                     self.assertEqual(error["code"], "stage-binding-cli-conflict")
-                    _, blocked = _run_cli(args + ["--host-launch-profile", entry["launchProfile"]["path"]])
+                    _, blocked = _run_cli([*args, "--host-launch-profile", entry["launchProfile"]["path"]])
                     self.assertEqual(blocked["blockers"][0]["code"], "start-launch-arguments-incomplete")
 
     def test_implementation_still_requires_frozen_task_inputs(self) -> None:
@@ -52,3 +52,27 @@ class StartStageSelectionTests(unittest.TestCase):
                 code, error = _run_cli(["start", "--mode", "implement", "--text", "Do the task"])
             self.assertNotEqual(code, 0)
             self.assertEqual(error["code"], "stage-binding-native-input-required")
+
+    def test_stage_selection_uses_the_same_resolved_root_as_profile_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            root = Path.cwd().resolve(strict=True)
+            profile, entry, _ = write_fixture(root, adapter="codex")
+            profile.pop("defaultAdapter")
+            profile["stages"] = {"review": {"executionBindingRefs": ["primary"]}}
+            (root / ".alk/project-profile.json").write_text(json.dumps(profile), encoding="utf-8")
+            inspected = stage_launch.inspect_binding(root, entry)
+            inspected["availability"]["status"] = "PASS"
+            # Exercise two spellings of one directory without requiring Windows symlink privileges.
+            alternate = root / ".alk" / ".."
+            self.assertTrue(alternate.samefile(root))
+            with (
+                patch("agent_lifecycle.cli.start.Path", wraps=Path) as paths,
+                patch.object(stage_launch, "inspect_binding", return_value=inspected),
+            ):
+                paths.cwd.return_value = alternate
+                code, result = _run_cli(["start", "--mode", "review", "--text", "Review this"])
+            self.assertEqual(code, 0, result)
+            self.assertEqual(result["status"], "REVIEW_REQUIRED")
+            self.assertEqual(result["effectiveProfile"]["defaultAdapter"], "codex")
+            self.assertFalse(result["hostLaunchStarted"])
+            self.assertFalse(result["modelCallsStarted"])

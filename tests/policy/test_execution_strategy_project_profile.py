@@ -3,10 +3,10 @@ from __future__ import annotations
 import unittest
 
 from agent_lifecycle.policy.execution_strategy import execution_strategy_summary
-from tests.policy.test_execution_strategy import ExecutionStrategyTests
+from tests.policy import test_execution_strategy as strategy_tests
 
 
-class ExecutionStrategyProjectProfileTests(ExecutionStrategyTests):
+class ExecutionStrategyProjectProfileTests(strategy_tests.ExecutionStrategyTests):
     def test_stage_references_are_local_defaults_and_preserve_existing_risk_floor(self) -> None:
         from agent_lifecycle.project.merge import build_effective_project_profile
 

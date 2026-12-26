@@ -65,7 +65,10 @@ def _init_git_repo(path: Path) -> None:
     subprocess.run(["git", "-C", str(path), "config", "user.name", "Test"], check=True)
     (path / "README.md").write_bytes(b"hello\n")
     subprocess.run(["git", "-C", str(path), "add", "README.md"], check=True)
-    subprocess.run(["git", "-C", str(path), "commit", "-q", "-m", "init"], check=True)
+    subprocess.run(
+        ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-C", str(path), "commit", "-q", "-m", "init"],
+        check=True,
+    )
 
 
 def _make_fake_cli(path: Path, body: str) -> Path:
@@ -298,6 +301,33 @@ class DevDispatchTests(unittest.TestCase):
         self._tmp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp_dir.cleanup)
         self.tmp_path = Path(self._tmp_dir.name)
+
+    def test_init_git_repo_disables_automatic_maintenance_and_gc(self) -> None:
+        repo = self.tmp_path / "repo"
+        repo.mkdir()
+        trace = self.tmp_path.resolve() / "git-trace.jsonl"
+        environment = dict(
+            GIT_TRACE2_EVENT=str(trace),
+            GIT_CONFIG_COUNT="2",
+            GIT_CONFIG_KEY_0="maintenance.auto",
+            GIT_CONFIG_VALUE_0="true",
+            GIT_CONFIG_KEY_1="maintenance.autoDetach",
+            GIT_CONFIG_VALUE_1="true",
+        )
+        with patch.dict(os.environ, environment):
+            _init_git_repo(repo)
+        events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+        self.assertTrue(any(event.get("event") == "start" and "commit" in event.get("argv", []) for event in events))
+        automatic = [
+            event
+            for event in events
+            if event.get("event") == "child_start"
+            and (
+                "maintenance" in event.get("argv", [])
+                or ("gc" in event.get("argv", []) and "--auto" in event.get("argv", []))
+            )
+        ]
+        self.assertFalse(automatic, automatic)
 
     def test_dry_run_flags_for_devin_and_opencode(self) -> None:
         repo = self.tmp_path / "repo"
