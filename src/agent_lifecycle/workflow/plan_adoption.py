@@ -430,7 +430,16 @@ def _packet_set(root: Path, manifest: dict[str, Any], digest: str) -> tuple[dict
     if not isinstance(artifact_root, str) or not artifact_root:
         raise LifecycleError("invalid-plan-manifest", "package.artifactRoot is required")
     index_rel = f"{artifact_root.rstrip('/')}/workflow/task-packets/index.json"
-    index = read_json_object(root / index_rel, label="task packet index")
+    try:
+        index = read_json_object(root / index_rel, label="task packet index")
+    except LifecycleError as exc:
+        if exc.code != "json-input-unavailable" or not isinstance(exc.__context__, FileNotFoundError):
+            raise
+        raise LifecycleError(
+            exc.code,
+            "Task packet index is missing from the plan artifact root",
+            {"expectedPath": index_rel, "hint": "agent-lifecycle task compile --manifest PLAN_MANIFEST --write"},
+        ) from None
     if index.get("manifestDigest") != digest:
         raise LifecycleError("packet-set-mismatch", "task packet index is not bound to the adopted plan")
     packets = {
