@@ -9,11 +9,12 @@ from pathlib import Path
 from typing import Any
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, write_json_create
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V7
 from agent_lifecycle.policy.execution_strategy import resolve_execution_strategy, validate_execution_strategy
 from agent_lifecycle.workflow import start_task
 from agent_lifecycle.workflow.task_transitions import _require_control_task_acceptance, _validate_task_write_scope
 
-from .helpers import _write_state
+from .helpers import _write_canonical_fixture, _write_state
 
 
 class TaskTransitionAuthorityTests(unittest.TestCase):
@@ -73,10 +74,10 @@ class TaskTransitionAuthorityTests(unittest.TestCase):
     def test_start_task_rejects_pseudo_glob_before_state_write(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING")
+            state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["tasks"][0]["writes"] = ["src/**"]
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
             before = state_path.read_bytes()
 
             with self.assertRaises(LifecycleError) as raised:
@@ -94,7 +95,7 @@ class TaskTransitionAuthorityTests(unittest.TestCase):
 
     def test_guidance_control_does_not_require_post_action_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            state_path = _write_state(Path(tmp), phase="RUNNING")
+            state_path = _write_state(Path(tmp), phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["lifecycleControl"] = {
                 "level": "GUIDANCE_ONLY",
@@ -107,7 +108,7 @@ class TaskTransitionAuthorityTests(unittest.TestCase):
 
     def test_enforced_control_rejects_tampered_post_action_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            state_path = _write_state(Path(tmp), phase="RUNNING")
+            state_path = _write_state(Path(tmp), phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["lifecycleControl"] = {
                 "level": "ENFORCED",
@@ -309,7 +310,7 @@ def _write_strategy_start_bundle(
     *,
     project_profile: dict[str, Any] | None = None,
 ) -> tuple[Path, str, dict[str, Any]]:
-    state_path = _write_state(root, phase="RUNNING")
+    state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
     manifest = {
         "schemaVersion": "agent-plan-manifest.v1",
         "status": "FROZEN",
@@ -360,7 +361,7 @@ def _write_strategy_start_bundle(
     state = json.loads(state_path.read_text(encoding="utf-8"))
     state["planDigest"] = plan_digest
     state["manifestPath"] = manifest_path
-    state_path.write_text(json.dumps(state), encoding="utf-8")
+    _write_canonical_fixture(state_path, state)
     strategy = resolve_execution_strategy(
         manifest=deepcopy(manifest),
         lock=deepcopy(lock),

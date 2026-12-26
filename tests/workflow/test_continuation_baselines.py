@@ -18,6 +18,7 @@ from agent_lifecycle.contracts.canonical import write_json_replace_private
 from agent_lifecycle.contracts.workflow_continuation_schemas import (
     build_workflow_continuation_authority_projection,
 )
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V7
 from agent_lifecycle.workflow import (
     adopt_plan,
     apply_final_audit_outcome,
@@ -31,11 +32,12 @@ from agent_lifecycle.workflow import (
     start_task,
 )
 
-from .helpers import _completion_signal, _write_plan_bundle
+from .helpers import _completion_signal
 from .helpers import _write_state as _write_adoption_state
 from .test_authorization import _receipt as _authorization_receipt
 from .test_final_audit_outcomes import _final_audit as _final_audit_report
 from .test_final_audit_outcomes import _write_v4_state
+from .test_plan_adoption import _current_bundle
 from .test_task_acceptance_audit_gate import _write_bundle as _write_task_bundle
 from .test_task_acceptance_audit_gate import _write_result_review
 from .test_workflow_run import _write_bundle as _write_route_bundle
@@ -323,18 +325,25 @@ def _capture_plan_adoption(root: Path) -> str:
     state_path = _write_adoption_state(
         root,
         phase="BLOCKED",
-        blocker={"code": "plan-drift", "reason": "baseline", "resumePhase": "RUNNING"},
+        schema_version=WORKFLOW_STATE_V7,
+        blocker={
+            "code": "plan-drift",
+            "reason": "baseline",
+            "resumePhase": "RUNNING",
+            "scope": "run",
+            "recoveryRoute": "resolve-run",
+        },
     )
-    _write_plan_bundle(root)
+    manifest_path = _current_bundle(root)
     adopt_plan(
         state_path,
-        manifest_path=root / "plans/package/plan.manifest.json",
+        manifest_path=manifest_path,
         operation_id="probe-plan-adopted",
         expected_revision=1,
         source_revision="source-2",
         reset_tasks=True,
-        start_mode="auto-after-freeze",
-        authorized_by="baseline-probe",
+        start_mode="approval-required",
+        authorized_by=None,
     )
     return _last_event_type(root)
 

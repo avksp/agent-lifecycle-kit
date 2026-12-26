@@ -14,7 +14,6 @@ sys.path.insert(0, str(ROOT / "src"))
 try:
     from .helpers import (
         LifecycleError,
-        _add_gate,
         _fresh_result,
         _gate,
         _initialize_managed_git_state,
@@ -36,7 +35,6 @@ try:
 except ImportError:
     from helpers import (
         LifecycleError,
-        _add_gate,
         _fresh_result,
         _gate,
         _initialize_managed_git_state,
@@ -68,13 +66,14 @@ def _prepare_rework_review(
     *,
     max_attempts: int = 2,
     occupy_first: bool = False,
+    schema_version: str = WORKFLOW_STATE_V7,
     reviewer_id: str = "reviewer",
     finding_ids: tuple[str, ...] = ("F-REWORK-1",),
 ) -> tuple[Path, str]:
-    state_path = _write_state(root, phase="RUNNING", max_attempts=max_attempts)
+    state_path = _write_state(root, phase="RUNNING", max_attempts=max_attempts, schema_version=schema_version)
     state = json.loads(state_path.read_text(encoding="utf-8"))
     state["budgets"]["remediationMode"] = "ask"
-    state_path.write_text(json.dumps(state), encoding="utf-8")
+    _write_canonical_fixture(state_path, state)
     if occupy_first:
         occupied = root / "work/WS-01/attempt-1/task-result.json"
         occupied.parent.mkdir(parents=True)
@@ -237,7 +236,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
             )
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["tasks"][0].pop("attemptHistoryStart")
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
 
             with self.assertRaises(LifecycleError) as raised:
                 start_task(
@@ -372,8 +371,11 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
     def test_commit_result_requires_post_attempt_gate_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING")
-            _add_gate(state_path, _gate("G-POST", ["post-attempt"]))
+            state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            state["tasks"][0]["controllerGateReceipts"] = []
+            state["tasks"][0]["controllerGates"] = [_gate("G-POST", ["post-attempt"])]
+            _write_canonical_fixture(state_path, state)
             start_task(
                 state_path,
                 task_id="WS-01",
@@ -405,7 +407,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
         for field, value in mutations:
             with self.subTest(field=field, value=value), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                state_path = _write_state(root, phase="RUNNING")
+                state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
                 start_task(
                     state_path,
                     task_id="WS-01",
@@ -442,7 +444,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
     def test_task_accept_cli_rejects_missing_review_id_without_traceback_or_state_change(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING")
+            state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             start_task(
                 state_path,
                 task_id="WS-01",
@@ -547,7 +549,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
     def test_commit_result_requires_model_usage_receipt_for_model_route(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING")
+            state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             _set_task_model_route(state_path, _model_route())
             start_task(
                 state_path,
@@ -576,7 +578,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
     def test_commit_result_records_valid_model_usage_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING")
+            state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             route = _model_route()
             _set_task_model_route(state_path, route)
             start_task(
@@ -615,7 +617,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
         # NEG-R03-08 Usage Receipt Drift
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING")
+            state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             route = _model_route()
             _set_task_model_route(state_path, route)
             start_task(
@@ -650,7 +652,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
     def test_commit_result_rejects_stale_attempt_baseline_without_reconciliation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING")
+            state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             start_task(
                 state_path,
                 task_id="WS-01",
@@ -680,7 +682,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
     def test_commit_result_accepts_stale_attempt_baseline_with_reconciliation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING")
+            state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             start_task(
                 state_path,
                 task_id="WS-01",
@@ -719,7 +721,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
     def test_commit_result_rejects_failed_command_as_complete(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING")
+            state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             start_task(
                 state_path,
                 task_id="WS-01",
@@ -749,7 +751,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
     def test_accept_task_rejects_unowned_changed_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING")
+            state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             start_task(
                 state_path,
                 task_id="WS-01",
@@ -791,11 +793,11 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
     def test_start_task_rejects_contradictory_forbidden_declaration(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING")
+            state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["writePolicy"] = {"forbiddenWrites": [".git"], "readOnly": []}
             state["tasks"][0]["writes"] = ["src", ".git"]
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
             before = state_path.read_bytes()
             with self.assertRaises(LifecycleError) as raised:
                 start_task(
@@ -824,7 +826,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
             for aliases in (True, None):
                 with self.subTest(scope=scope, aliases=aliases), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
-                    state_path = _write_state(root, phase="RUNNING")
+                    state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
                     state = json.loads(state_path.read_text(encoding="utf-8"))
                     state["tasks"][0]["writes"] = ["Private/file.py"]
                     if scope == "competing-writer":
@@ -835,7 +837,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
                         target[field] = (
                             [{"path": "private", "reason": "controller"}] if field == "leadOwned" else ["private"]
                         )
-                    state_path.write_text(json.dumps(state), encoding="utf-8")
+                    _write_canonical_fixture(state_path, state)
                     before = {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
                     # The native missing-name route must fail closed. The deterministic
@@ -875,7 +877,8 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
     def test_accept_task_rejects_adopted_state_without_write_scope(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING")
+            # Legacy adoption lacks the full authority bundle required before v7 result commit.
+            state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V3)
             from tests.workflow import test_plan_adoption as authority_fixture
 
             manifest_path = authority_fixture._write_authority_bundle(root)
@@ -886,7 +889,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
             state["manifestPath"] = "plans/package/plan.manifest.json"
             state["packetSet"] = {"path": "plans/package/workflow/task-packets/index.json"}
             state["tasks"][0].pop("writes", None)
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
             start_task(
                 state_path,
                 task_id="WS-01",
@@ -927,7 +930,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
 
     def test_start_task_rejects_critical_review_downgrade_route(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            state_path = _write_state(Path(tmp), phase="RUNNING")
+            state_path = _write_state(Path(tmp), phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             route = _model_route()
             route["modelClass"] = "local-compact"
             route["criticalReview"] = True
@@ -946,9 +949,14 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, "model-route-critical-downgrade")
 
     def test_rework_opens_second_fresh_attempt_and_preserves_first_artifacts(self) -> None:
+        for schema, phase in ((WORKFLOW_STATE_V3, "REMEDIATING"), (WORKFLOW_STATE_V7, "RUNNING")):
+            with self.subTest(schema=schema):
+                self._check_fresh_attempt(schema, phase)
+
+    def _check_fresh_attempt(self, schema: str, phase: str) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING", max_attempts=2)
+            state_path = _write_state(root, phase="RUNNING", max_attempts=2, schema_version=schema)
             source_revision = _initialize_managed_git_state(root, state_path)
             start_task(
                 state_path,
@@ -972,7 +980,9 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
                 reason="first result",
             )
             review_1_path = "work/WS-01/attempt-1/task-review.json"
+            first_evidence = load_state(state_path)["tasks"][0].get("resultChangeSetEvidence")
             review_1 = _review(plan_digest=json.loads(state_path.read_text(encoding="utf-8"))["planDigest"], attempt=1, result_hash=canonical_digest(result_1))
+            review_1["taskPacketHash"] = result_1["taskPacketHash"]
             review_1["verdict"] = "REWORK"
             review_1["findings"] = [
                 {"id": "F-REWORK-1", "severity": "HIGH", "status": "open", "message": "revise implementation"}
@@ -991,7 +1001,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
                 finding_ids=["F-REWORK-1"],
                 reason="independent review requested rework",
             )
-            self.assertEqual(rework_payload["phase"], "REMEDIATING")
+            self.assertEqual(rework_payload["phase"], phase)
             self.assertEqual(rework_payload["nextAction"]["type"], "launch-tasks")
             with self.assertRaises(LifecycleError) as replayed:
                 rework_task(
@@ -1035,6 +1045,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
             )
             review_2_path = "work/WS-01/attempt-2/task-review.json"
             review_2 = _review(plan_digest=json.loads(state_path.read_text(encoding="utf-8"))["planDigest"], attempt=2, result_hash=canonical_digest(result_2))
+            review_2["taskPacketHash"] = result_2["taskPacketHash"]
             write_json_create(root / review_2_path, review_2)
             accepted = accept_task(
                 state_path,
@@ -1052,6 +1063,10 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
             state = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(len(state["tasks"][0]["attemptHistory"]), 1)
             history = state["tasks"][0]["attemptHistory"][0]
+            if schema == WORKFLOW_STATE_V7:
+                self.assertIsNotNone(first_evidence)
+                self.assertEqual(history["resultChangeSetEvidence"], first_evidence)
+                self.assertNotEqual(task["resultChangeSetEvidence"], first_evidence)
             self.assertEqual(history["runId"], state["runId"])
             self.assertEqual(history["taskId"], "WS-01")
             self.assertEqual(history["planRevision"], state["planRevision"])
@@ -1127,10 +1142,11 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
     def test_rework_rejects_non_integer_task_attempt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path, review_path = _prepare_rework_review(root)
+            # v3 checks malformed attempts in history validation; v7 rejects them at load.
+            state_path, review_path = _prepare_rework_review(root, schema_version=WORKFLOW_STATE_V3)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["tasks"][0]["attempt"] = "1"
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
 
             with self.assertRaises(LifecycleError) as raised:
                 rework_task(
@@ -1168,11 +1184,12 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
     def test_rework_rejects_active_sibling(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path, review_path = _prepare_rework_review(root)
+            # Only legacy rework requires all siblings to be inactive.
+            state_path, review_path = _prepare_rework_review(root, schema_version=WORKFLOW_STATE_V3)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             sibling = {**state["tasks"][0], "id": "WS-02", "status": "RUNNING", "attemptHistory": []}
             state["tasks"].append(sibling)
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
 
             with self.assertRaises(LifecycleError) as raised:
                 rework_task(
@@ -1204,7 +1221,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
             )
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["tasks"][0]["attemptHistory"][0]["sourceRevision"] = "different-source"
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
 
             with self.assertRaises(LifecycleError) as raised:
                 start_task(
@@ -1235,7 +1252,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["tasks"][0]["attemptHistory"][0]["attempt"] = 2
             state["tasks"][0]["attempt"] = 2
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
 
             with self.assertRaises(LifecycleError) as raised:
                 start_task(
@@ -1281,7 +1298,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
     def test_managed_task_result_rejects_snapshot_created_before_code_change(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING", max_attempts=2)
+            state_path = _write_state(root, phase="RUNNING", max_attempts=2, schema_version=WORKFLOW_STATE_V7)
             source_revision = _initialize_managed_git_state(root, state_path)
             start_task(
                 state_path,
@@ -1441,7 +1458,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
         for policy_key, expected_category in (("forbiddenWrites", "forbidden"), ("readOnly", "read-only")):
             with self.subTest(policy_key=policy_key), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                state_path = _write_state(root, phase="RUNNING", max_attempts=2)
+                state_path = _write_state(root, phase="RUNNING", max_attempts=2, schema_version=WORKFLOW_STATE_V7)
                 source_revision = _initialize_managed_git_state(root, state_path)
                 state = json.loads(state_path.read_text(encoding="utf-8"))
                 state["writePolicy"] = {
@@ -1450,7 +1467,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
                     "leadOwned": [{"path": "controller", "reason": "controller authority"}],
                 }
                 state["writePolicy"][policy_key] = ["controller/protected"]
-                state_path.write_text(json.dumps(state), encoding="utf-8")
+                _write_canonical_fixture(state_path, state)
                 start_task(
                     state_path,
                     task_id="WS-01",
@@ -1485,7 +1502,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
     def test_managed_acceptance_rejects_unowned_repository_change(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING", max_attempts=2)
+            state_path = _write_state(root, phase="RUNNING", max_attempts=2, schema_version=WORKFLOW_STATE_V7)
             source_revision = _initialize_managed_git_state(root, state_path)
             start_task(
                 state_path,
@@ -1510,7 +1527,9 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
                 reason="done",
             )
             review_path = "work/WS-01/attempt-1/task-review.json"
-            write_json_create(root / review_path, _review(plan_digest=json.loads(state_path.read_text(encoding="utf-8"))["planDigest"], attempt=1, result_hash=canonical_digest(result)))
+            review = _review(plan_digest=result["planDigest"], attempt=1, result_hash=canonical_digest(result))
+            review["taskPacketHash"] = result["taskPacketHash"]
+            write_json_create(root / review_path, review)
 
             with self.assertRaises(LifecycleError) as raised:
                 accept_task(
@@ -1536,11 +1555,11 @@ class ProtectedRenameTransactionTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING")
+            state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             source_revision = _initialize_managed_git_state(root, state_path)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["writePolicy"] = {"forbiddenWrites": ["src/example.py"]}
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
             start_task(
                 state_path,
                 task_id="WS-01",

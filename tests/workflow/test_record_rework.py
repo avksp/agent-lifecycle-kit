@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from agent_lifecycle.compiler.task_packets import compile_task_packets
 from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3
 from agent_lifecycle.freeze import build_plan_lock_v2
 from agent_lifecycle.workflow import adopt_plan
 from agent_lifecycle.workflow.adoption_paths import registered_outputs
@@ -180,7 +181,10 @@ class RecordedReworkTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
             with patch.object(test_task_execution, "_write_state", current_fixture):
-                state, name = test_task_execution._prepare_rework_review(Path.cwd(), occupy_first=True)
+                # The legacy v4 fixture is built from v3, before signed operator policy.
+                state, name = test_task_execution._prepare_rework_review(
+                    Path.cwd(), occupy_first=True, schema_version=WORKFLOW_STATE_V3
+                )
             before = load_state(state)
             rc, reply = _run_cli(
                 [

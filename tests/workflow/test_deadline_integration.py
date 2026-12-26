@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, write_json_create
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3
 from agent_lifecycle.workflow import accept_task, commit_task_result, start_task, status
 from agent_lifecycle.workflow.continuation import continue_workflow
 from agent_lifecycle.workflow.source_usage_prepare import prepare_source_receipt
@@ -40,7 +41,7 @@ class IncompleteAttemptRecoveryTests(unittest.TestCase):
 
     def prepare(self, root: Path):
         _write_plan_bundle(root)
-        state_path = _write_state(root, phase="RUNNING", max_attempts=3)
+        state_path = _write_state(root, phase="RUNNING", max_attempts=3, schema_version=WORKFLOW_STATE_V3)
         revision = _initialize_managed_git_state(root, state_path, max_attempts=3)
         state = json.loads(state_path.read_text())
         manifest_path = "plans/package/plan.manifest.json"

@@ -75,3 +75,56 @@ class ProcessLockTests(unittest.TestCase):
                 self.fail("hardlinked lock was accepted")
             self.assertEqual(caught.exception.code, "process-lock-unsafe")
             self.assertEqual(original.read_bytes(), b"")
+
+
+def _workflow_lock(parent, timeout):
+    from agent_lifecycle.contracts.process_lock import workflow_directory_lock
+
+    deadline = time.monotonic() + timeout
+    if os.name == "nt":
+        import hashlib
+
+        from agent_lifecycle.contracts.windows_workflow_mutex import windows_workflow_mutex
+
+        return windows_workflow_mutex(hashlib.sha256(str(parent).encode()).hexdigest(), deadline)
+    return workflow_directory_lock(parent, deadline)
+
+
+class WorkflowLockTests(unittest.TestCase):
+    def test_creation_contention_and_termination_leave_no_project_lock_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            parent = root / "new" / "state"
+            script = (
+                "import sys,time; from pathlib import Path; "
+                "from tests.contracts.test_process_lock import _workflow_lock; "
+                "parent=Path(sys.argv[1]); lock=_workflow_lock(parent, 5); lock.__enter__(); "
+                "parent.mkdir(parents=True); time.sleep(30)"
+            )
+            child = subprocess.Popen([sys.executable, "-B", "-c", script, str(parent)])
+            try:
+                deadline = time.monotonic() + 10
+                while not parent.exists() and child.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(parent.is_dir())
+                with self.assertRaises(LifecycleError) as caught, _workflow_lock(parent, 0):
+                    self.fail("overlapping initialization admitted a second writer")
+                self.assertEqual(caught.exception.code, "process-lock-timeout")
+            finally:
+                child.kill()
+                child.wait(timeout=10)
+            with _workflow_lock(parent, 1):
+                self.assertEqual(set(root.rglob("*")), {parent, parent.parent})
+
+    @unittest.skipUnless(os.name == "posix", "POSIX directory handle")
+    def test_directory_alias_is_refused_without_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target = root / "dir"
+            target.mkdir()
+            alias = root / "alias"
+            alias.symlink_to(target, target_is_directory=True)
+            with self.assertRaises(LifecycleError) as caught, _workflow_lock(alias, 0):
+                self.fail("final directory link admitted")
+            self.assertEqual(caught.exception.code, "process-lock-unavailable")
+            self.assertEqual(list(target.iterdir()), [])

@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_lifecycle.contracts import LifecycleError, authority_io, canonical_bytes, canonical_digest
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V7
 from agent_lifecycle.workflow import plan_adoption
 from agent_lifecycle.workflow.plan_adoption import (
     _build_tasks,
@@ -19,11 +20,11 @@ from agent_lifecycle.workflow.plan_adoption import (
     adopt_plan,
 )
 from tests.workflow.helpers import _write_state
-from tests.workflow.plan_helpers import _write_plan_bundle
 from tests.workflow.test_plan_adoption import (
     _adopt_authority_bundle,
     _assert_authority_rejection,
-    _write_authority_bundle,
+    _bundle_schema,
+    _current_bundle,
 )
 
 
@@ -130,11 +131,14 @@ class PlanAdoptionRuntimeContractTests(unittest.TestCase):
                         self.assertEqual(touched, [path.name])
 
     def test_review_rejection_preserves_adoption_state_and_journal(self) -> None:
-        for change in ("replace", "symlink", "lineage"):
-            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+        for kind, change in (
+            ("legacy", "replace"), ("legacy", "symlink"), ("legacy", "lineage"),
+            ("integrity", "replace"), ("integrity", "symlink"), ("integrity", "lineage"),
+        ):
+            with self.subTest(kind=kind, change=change), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
-                state_path = _write_state(root, phase="READY")
-                manifest_path = _write_authority_bundle(root)
+                state_path = _write_state(root, phase="READY", schema_version=_bundle_schema(kind))
+                manifest_path = _current_bundle(root, kind=kind)
                 manifest = json.loads(manifest_path.read_bytes())
                 review_path = root / manifest["planReview"]["report"]
                 data = review_path.read_bytes()
@@ -181,7 +185,8 @@ class PlanAdoptionRuntimeContractTests(unittest.TestCase):
                 commit.assert_not_called()
                 self.assertEqual((state_path.read_bytes(), journal.read_bytes()), before)
                 if change == "replace":
-                    self.assertEqual(raised.exception.code, "authority-input-changed")
+                    expected = "authority-input-changed" if kind == "legacy" else "repository-input-changed-during-read"
+                    self.assertEqual(raised.exception.code, expected)
                     self.assertEqual(touched, [review_path.name])
 
     def test_adoption_declarations_use_state_root_when_cwd_differs(self) -> None:
@@ -192,8 +197,8 @@ class PlanAdoptionRuntimeContractTests(unittest.TestCase):
                 aliases = (root / "protected").exists()
                 if not aliases:
                     (root / "protected").mkdir()
-                state_path = _write_state(root, phase="READY")
-                manifest_path = _write_authority_bundle(
+                state_path = _write_state(root, phase="READY", schema_version=_bundle_schema(kind))
+                manifest_path = _current_bundle(
                     root,
                     kind=kind,
                     global_fields={"readOnly": ["Protected"]},
@@ -212,7 +217,7 @@ class PlanAdoptionRuntimeContractTests(unittest.TestCase):
                             "ambiguous-authority-path",
                         )
                     else:
-                        self.assertEqual(_adopt_authority_bundle(state_path, manifest_path)["phase"], "READY")
+                        self.assertEqual(_adopt_authority_bundle(state_path, manifest_path)["phase"], "AWAITING_AUTHORIZATION" if kind.startswith("integrity") else "READY")
                 finally:
                     os.chdir(previous_cwd)
 
@@ -221,8 +226,8 @@ class PlanAdoptionRuntimeContractTests(unittest.TestCase):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as cwd:
                 root = Path(tmp).resolve()
                 (Path(cwd) / "Protected").mkdir()
-                state_path = _write_state(root, phase="READY")
-                manifest_path = _write_authority_bundle(
+                state_path = _write_state(root, phase="READY", schema_version=_bundle_schema(kind))
+                manifest_path = _current_bundle(
                     root,
                     kind=kind,
                     global_fields={"readOnly": ["Protected"]},
@@ -308,10 +313,15 @@ class PlanAdoptionRuntimeContractTests(unittest.TestCase):
             state_path = _write_state(
                 root,
                 phase="BLOCKED",
-                blocker={"code": "plan-drift", "reason": "x", "resumePhase": "RUNNING"},
+                blocker={
+                    "code": "plan-drift",
+                    "reason": "x",
+                    "scope": "plan",
+                    "recoveryRoute": "adopt-plan",
+                },
+                schema_version=WORKFLOW_STATE_V7,
             )
-            _write_plan_bundle(root)
-            manifest_path = root / "plans/package/plan.manifest.json"
+            manifest_path = _current_bundle(root)
 
             adopt_plan(
                 state_path,
@@ -320,12 +330,12 @@ class PlanAdoptionRuntimeContractTests(unittest.TestCase):
                 expected_revision=1,
                 source_revision="source-2",
                 reset_tasks=True,
-                start_mode="auto-after-freeze",
-                authorized_by="tester",
+                start_mode="approval-required",
+                authorized_by=None,
             )
             stored = json.loads(state_path.read_text(encoding="utf-8"))
 
-        self.assertEqual(stored["manifestPath"], "plans/package/plan.manifest.json")
+        self.assertEqual(stored["manifestPath"], manifest_path.relative_to(root).as_posix())
         self.assertNotIn("..", stored["manifestPath"].split("/"))
 
     def test_adopted_manifest_path_outside_package_root_is_rejected(self) -> None:
@@ -354,7 +364,7 @@ class PrerequisiteAdoptionTests(unittest.TestCase):
     def fixture(self, root, mutation):
         from agent_lifecycle.workflow.transactions import workflow_transaction_context
 
-        state = _write_state(root, phase="RUNNING")
+        state = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
         receipt = {
             "packageId": "previous",
             "sourceRevision": "a" * 40,
@@ -385,7 +395,7 @@ class PrerequisiteAdoptionTests(unittest.TestCase):
         }
         if mutation == "standalone":
             fields = {"dependsOn": [], "extensions": {"prerequisiteAcceptance": {"required": True, "dependencies": []}}}
-        manifest = _write_authority_bundle(root, global_fields=fields)
+        manifest = _current_bundle(root, global_fields=fields)
         with workflow_transaction_context(state):
             pass  # The stable run lock exists before the no-side-effect assertion.
         return state, manifest

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from agent_lifecycle.contracts import write_json_create
 from agent_lifecycle.contracts.workflow_state_authority import historical_snapshots
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3
 from agent_lifecycle.workflow import adopt_plan, start_execution, start_task
 from agent_lifecycle.workflow.artifacts import artifact_identity
 from agent_lifecycle.workflow.initialization import migrate_workflow_state
@@ -22,7 +23,7 @@ class AdoptionUsageTests(unittest.TestCase):
                 self._readopt(Path(tmp).resolve(), version)
 
     def _readopt(self, root, version):
-        path = _write_state(root, phase="RUNNING")
+        path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V3)
         state = json.loads(path.read_bytes())
         task = state["tasks"][0]
         old_path = "work/WS-01/attempt-1/task-result.json"

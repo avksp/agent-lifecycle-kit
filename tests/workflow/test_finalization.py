@@ -7,14 +7,32 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 try:
-    from .helpers import _completion_signal, _final_audit, _gate, _initialize_managed_git_state, _write_state
+    from .helpers import (
+        _apply_accepted_audit,
+        _completion_signal,
+        _final_audit,
+        _gate,
+        _initialize_managed_git_state,
+        _write_canonical_fixture,
+        _write_state,
+    )
 except ImportError:
-    from helpers import _completion_signal, _final_audit, _gate, _initialize_managed_git_state, _write_state
+    from helpers import (
+        _apply_accepted_audit,
+        _completion_signal,
+        _final_audit,
+        _gate,
+        _initialize_managed_git_state,
+        _write_canonical_fixture,
+        _write_state,
+    )
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, write_json_create  # noqa: E402
 from agent_lifecycle.contracts.workflow_finalization_types import FinalizationProof  # noqa: E402
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3, WORKFLOW_STATE_V7  # noqa: E402
 from agent_lifecycle.specification import build_completion_gate_receipt  # noqa: E402
 from agent_lifecycle.workflow.finalization import (  # noqa: E402
     _capture_release_current_tree,
@@ -27,36 +45,17 @@ class WorkflowFinalizationTests(unittest.TestCase):
     def test_opted_in_validation_ladder_accepts_fresh_release_full_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
-            source_revision = _initialize_managed_git_state(root, state_path)
-            command = "python -m unittest discover -s tests -t . -q"
-            checks = [{"id": "release-full", "commandDigest": canonical_digest(command)}]
-            catalog_body = {"schemaVersion": "agent-validation-check-catalog.v1", "checks": checks}
-            catalog = {**catalog_body, "catalogDigest": canonical_digest(catalog_body)}
-            manifest = {
-                "schemaVersion": "agent-plan-manifest.v1",
-                "validation": {
-                    "commands": [command],
-                    "checkCatalog": catalog,
-                    "validationLadderProfile": {"path": "profiles/validation.json", "digest": "1" * 64},
-                },
-            }
-            manifest_digest = canonical_digest(manifest)
-            lock = {"schemaVersion": "agent-plan-lock.v2", "manifestHash": manifest_digest}
-            write_json_create(root / "tasks/package/plan.manifest.json", manifest)
-            write_json_create(root / "tasks/package/plan.lock.json", lock)
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
+            state, catalog, lock = _prepare_validation_ladder(root, state_path)
+            source_revision = state["sourceRevision"]
+            manifest_digest = state["planDigest"]
             (root / "src/example.py").write_text("value = 2\n", encoding="utf-8")
-            state = json.loads(state_path.read_text(encoding="utf-8"))
-            state["manifestPath"] = "tasks/package/plan.manifest.json"
-            state["planDigest"] = manifest_digest
-            state["tasks"][0]["status"] = "ACCEPTED"
-            state["tasks"][0]["attempt"] = 1
-            state["tasks"][0]["review"] = {
-                "path": "work/WS-01/attempt-1/task-review.json",
-                "sha256": "3" * 64,
-                "bytes": 10,
-            }
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            audit = _final_audit()
+            audit["planDigest"] = manifest_digest
+            audit["completionSignal"]["planDigest"] = manifest_digest
+            audit["completionSignal"]["sourceRevision"] = source_revision
+            _apply_accepted_audit(state_path, audit, path="work/final/final-audit.json", operation_id="finalize-opted-in-pass")
+            state = json.loads(state_path.read_bytes())
             current = _capture_release_current_tree(root, source_revision=source_revision, state=state)
             receipt_body = {
                 "schemaVersion": "agent-release-full-validation-receipt.v1",
@@ -77,16 +76,11 @@ class WorkflowFinalizationTests(unittest.TestCase):
                 root / "work/final/release-full.json",
                 {**receipt_body, "receiptDigest": canonical_digest(receipt_body)},
             )
-            audit = _final_audit()
-            audit["planDigest"] = manifest_digest
-            audit["completionSignal"]["planDigest"] = manifest_digest
-            audit["completionSignal"]["sourceRevision"] = source_revision
-            write_json_create(root / "work/final/final-audit.json", audit)
 
             payload = finalize_run(
                 state_path,
                 operation_id="finalize-opted-in-pass",
-                expected_revision=1,
+                expected_revision=2,
                 source_revision=source_revision,
                 final_audit_path="work/final/final-audit.json",
                 proof_path="work/final/proof.json",
@@ -101,46 +95,19 @@ class WorkflowFinalizationTests(unittest.TestCase):
     def test_opted_in_validation_ladder_requires_release_full_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
-            command = "python -m unittest discover -s tests -t . -q"
-            checks = [{"id": "release-full", "commandDigest": canonical_digest(command)}]
-            catalog_body = {"schemaVersion": "agent-validation-check-catalog.v1", "checks": checks}
-            manifest = {
-                "schemaVersion": "agent-plan-manifest.v1",
-                "validation": {
-                    "commands": [command],
-                    "checkCatalog": {**catalog_body, "catalogDigest": canonical_digest(catalog_body)},
-                    "validationLadderProfile": {"path": "profiles/validation.json", "digest": "1" * 64},
-                },
-            }
-            manifest_digest = canonical_digest(manifest)
-            write_json_create(root / "tasks/package/plan.manifest.json", manifest)
-            write_json_create(
-                root / "tasks/package/plan.lock.json",
-                {"schemaVersion": "agent-plan-lock.v2", "manifestHash": manifest_digest},
-            )
-            state = json.loads(state_path.read_text(encoding="utf-8"))
-            state["manifestPath"] = "tasks/package/plan.manifest.json"
-            state["planDigest"] = manifest_digest
-            state["tasks"][0]["status"] = "ACCEPTED"
-            state["tasks"][0]["attempt"] = 1
-            state["tasks"][0]["review"] = {
-                "path": "work/WS-01/attempt-1/task-review.json",
-                "sha256": "3" * 64,
-                "bytes": 10,
-            }
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
+            state, _, _ = _prepare_validation_ladder(root, state_path)
             audit = _final_audit()
-            audit["planDigest"] = manifest_digest
-            audit["completionSignal"]["planDigest"] = manifest_digest
-            write_json_create(root / "final/final-audit.json", audit)
+            audit["planDigest"] = state["planDigest"]
+            audit["completionSignal"].update(planDigest=state["planDigest"], sourceRevision=state["sourceRevision"])
+            _apply_accepted_audit(state_path, audit, operation_id="finalize-opted-in")
 
             with self.assertRaises(LifecycleError) as raised:
                 finalize_run(
                     state_path,
                     operation_id="finalize-opted-in",
-                    expected_revision=1,
-                    source_revision="source",
+                    expected_revision=2,
+                    source_revision=state["sourceRevision"],
                     final_audit_path="final/final-audit.json",
                     proof_path="final/proof.json",
                     reason="done",
@@ -151,7 +118,7 @@ class WorkflowFinalizationTests(unittest.TestCase):
     def test_enforced_control_stop_requires_finalize_events(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["tasks"][0]["status"] = "ACCEPTED"
             state["lifecycleControl"] = {
@@ -174,10 +141,42 @@ class WorkflowFinalizationTests(unittest.TestCase):
 
             self.assertEqual(raised.exception.code, "lifecycle-gate-blocked")
 
+    def test_direct_finalization_without_applied_outcome_is_legacy_only(self) -> None:
+        def finalize(path: Path) -> None:
+            finalize_run(
+                path,
+                operation_id="finalize-direct",
+                expected_revision=1,
+                source_revision="source",
+                final_audit_path="final/final-audit.json",
+                proof_path="final/proof.json",
+                reason="check direct finalization",
+            )
+
+        for schema in (WORKFLOW_STATE_V3, WORKFLOW_STATE_V7):
+            with self.subTest(schema=schema), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path = _write_state(root, phase="FINAL_AUDIT", schema_version=schema)
+                _accept_only_task(path)
+                write_json_create(root / "final/final-audit.json", _final_audit())
+                before = path.read_bytes()
+
+                proof_path = root / "final/proof.json"
+                if schema == WORKFLOW_STATE_V3:
+                    finalize(path)
+                    self.assertEqual(json.loads(proof_path.read_bytes()).keys(), FinalizationProof.__required_keys__)
+                else:
+                    with self.assertRaises(LifecycleError) as raised:
+                        finalize(path)
+                    self.assertEqual(raised.exception.code, "final-audit-outcome-required")
+                    self.assertEqual(path.read_bytes(), before)
+                    self.assertFalse(proof_path.exists())
+                    self.assertFalse((root / "events.jsonl").exists())
+
     def test_finalize_run_writes_proof_and_completes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["tasks"][0]["status"] = "ACCEPTED"
             state["tasks"][0]["attempt"] = 1
@@ -186,13 +185,13 @@ class WorkflowFinalizationTests(unittest.TestCase):
                 "sha256": "3" * 64,
                 "bytes": 10,
             }
-            state_path.write_text(json.dumps(state), encoding="utf-8")
-            write_json_create(root / "final/final-audit.json", _final_audit())
+            _write_canonical_fixture(state_path, state)
+            _apply_accepted_audit(state_path, _final_audit())
 
             payload = finalize_run(
                 state_path,
                 operation_id="finalize-op",
-                expected_revision=1,
+                expected_revision=2,
                 source_revision="source",
                 final_audit_path="final/final-audit.json",
                 proof_path="final/proof.json",
@@ -206,7 +205,8 @@ class WorkflowFinalizationTests(unittest.TestCase):
             self.assertFalse(proof["productionPromotionClaimed"])
             self.assertEqual(proof["operationId"], "finalize-op")
             self.assertEqual(proof["finalAudit"]["path"], "final/final-audit.json")
-            self.assertEqual(proof.keys(), FinalizationProof.__required_keys__)
+            self.assertEqual(proof.keys(), FinalizationProof.__required_keys__ | {"operatorSignature"})
+            self.assertTrue(proof["operatorSignature"]["signatureVerified"])
             self.assertEqual(
                 proof["bodyDigest"],
                 canonical_digest({key: value for key, value in proof.items() if key != "bodyDigest"}),
@@ -216,7 +216,7 @@ class WorkflowFinalizationTests(unittest.TestCase):
                 finalize_run(
                     state_path,
                     operation_id="finalize-op",
-                    expected_revision=2,
+                    expected_revision=3,
                     source_revision="source",
                     final_audit_path="final/final-audit.json",
                     proof_path="final/proof-replay.json",
@@ -224,6 +224,7 @@ class WorkflowFinalizationTests(unittest.TestCase):
                 )
             self.assertEqual(raised.exception.code, "duplicate-operation")
 
+    # Legacy direct finalization validates malformed reports before an outcome exists.
     def test_missing_or_malformed_final_audit_fields_leave_state_and_proof_unchanged(self) -> None:
         cases = (
             ("completionSignal", None, "completion-signal-required"),
@@ -235,7 +236,7 @@ class WorkflowFinalizationTests(unittest.TestCase):
         for field, value, code in cases:
             with self.subTest(field=field, value=value), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                state_path = _write_state(root, phase="FINAL_AUDIT")
+                state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V3)
                 _accept_only_task(state_path)
                 before = state_path.read_bytes()
                 audit = _final_audit()
@@ -263,7 +264,7 @@ class WorkflowFinalizationTests(unittest.TestCase):
         for severity in ("BLOCKER", "CRITICAL", "HIGH", "MEDIUM"):
             with self.subTest(severity=severity), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                state_path = _write_state(root, phase="FINAL_AUDIT")
+                state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
                 state = json.loads(state_path.read_text(encoding="utf-8"))
                 state["tasks"][0]["status"] = "ACCEPTED"
                 state["tasks"][0]["attempt"] = 1
@@ -272,26 +273,27 @@ class WorkflowFinalizationTests(unittest.TestCase):
                     "sha256": "3" * 64,
                     "bytes": 10,
                 }
-                state_path.write_text(json.dumps(state), encoding="utf-8")
+                _write_canonical_fixture(state_path, state)
                 audit = _final_audit()
                 audit["findings"] = [{"id": "F-1", "status": "open", "severity": severity}]
-                write_json_create(root / "final/final-audit.json", audit)
+                _apply_accepted_audit(state_path, audit)
 
-                with self.assertRaises(LifecycleError):
+                with self.assertRaises(LifecycleError) as raised:
                     finalize_run(
                         state_path,
                         operation_id="finalize-op",
-                        expected_revision=1,
+                        expected_revision=2,
                         source_revision="source",
                         final_audit_path="final/final-audit.json",
                         proof_path="final/proof.json",
                         reason="done",
                     )
+                self.assertEqual(raised.exception.code, "final-audit-open-findings")
 
     def test_finalize_run_requires_completion_signal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V3)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["tasks"][0]["status"] = "ACCEPTED"
             state["tasks"][0]["attempt"] = 1
@@ -300,7 +302,7 @@ class WorkflowFinalizationTests(unittest.TestCase):
                 "sha256": "3" * 64,
                 "bytes": 10,
             }
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
             audit = _final_audit()
             audit.pop("completionSignal")
             write_json_create(root / "final/final-audit.json", audit)
@@ -321,7 +323,7 @@ class WorkflowFinalizationTests(unittest.TestCase):
     def test_finalize_run_accepts_explicit_completion_signal_waiver(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["tasks"][0]["status"] = "ACCEPTED"
             state["tasks"][0]["attempt"] = 1
@@ -330,15 +332,15 @@ class WorkflowFinalizationTests(unittest.TestCase):
                 "sha256": "3" * 64,
                 "bytes": 10,
             }
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
             audit = _final_audit()
             audit["completionSignal"] = _completion_signal("WAIVED")
-            write_json_create(root / "final/final-audit.json", audit)
+            _apply_accepted_audit(state_path, audit)
 
             payload = finalize_run(
                 state_path,
                 operation_id="finalize-op",
-                expected_revision=1,
+                expected_revision=2,
                 source_revision="source",
                 final_audit_path="final/final-audit.json",
                 proof_path="final/proof.json",
@@ -350,18 +352,18 @@ class WorkflowFinalizationTests(unittest.TestCase):
     def test_finalize_run_records_passing_completion_check_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
             _accept_only_task(state_path)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["completionCheck"] = _completion_check()
-            state_path.write_text(json.dumps(state), encoding="utf-8")
-            write_json_create(root / "final/final-audit.json", _final_audit())
+            _write_canonical_fixture(state_path, state)
+            _apply_accepted_audit(state_path, _final_audit())
             write_json_create(root / "final/completion-check-receipt.json", _completion_check_receipt("PASS"))
 
             payload = finalize_run(
                 state_path,
                 operation_id="finalize-op",
-                expected_revision=1,
+                expected_revision=2,
                 source_revision="source",
                 final_audit_path="final/final-audit.json",
                 proof_path="final/proof.json",
@@ -378,18 +380,18 @@ class WorkflowFinalizationTests(unittest.TestCase):
     def test_finalize_run_fails_closed_when_completion_check_receipt_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
             _accept_only_task(state_path)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["completionCheck"] = _completion_check()
-            state_path.write_text(json.dumps(state), encoding="utf-8")
-            write_json_create(root / "final/final-audit.json", _final_audit())
+            _write_canonical_fixture(state_path, state)
+            _apply_accepted_audit(state_path, _final_audit())
 
             with self.assertRaises(LifecycleError) as raised:
                 finalize_run(
                     state_path,
                     operation_id="finalize-op",
-                    expected_revision=1,
+                    expected_revision=2,
                     source_revision="source",
                     final_audit_path="final/final-audit.json",
                     proof_path="final/proof.json",
@@ -401,19 +403,19 @@ class WorkflowFinalizationTests(unittest.TestCase):
     def test_finalize_run_rejects_failed_completion_check_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
             _accept_only_task(state_path)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["completionCheck"] = _completion_check()
-            state_path.write_text(json.dumps(state), encoding="utf-8")
-            write_json_create(root / "final/final-audit.json", _final_audit())
+            _write_canonical_fixture(state_path, state)
+            _apply_accepted_audit(state_path, _final_audit())
             write_json_create(root / "final/completion-check-receipt.json", _completion_check_receipt("FAIL"))
 
             with self.assertRaises(LifecycleError) as raised:
                 finalize_run(
                     state_path,
                     operation_id="finalize-op",
-                    expected_revision=1,
+                    expected_revision=2,
                     source_revision="source",
                     final_audit_path="final/final-audit.json",
                     proof_path="final/proof.json",
@@ -425,14 +427,14 @@ class WorkflowFinalizationTests(unittest.TestCase):
     def test_finalize_run_external_action_check_binds_existing_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
             _accept_only_task(state_path)
             external_identity = {"path": "human/approval.json", "sha256": "a" * 64, "bytes": 100}
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["completionCheck"] = _completion_check(kind="external-action")
             state["externalActionReceipt"] = external_identity
-            state_path.write_text(json.dumps(state), encoding="utf-8")
-            write_json_create(root / "final/final-audit.json", _final_audit())
+            _write_canonical_fixture(state_path, state)
+            _apply_accepted_audit(state_path, _final_audit())
             receipt = _completion_check_receipt("PASS")
             receipt["externalActionReceipt"] = external_identity
             write_json_create(root / "final/completion-check-receipt.json", receipt)
@@ -440,7 +442,7 @@ class WorkflowFinalizationTests(unittest.TestCase):
             payload = finalize_run(
                 state_path,
                 operation_id="finalize-op",
-                expected_revision=1,
+                expected_revision=2,
                 source_revision="source",
                 final_audit_path="final/final-audit.json",
                 proof_path="final/proof.json",
@@ -454,7 +456,7 @@ class WorkflowFinalizationTests(unittest.TestCase):
     def test_finalize_run_records_current_goal_record(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
             _accept_only_task(state_path)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             check = _completion_check()
@@ -469,15 +471,16 @@ class WorkflowFinalizationTests(unittest.TestCase):
                 "requiredEvidenceIds": check["requiredEvidenceIds"],
                 "checkDigest": check_digest,
             }
-            state_path.write_text(json.dumps(state), encoding="utf-8")
-            write_json_create(root / "final/final-audit.json", _final_audit())
+            _write_canonical_fixture(state_path, state)
+            _apply_accepted_audit(state_path, _final_audit())
+            state = json.loads(state_path.read_bytes())
             write_json_create(root / "final/completion-check-receipt.json", _completion_check_receipt("PASS"))
             write_json_create(root / "final/goal-record.json", _goal_record(state, check_digest=check_digest))
 
             payload = finalize_run(
                 state_path,
                 operation_id="finalize-op",
-                expected_revision=1,
+                expected_revision=2,
                 source_revision="source",
                 final_audit_path="final/final-audit.json",
                 proof_path="final/proof.json",
@@ -496,20 +499,21 @@ class WorkflowFinalizationTests(unittest.TestCase):
     def test_finalize_run_rejects_stale_goal_record(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
             _accept_only_task(state_path)
             state = json.loads(state_path.read_text(encoding="utf-8"))
-            state_path.write_text(json.dumps(state), encoding="utf-8")
-            write_json_create(root / "final/final-audit.json", _final_audit())
+            _write_canonical_fixture(state_path, state)
+            _apply_accepted_audit(state_path, _final_audit())
+            state = json.loads(state_path.read_bytes())
             record = _goal_record(state)
-            record["lineage"]["stateRevision"] = 2
+            record["lineage"]["stateRevision"] = 3
             write_json_create(root / "final/goal-record.json", record)
 
             with self.assertRaises(LifecycleError) as raised:
                 finalize_run(
                     state_path,
                     operation_id="finalize-op",
-                    expected_revision=1,
+                    expected_revision=2,
                     source_revision="source",
                     final_audit_path="final/final-audit.json",
                     proof_path="final/proof.json",
@@ -522,9 +526,9 @@ class WorkflowFinalizationTests(unittest.TestCase):
     def test_finalize_run_rejects_blocking_follow_up_register(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
             _accept_only_task(state_path)
-            write_json_create(root / "final/final-audit.json", _final_audit())
+            _apply_accepted_audit(state_path, _final_audit())
             write_json_create(
                 root / "final/follow-up-register.json", _follow_up_register(current_scope_impact="completion-proof")
             )
@@ -533,7 +537,7 @@ class WorkflowFinalizationTests(unittest.TestCase):
                 finalize_run(
                     state_path,
                     operation_id="finalize-op",
-                    expected_revision=1,
+                    expected_revision=2,
                     source_revision="source",
                     final_audit_path="final/final-audit.json",
                     proof_path="final/proof.json",
@@ -546,15 +550,15 @@ class WorkflowFinalizationTests(unittest.TestCase):
     def test_finalize_run_records_checked_follow_up_register(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
             _accept_only_task(state_path)
-            write_json_create(root / "final/final-audit.json", _final_audit())
+            _apply_accepted_audit(state_path, _final_audit())
             write_json_create(root / "final/follow-up-register.json", _follow_up_register(status="SCHEDULED"))
 
             payload = finalize_run(
                 state_path,
                 operation_id="finalize-op",
-                expected_revision=1,
+                expected_revision=2,
                 source_revision="source",
                 final_audit_path="final/final-audit.json",
                 proof_path="final/proof.json",
@@ -570,18 +574,19 @@ class WorkflowFinalizationTests(unittest.TestCase):
     def test_finalize_run_records_passing_completion_gate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
             _accept_only_task(state_path)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             final_audit = _final_audit()
-            write_json_create(root / "final/final-audit.json", final_audit)
+            final_audit = _apply_accepted_audit(state_path, final_audit)
+            state = json.loads(state_path.read_bytes())
             gate = build_completion_gate_receipt(state=state, final_audit=final_audit)
             write_json_create(root / "final/completion-gate.json", gate)
 
             payload = finalize_run(
                 state_path,
                 operation_id="finalize-op",
-                expected_revision=1,
+                expected_revision=2,
                 source_revision="source",
                 final_audit_path="final/final-audit.json",
                 proof_path="final/proof.json",
@@ -598,11 +603,12 @@ class WorkflowFinalizationTests(unittest.TestCase):
     def test_finalize_run_rejects_completion_gate_continue_decision(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
             _accept_only_task(state_path)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             final_audit = _final_audit()
-            write_json_create(root / "final/final-audit.json", final_audit)
+            final_audit = _apply_accepted_audit(state_path, final_audit)
+            state = json.loads(state_path.read_bytes())
             gate = build_completion_gate_receipt(
                 state=state,
                 final_audit=final_audit,
@@ -615,7 +621,7 @@ class WorkflowFinalizationTests(unittest.TestCase):
                 finalize_run(
                     state_path,
                     operation_id="finalize-op",
-                    expected_revision=1,
+                    expected_revision=2,
                     source_revision="source",
                     final_audit_path="final/final-audit.json",
                     proof_path="final/proof.json",
@@ -628,7 +634,7 @@ class WorkflowFinalizationTests(unittest.TestCase):
     def test_finalize_run_rejects_final_audit_plan_digest_drift(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V3)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["tasks"][0]["status"] = "ACCEPTED"
             state["tasks"][0]["attempt"] = 1
@@ -637,7 +643,7 @@ class WorkflowFinalizationTests(unittest.TestCase):
                 "sha256": "3" * 64,
                 "bytes": 10,
             }
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
             audit = _final_audit()
             audit["planDigest"] = "9" * 64
             write_json_create(root / "final/final-audit.json", audit)
@@ -657,7 +663,7 @@ class WorkflowFinalizationTests(unittest.TestCase):
     def test_finalize_run_rejects_stale_state_revision(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["tasks"][0]["status"] = "ACCEPTED"
             state["tasks"][0]["attempt"] = 1
@@ -666,8 +672,36 @@ class WorkflowFinalizationTests(unittest.TestCase):
                 "sha256": "3" * 64,
                 "bytes": 10,
             }
-            state_path.write_text(json.dumps(state), encoding="utf-8")
-            write_json_create(root / "final/final-audit.json", _final_audit())
+            _write_canonical_fixture(state_path, state)
+            _apply_accepted_audit(state_path, _final_audit())
+
+            with self.assertRaises(LifecycleError) as raised:
+                finalize_run(
+                    state_path,
+                    operation_id="finalize-op",
+                    expected_revision=3,
+                    source_revision="source",
+                    final_audit_path="final/final-audit.json",
+                    proof_path="final/proof.json",
+                    reason="done",
+                )
+            self.assertEqual(raised.exception.code, "state-revision-mismatch")
+
+    def test_finalize_run_requires_finalization_gate_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            state["tasks"][0]["status"] = "ACCEPTED"
+            state["tasks"][0]["attempt"] = 1
+            state["tasks"][0]["review"] = {
+                "path": "work/WS-01/attempt-1/task-review.json",
+                "sha256": "3" * 64,
+                "bytes": 10,
+            }
+            state["tasks"][0]["controllerGates"] = [_gate("G-FINAL", ["finalization"])]
+            _write_canonical_fixture(state_path, state)
+            _apply_accepted_audit(state_path, _final_audit())
 
             with self.assertRaises(LifecycleError) as raised:
                 finalize_run(
@@ -679,48 +713,21 @@ class WorkflowFinalizationTests(unittest.TestCase):
                     proof_path="final/proof.json",
                     reason="done",
                 )
-            self.assertEqual(raised.exception.code, "state-revision-mismatch")
-
-    def test_finalize_run_requires_finalization_gate_receipt(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
-            state = json.loads(state_path.read_text(encoding="utf-8"))
-            state["tasks"][0]["status"] = "ACCEPTED"
-            state["tasks"][0]["attempt"] = 1
-            state["tasks"][0]["review"] = {
-                "path": "work/WS-01/attempt-1/task-review.json",
-                "sha256": "3" * 64,
-                "bytes": 10,
-            }
-            state["tasks"][0]["controllerGates"] = [_gate("G-FINAL", ["finalization"])]
-            state_path.write_text(json.dumps(state), encoding="utf-8")
-            write_json_create(root / "final/final-audit.json", _final_audit())
-
-            with self.assertRaises(LifecycleError):
-                finalize_run(
-                    state_path,
-                    operation_id="finalize-op",
-                    expected_revision=1,
-                    source_revision="source",
-                    final_audit_path="final/final-audit.json",
-                    proof_path="final/proof.json",
-                    reason="done",
-                )
+            self.assertEqual(raised.exception.code, "controller-gate-receipt-missing")
 
     def test_finalize_run_rejects_missing_required_implementation_audit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
             _accept_only_task(state_path)
             _write_implementation_audit_policy(root, state_path, required=True, final_required=False)
-            write_json_create(root / "final/final-audit.json", _final_audit())
+            _apply_accepted_audit(state_path, _final_audit())
 
             with self.assertRaises(LifecycleError) as raised:
                 finalize_run(
                     state_path,
                     operation_id="finalize-op",
-                    expected_revision=1,
+                    expected_revision=2,
                     source_revision="source",
                     final_audit_path="final/final-audit.json",
                     proof_path="final/proof.json",
@@ -732,7 +739,7 @@ class WorkflowFinalizationTests(unittest.TestCase):
     def test_finalize_run_rejects_missing_final_implementation_audit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
             _accept_only_task(state_path)
             _write_implementation_audit_policy(root, state_path, required=True, final_required=True)
             state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -746,14 +753,14 @@ class WorkflowFinalizationTests(unittest.TestCase):
                 "reportDigest": "5" * 64,
                 "validation": {"status": "PASS", "validationDigest": "6" * 64},
             }
-            state_path.write_text(json.dumps(state), encoding="utf-8")
-            write_json_create(root / "final/final-audit.json", _final_audit())
+            _write_canonical_fixture(state_path, state)
+            _apply_accepted_audit(state_path, _final_audit())
 
             with self.assertRaises(LifecycleError) as raised:
                 finalize_run(
                     state_path,
                     operation_id="finalize-op",
-                    expected_revision=1,
+                    expected_revision=2,
                     source_revision="source",
                     final_audit_path="final/final-audit.json",
                     proof_path="final/proof.json",
@@ -763,12 +770,34 @@ class WorkflowFinalizationTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, "final-implementation-audit-required")
 
 
+def _prepare_validation_ladder(root: Path, state_path: Path) -> tuple[dict, dict, dict]:
+    from tests.workflow.helpers import _bind_managed_git_fixture
+
+    _initialize_managed_git_state(root, state_path)
+    _accept_only_task(state_path)
+    state = json.loads(state_path.read_bytes())
+    manifest_path = root / state["manifestPath"]
+    manifest = json.loads(manifest_path.read_bytes())
+    command = "python -m unittest discover -s tests -t . -q"
+    checks = [{"id": "release-full", "commandDigest": canonical_digest(command)}]
+    catalog_body = {"schemaVersion": "agent-validation-check-catalog.v1", "checks": checks}
+    catalog = {**catalog_body, "catalogDigest": canonical_digest(catalog_body)}
+    manifest["validation"].update(
+        commands=[command],
+        checkCatalog=catalog,
+        validationLadderProfile={"path": "profiles/validation.json", "digest": "1" * 64},
+    )
+    _bind_managed_git_fixture(root, state, manifest)
+    _write_canonical_fixture(state_path, state)
+    return state, catalog, json.loads(manifest_path.with_name("plan.lock.json").read_bytes())
+
+
 def _accept_only_task(state_path: Path) -> None:
     state = json.loads(state_path.read_text(encoding="utf-8"))
     state["tasks"][0]["status"] = "ACCEPTED"
     state["tasks"][0]["attempt"] = 1
     state["tasks"][0]["review"] = {"path": "work/WS-01/attempt-1/task-review.json", "sha256": "3" * 64, "bytes": 10}
-    state_path.write_text(json.dumps(state), encoding="utf-8")
+    _write_canonical_fixture(state_path, state)
 
 
 def _write_implementation_audit_policy(
@@ -793,7 +822,7 @@ def _write_implementation_audit_policy(
     )
     state = json.loads(state_path.read_text(encoding="utf-8"))
     state["manifestPath"] = "plans/package/plan.manifest.json"
-    state_path.write_text(json.dumps(state), encoding="utf-8")
+    _write_canonical_fixture(state_path, state)
 
 
 def _completion_check(*, kind: str = "verification") -> dict:

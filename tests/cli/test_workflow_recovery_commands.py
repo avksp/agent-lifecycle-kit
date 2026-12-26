@@ -5,6 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3
+
 try:
     from .helpers import _run_cli, _write_state, write_json_create
 except ImportError:
@@ -133,7 +135,7 @@ class TechnicalReviewRecoveryTests(unittest.TestCase):
         from tests.workflow.helpers import _result
         from tests.workflow.helpers import _write_state as workflow_state
 
-        path = workflow_state(root, phase="RUNNING")
+        path = workflow_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V3)
         state = load_state(path)
         state["budgets"].update({"maxTaskWallSeconds": 300, "maxReportedTokensPerTask": 17 if exhausted else 1000})
         state["runDeadlineAt"] = (datetime.now(UTC) + timedelta(minutes=10)).isoformat()

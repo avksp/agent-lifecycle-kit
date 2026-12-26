@@ -513,9 +513,8 @@ class DefaultOutputLifecycleMatrixTests(unittest.TestCase):
     def test_reviewed_freeze_compile_integrity_and_approval_required_adoption(self) -> None:
         from agent_lifecycle.compiler import compile_task_packets
         from agent_lifecycle.freeze import verify_plan_package_integrity
-        from agent_lifecycle.workflow import adopt_plan
+        from agent_lifecycle.workflow import adopt_plan, initialize_workflow_state
         from tests.planning.test_plan_completeness import _manifest
-        from tests.workflow.helpers import _write_state
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -539,17 +538,19 @@ class DefaultOutputLifecycleMatrixTests(unittest.TestCase):
                 self.assertEqual(first, compile_task_packets(root / manifest_path, write=True))
                 lock = _read_json(root / locked["lockPath"])
                 self.assertEqual(verify_plan_package_integrity(manifest, lock, repository_root=root)["status"], "PASS")
-                state_path = _write_state(root, phase="READY")
+                state_path = root / "run.state.json"
+                initialize_workflow_state(state_path, run_id="run", package_id=manifest["package"]["id"])
                 adopted = adopt_plan(
                     state_path,
                     manifest_path=root / manifest_path,
                     operation_id="adopt-output",
                     expected_revision=1,
                     source_revision="source",
-                    reset_tasks=True,
+                    reset_tasks=False,
                     start_mode="approval-required",
                 )
                 self.assertEqual(adopted["phase"], "AWAITING_AUTHORIZATION")
+                self.assertEqual(adopted["packageId"], manifest["package"]["id"])
                 self.assertFalse(json.loads(state_path.read_text(encoding="utf-8"))["authorization"]["granted"])
                 self.assertEqual(
                     {

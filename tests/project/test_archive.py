@@ -12,6 +12,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest, write_json_create
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3
 from agent_lifecycle.workflow import package_archive as archive
 from agent_lifecycle.workflow.finalization import finalize_run
 from tests.cli.helpers import _run_cli
@@ -34,7 +35,8 @@ def seed_completed_project(root: Path) -> tuple[dict, dict]:
         "planFiles": [plan_path],
     }
     write_json_create(root / plan_path, manifest)
-    path = _write_state(root, phase="FINAL_AUDIT")
+    # Direct finalization of this nested archive predates required audit application.
+    path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V3)
     state = json.loads(path.read_bytes())
     state["packageRoot"] = "../.."
     state["eventLog"] = "work/package/events.jsonl"

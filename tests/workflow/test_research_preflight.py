@@ -25,6 +25,7 @@ from agent_lifecycle.contracts.plan_manifest_schemas import (
     MANIFEST_SCHEMA,
 )
 from agent_lifecycle.contracts.schemas import get_schema
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3
 from agent_lifecycle.planning.completeness import validate_plan_completeness
 from agent_lifecycle.planning.manifest_contract import validate_plan_manifest_contract
 from agent_lifecycle.planning.task_compatibility import (
@@ -151,7 +152,8 @@ def _native_fixture(
         state_path = root / "run.state.json"
         initialize_workflow_state(state_path, run_id="run", package_id="package")
     else:
-        state_path = _write_state(root, phase="READY")
+        # Unsigned auto-after-freeze uses the legacy seed alongside the explicit v4 case.
+        state_path = _write_state(root, phase="READY", schema_version=WORKFLOW_STATE_V3)
         initial = json.loads(state_path.read_bytes())
         initial["runStartedAt"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         state_path.write_bytes(canonical_bytes(initial))

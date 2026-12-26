@@ -9,7 +9,7 @@ import stat
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -107,10 +107,7 @@ def exclusive_process_lock(
         identity = _identity(path, fd)
         deadline = time.monotonic() + timeout_seconds
         while not _try_lock(fd):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise LifecycleError("process-lock-timeout", "another process holds the operation lock")
-            time.sleep(min(0.01, remaining))
+            wait_for_retry(deadline)
         if _identity(path, fd) != identity:
             raise LifecycleError("process-lock-unsafe", "process lock identity changed")
     except OSError as error:
@@ -122,3 +119,71 @@ def exclusive_process_lock(
             with _FD_GUARD:
                 _LOCK_FDS.discard(fd)
                 os.close(fd)
+
+
+@contextmanager
+def _directory_fd(path: Path) -> Iterator[int]:
+    pid = os.getpid()
+    with _FD_GUARD:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        _LOCK_FDS.add(fd)
+    try:
+        yield fd
+    finally:
+        if os.getpid() == pid:
+            with _FD_GUARD:
+                _LOCK_FDS.discard(fd)
+                os.close(fd)
+
+
+def wait_for_retry(deadline: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise LifecycleError("process-lock-timeout", "another process holds the operation lock")
+    time.sleep(min(0.01, remaining))
+
+
+def _nearest_directory(parent: Path) -> Path:
+    for directory in (parent, *parent.parents):
+        try:
+            directory.lstat()
+        except FileNotFoundError:
+            continue
+        if directory == directory.parent:
+            break
+        return directory
+    raise LifecycleError("process-lock-unavailable", "workflow requires a local parent directory")
+
+
+def _check_creation_locks(directory: Path, deadline: float) -> None:
+    # An initializer can still hold an ancestor after creating a missing parent.
+    # Probe one ancestor at a time. No shared lock survives into the transaction.
+    import fcntl
+
+    for ancestor in directory.parents:
+        if ancestor == ancestor.parent:
+            break
+        with _directory_fd(ancestor) as fd:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    wait_for_retry(deadline)
+
+
+@contextmanager
+def workflow_directory_lock(parent: Path, deadline: float) -> Iterator[None]:
+    """Coordinate local POSIX writers across profiles without creating project files."""
+    with ExitStack() as held:
+        try:
+            directory = _nearest_directory(parent)
+            fd = held.enter_context(_directory_fd(directory))
+            while not _try_lock(fd):
+                wait_for_retry(deadline)
+            _check_creation_locks(directory, deadline)
+            if not os.path.samestat(directory.lstat(), os.fstat(fd)) or directory != _nearest_directory(parent):
+                raise LifecycleError("process-lock-unsafe", "workflow lock directory changed")
+        except OSError as error:
+            raise LifecycleError("process-lock-unavailable", "workflow directory lock unavailable") from error
+        yield

@@ -17,11 +17,9 @@ from agent_lifecycle.changesets.git_io import run_bounded_command
 from agent_lifecycle.changesets.git_meta import MAX_GIT_DIRECTORY_REFERENCE_BYTES, hold_linked_git_source
 from agent_lifecycle.contracts import LifecycleError, canonical_bytes, write_json_create
 from agent_lifecycle.contracts.authority_io import open_authority_read
-from agent_lifecycle.contracts.operator_signature_schemas import operator_authority_marker
 from agent_lifecycle.workflow import commit_task_result, rework_task, start_task
 from agent_lifecycle.workflow.task_snapshots import capture_linked_task_product
 from tests.cli.helpers import _run_cli
-from tests.contracts.test_operator_signature import policy
 from tests.workflow.helpers import _fresh_result, _result, _review, _write_state
 
 RESULT_PATH = "work/WS-01/attempt-1/task-result.json"
@@ -534,24 +532,12 @@ def _ready_state(
 ) -> Path:
     state_dir = root / "work" if nested else root
     state_dir.mkdir(exist_ok=True)
-    state_path = _write_state(state_dir, phase="RUNNING")
+    state_path = _write_state(state_dir, phase="RUNNING", schema_version=schema)
     state = _read_state(state_path)
     state["sourceRevision"] = revision
     if schema == "agent-workflow-state.v7":
-        signature_policy = policy()
-        state.update({
-            "schemaVersion": schema,
-            "startMode": "approval-required",
-            "packageRoot": ".." if nested else ".",
-            "operationLedger": {},
-            "priorSnapshots": [],
-            "storage": {
-                "schemaVersion": "agent-workflow-storage.v1",
-                "root": state_path.relative_to(root).as_posix() + ".storage",
-            },
-            "operatorSignaturePolicy": signature_policy,
-            "operatorSignatureAuthority": operator_authority_marker(signature_policy),
-        })
+        state["packageRoot"] = ".." if nested else "."
+        state["storage"]["root"] = state_path.relative_to(root).as_posix() + ".storage"
     state_path.write_bytes(canonical_bytes(state) + b"\n")
     return state_path
 
