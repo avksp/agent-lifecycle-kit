@@ -246,7 +246,7 @@ class DeclaredFixture:
     def append_window(self, number, *, bound=False, cap=1000, operation=None, repair_fields=None):
         current = read_coordinator_cost_head(self.root)
         if Path(current["head"]["sourcePath"]).name == "admission.json":
-            self.close_window()
+            self._close_window(current)
             current = read_coordinator_cost_head(self.root)
         window = BASE + "/r" + str(number) + "-fixture"
         start = datetime.now(UTC)
@@ -291,7 +291,9 @@ class DeclaredFixture:
         return ref
 
     def close_window(self, mutate=None):
-        current = read_coordinator_cost_head(self.root)
+        self._close_window(read_coordinator_cost_head(self.root), mutate)
+
+    def _close_window(self, current, mutate=None):
         value = deepcopy(current["source"])
         value.update(
             status="UNAVAILABLE_FULL_HOLD_RETAINED",
