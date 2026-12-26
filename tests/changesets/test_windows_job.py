@@ -193,6 +193,8 @@ class WindowsJobTests(unittest.TestCase):
         spawn.assert_not_called()
 
     def handle_count(self):
+        # Collect cyclic transport objects before comparing native handle counts.
+        gc.collect()
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         value = ctypes.c_ulong()
         self.assertTrue(kernel.GetProcessHandleCount(ctypes.c_void_p(-1), ctypes.byref(value)))
@@ -347,17 +349,11 @@ class WindowsJobTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 self.mod._application("git", {"PATH": ".;child"})
 
-    def transport_handle_count(self):
-        # The reader and transport form a cycle. Collect their Python lock
-        # objects at both endpoints before comparing native handle counts.
-        gc.collect()
-        return self.handle_count()
-
     def test_transport_releases_retained_thread_and_process_handles(self):
         from agent_lifecycle.changesets.git_io import run_bounded_command
 
         for field in ("thread", "process"):
-            baseline = self.transport_handle_count()
+            baseline = self.handle_count()
             owner = self.mod.WindowsJobProcess()
             original = self.mod.api.close_handle
             failed = []
@@ -384,12 +380,12 @@ class WindowsJobTests(unittest.TestCase):
             self.assertFalse(owner.has_handles)
             self.assertTrue(owner.stdout.closed)
             self.assertTrue(owner.stderr.closed)
-            self.assertEqual(self.transport_handle_count(), baseline)
+            self.assertEqual(self.handle_count(), baseline)
 
     def test_transport_keeps_primary_error_after_retained_group_and_stalled_pipe(self):
         from agent_lifecycle.changesets.git_io import BoundedProcess
 
-        baseline = self.transport_handle_count()
+        baseline = self.handle_count()
         proc, handle, kernel = self.nested_job()
         with patch("agent_lifecycle.changesets.git_io._spawn", return_value=proc):
             transport = BoundedProcess(
@@ -419,4 +415,4 @@ class WindowsJobTests(unittest.TestCase):
         self.assertFalse(any(thread.is_alive() for thread in transport.threads))
         self.assertTrue(self.doCleanups())
         del transport
-        self.assertEqual(self.transport_handle_count(), baseline)
+        self.assertEqual(self.handle_count(), baseline)
