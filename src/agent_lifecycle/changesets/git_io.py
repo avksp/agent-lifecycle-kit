@@ -16,58 +16,43 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
-from typing import IO
+from typing import IO, TYPE_CHECKING, cast
 
 from agent_lifecycle.contracts import LifecycleError
+
+if TYPE_CHECKING:
+    from agent_lifecycle.changesets.windows_job import WindowsJobProcess
 
 _CHUNK_BYTES = 65536
 _POLL_SECONDS = 0.02
 _CLEANUP_SECONDS = 0.5
 
 
-def _windows_cleanup(process: subprocess.Popen[bytes]) -> Callable[[], None] | None:
-    """Retain a Job handle so a recursive local command can be reaped as a tree."""
-    if os.name != "nt":
-        return None
-    import ctypes
-    from ctypes import wintypes
+def _spawn(
+    argv: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    writable: bool,
+    deadline: float,
+    on_started: Callable[[], None] | None,
+) -> subprocess.Popen[bytes] | WindowsJobProcess:
+    if os.name == "nt":
+        from agent_lifecycle.changesets.windows_job import WindowsJobProcess
 
-    win_dll = getattr(ctypes, "WinDLL", None)
-    if not callable(win_dll):
-        raise LifecycleError("bounded-process-group-unavailable", "Windows group API is unavailable")
-    kernel = win_dll("kernel32", use_last_error=True)
-    kernel.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
-    kernel.CreateJobObjectW.restype = wintypes.HANDLE
-    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    kernel.AssignProcessToJobObject.restype = wintypes.BOOL
-    kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-    kernel.TerminateJobObject.restype = wintypes.BOOL
-    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel.CloseHandle.restype = wintypes.BOOL
-    handle = kernel.CreateJobObjectW(None, None)
-    if not handle:
-        native_error = vars(ctypes)["get_last_error"]()
-        raise LifecycleError(
-            "bounded-process-group-unavailable",
-            "Cannot own the Windows child group",
-            {"nativeStage": "CreateJobObjectW", "winError": native_error},
-        )
-    if not kernel.AssignProcessToJobObject(handle, getattr(process, "_handle", None)):
-        native_error = vars(ctypes)["get_last_error"]()
-        kernel.CloseHandle(handle)
-        raise LifecycleError(
-            "bounded-process-group-unavailable",
-            "Cannot own the Windows child group",
-            {"nativeStage": "AssignProcessToJobObject", "winError": native_error},
-        )
-
-    def cleanup() -> None:
-        terminated = kernel.TerminateJobObject(handle, 1)
-        closed = kernel.CloseHandle(handle)
-        if not terminated or not closed:
-            raise LifecycleError("bounded-process-cleanup-failed", "Windows child group cleanup failed")
-
-    return cleanup
+        child = WindowsJobProcess()
+        child.start(argv, cwd, env, writable, deadline, on_started)
+        return child
+    return subprocess.Popen(
+        argv,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.PIPE if writable else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        shell=False,
+        bufsize=0,
+        start_new_session=os.name == "posix",
+    )
 
 
 class _PipeReader:
@@ -100,6 +85,9 @@ class _PipeReader:
         except OSError:
             if not self.owner.stopping.is_set():
                 self.owner.fail("bounded-process-read-failed")
+
+        finally:
+            self.stream.close()
 
     def _fill(self) -> None:
         while not self.eof:
@@ -164,6 +152,7 @@ class BoundedProcess:
         max_stderr_bytes: int = 65536,
         writable: bool = False,
         isolate_git_environment: bool = False,
+        on_started: Callable[[], None] | None = None,
     ) -> None:
         if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline <= time.monotonic():
             raise LifecycleError("bounded-process-timeout", "Process deadline is invalid or expired")
@@ -184,35 +173,35 @@ class BoundedProcess:
                 # The metadata probe must see on-disk Git selection independently.
                 env = {name: value for name, value in env.items() if not name.upper().startswith("GIT_")}
             env.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
-        self.process = subprocess.Popen(
-            argv,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.PIPE if writable else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            shell=False,
-            bufsize=0,
-            start_new_session=os.name == "posix",
-        )
         self.threads: list[threading.Thread] = []
-        self.windows_cleanup: Callable[[], None] | None = None
+        self.process = _spawn(argv, cwd, env, writable, deadline, on_started)
         try:
-            self.windows_cleanup = _windows_cleanup(self.process)
-            assert self.process.stdout is not None
-            self.stdout = _PipeReader(self, self.process.stdout, max_stdout_bytes)
-            self.threads.append(self.stdout.thread)
-            self.stdout.thread.start()
-            reader = threading.Thread(target=self._drain_stderr, name="alk-bounded-stderr", daemon=True)
-            self.threads.append(reader)
-            reader.start()
-            if writable:
-                writer = threading.Thread(target=self._write_requests, name="alk-bounded-input", daemon=True)
-                self.threads.append(writer)
-                writer.start()
+            # Windows records successful creation inside the native ownership boundary.
+            if os.name != "nt" and on_started is not None:
+                on_started()
+            self._start_transport(max_stdout_bytes, writable=writable)
         except BaseException:
             self.close()
             raise
+
+    def _start_transport(self, max_stdout_bytes: int, *, writable: bool) -> None:
+        stdout, stderr, stdin = self.process.stdout, self.process.stderr, self.process.stdin
+        if stdout is None or stderr is None or (writable and stdin is None):
+            raise LifecycleError(
+                "bounded-process-pipe-unavailable",
+                "Bounded process started without a required pipe",
+                {"nextAction": "Retry the bounded command through its public entry point."},
+            )
+        self.stdout = _PipeReader(self, stdout, max_stdout_bytes)
+        self.threads.append(self.stdout.thread)
+        self.stdout.thread.start()
+        reader = threading.Thread(target=self._drain_stderr, args=(stderr,), name="alk-bounded-stderr", daemon=True)
+        self.threads.append(reader)
+        reader.start()
+        if writable:
+            writer = threading.Thread(target=self._write_requests, args=(stdin,), name="alk-bounded-input", daemon=True)
+            self.threads.append(writer)
+            writer.start()
 
     def fail(self, code: str) -> None:
         if self.failure is None:
@@ -228,13 +217,10 @@ class BoundedProcess:
         self.check()
         return min(_POLL_SECONDS, max(0.0001, self.deadline - time.monotonic()))
 
-    def _drain_stderr(self) -> None:
-        assert self.process.stderr is not None
+    def _drain_stderr(self, stream: IO[bytes]) -> None:
         try:
             while not self.stopping.is_set():
-                data = os.read(
-                    self.process.stderr.fileno(), min(_CHUNK_BYTES, self.max_stderr_bytes - len(self.stderr) + 1)
-                )
+                data = os.read(stream.fileno(), min(_CHUNK_BYTES, self.max_stderr_bytes - len(self.stderr) + 1))
                 if not data:
                     return
                 if len(self.stderr) + len(data) > self.max_stderr_bytes:
@@ -245,8 +231,14 @@ class BoundedProcess:
             if not self.stopping.is_set():
                 self.fail("bounded-process-read-failed")
 
-    def _write_requests(self) -> None:
-        assert self.process.stdin is not None
+        finally:
+            stream.close()
+
+    def _write_requests(self, stream: IO[bytes]) -> None:
+        with stream:
+            self._write_loop(stream)
+
+    def _write_loop(self, stream: IO[bytes]) -> None:
         while not self.stopping.is_set():
             try:
                 data, done = self.writes.get(timeout=_POLL_SECONDS)
@@ -254,15 +246,15 @@ class BoundedProcess:
                 continue
             try:
                 if data is None:
-                    self.process.stdin.close()
+                    stream.close()
                     return
                 view = memoryview(data)
                 while view:
-                    written = self.process.stdin.write(view.tobytes())
+                    written = stream.write(view.tobytes())
                     if not written:
                         raise BrokenPipeError
                     view = view[written:]
-                self.process.stdin.flush()
+                stream.flush()
             except (OSError, ValueError):
                 self.fail("bounded-process-write-failed")
                 return
@@ -286,58 +278,79 @@ class BoundedProcess:
         self.check()
 
     def wait(self) -> int:
-        while self.process.poll() is None:
+        returncode = self.process.poll()
+        while returncode is None:
             time.sleep(self.remaining())
+            returncode = self.process.poll()
         for thread in self.threads[1:2]:
             while thread.is_alive():
                 thread.join(self.remaining())
         self.check()
-        returncode = self.process.returncode
-        assert returncode is not None
         return returncode
 
     def close(self) -> None:
         if self.closed:
             return
-        self.closed = True
+        first = not self.stopping.is_set()
         self.stopping.set()
-        cleanup_error: LifecycleError | None = None
+        try:
+            if first or os.name == "nt":
+                self._stop_child()
+        except BaseException as original:
+            try:
+                self._finish_pipes()
+            except (LifecycleError, OSError, RuntimeError, ValueError) as secondary:
+                original.add_note(f"Pipe cleanup failed: {type(secondary).__name__}")
+            if isinstance(original, subprocess.TimeoutExpired):
+                raise LifecycleError(
+                    "bounded-process-cleanup-failed", "Process did not exit during cleanup"
+                ) from original
+            raise
+        self._finish_pipes()
+        self.closed = True
+
+    def _stop_child(self) -> None:
+        if os.name == "nt":
+            cast("WindowsJobProcess", self.process).finish()
+            return
+        denied = False
         if os.name == "posix":
             with suppress(ProcessLookupError):
                 try:
                     os.killpg(self.process.pid, signal.SIGKILL)
                 except PermissionError:
-                    # A reaped child must not prevent closing our descriptors.
-                    # Reader shutdown below still refuses a pipe held by a survivor.
                     if self.process.poll() is None:
                         self.process.kill()
-                        cleanup_error = LifecycleError(
-                            "bounded-process-cleanup-failed",
-                            "Child group signal was denied",
-                        )
-        else:
-            if self.windows_cleanup is not None:
-                try:
-                    self.windows_cleanup()
-                except LifecycleError as exc:
-                    cleanup_error = exc
-            if self.process.poll() is None:
-                self.process.kill()
-        try:
-            self.process.wait(timeout=_CLEANUP_SECONDS)
-        except subprocess.TimeoutExpired as exc:
-            raise LifecycleError("bounded-process-cleanup-failed", "Process did not exit during cleanup") from exc
+                        denied = True
+        elif self.process.poll() is None:
+            self.process.kill()
+        self.process.wait(timeout=_CLEANUP_SECONDS)
+        if denied:
+            raise LifecycleError("bounded-process-cleanup-failed", "Child group signal was denied")
+
+    def _finish_pipes(self) -> None:
         deadline = time.monotonic() + _CLEANUP_SECONDS
+        streams = (self.process.stdout, self.process.stderr, self.process.stdin)
+        errors: list[Exception] = []
         for thread in self.threads:
             if thread.ident is not None:
-                thread.join(max(0.0, deadline - time.monotonic()))
-        if any(thread.is_alive() for thread in self.threads):
-            raise LifecycleError("bounded-process-cleanup-failed", "Process pipes did not finish during cleanup")
-        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
-            if stream is not None:
-                stream.close()
-        if cleanup_error is not None:
-            raise cleanup_error
+                try:
+                    thread.join(max(0.0, deadline - time.monotonic()))
+                except RuntimeError as exc:
+                    errors.append(exc)
+        # A surviving pump owns its descriptor until the blocking call returns.
+        for index, stream in enumerate(streams):
+            if index < len(self.threads) and self.threads[index].is_alive():
+                errors.append(LifecycleError("bounded-process-cleanup-failed", "Process pipe did not finish"))
+            elif stream is not None and not stream.closed:
+                try:
+                    stream.close()
+                except (OSError, ValueError) as exc:
+                    errors.append(exc)
+        if errors:
+            raise LifecycleError(
+                "bounded-process-cleanup-failed", "Process pipes did not finish during cleanup"
+            ) from errors[0]
 
     def __enter__(self) -> BoundedProcess:
         return self
@@ -354,8 +367,9 @@ def run_bounded_command(
     max_stdout_bytes: int,
     max_stderr_bytes: int = 65536,
     isolate_git_environment: bool = False,
+    on_started: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
-    """Capture a bounded command without allowing communicate() to grow unbounded."""
+    """Capture bounded output. The optional launch observer must not block."""
     if type(timeout_seconds) not in (int, float) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise LifecycleError("bounded-process-timeout-invalid", "A finite positive timeout is required")
     with BoundedProcess(
@@ -365,6 +379,7 @@ def run_bounded_command(
         max_stdout_bytes=max_stdout_bytes,
         max_stderr_bytes=max_stderr_bytes,
         isolate_git_environment=isolate_git_environment,
+        on_started=on_started,
     ) as transport:
         stdout = transport.stdout.read_all()
         returncode = transport.wait()

@@ -1149,7 +1149,7 @@ class OwnedMeasurementTransportTests(unittest.TestCase):
             records = []
             with (
                 patch(
-                    "agent_lifecycle.changesets.git_io._windows_cleanup",
+                    "agent_lifecycle.changesets.git_io._spawn",
                     side_effect=LifecycleError("bounded-process-group-unavailable", "controlled"),
                 ),
                 patch.object(BoundedProcess, "write_request", side_effect=AssertionError("No Go permitted")) as write,
@@ -1161,6 +1161,35 @@ class OwnedMeasurementTransportTests(unittest.TestCase):
             self.assertIsNone(records[-1]["processStarted"])
             self.assertIsNone(records[-1]["logicalProcessStarted"])
             self.assertFalse(records[-1]["goSent"])
+
+    def test_created_gate_transport_failure_records_launch_without_go(self):
+        from agent_lifecycle.changesets.git_io import BoundedProcess
+
+        module = subject()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            marker = root / "marker"
+            records = []
+            children = []
+
+            def failed(owner, *_args, **_kwargs):
+                children.append(owner.process)
+                raise LifecycleError("bounded-process-timeout", "controlled after creation")
+
+            with (
+                patch.object(BoundedProcess, "_start_transport", failed),
+                patch.object(BoundedProcess, "write_request", side_effect=AssertionError("No Go permitted")) as write,
+                self.assertRaises(LifecycleError),
+            ):
+                module.command(self.marker_argv(marker), root, time.monotonic() + 5, records, owned_gate=True)
+            write.assert_not_called()
+            self.assertEqual(len(children), 1)
+            self.assertIsNotNone(children[0].poll())
+            self.assertFalse(marker.exists())
+            self.assertEqual(len(records), 1)
+            self.assertIs(records[0]["processStarted"], True)
+            self.assertIsNone(records[0]["logicalProcessStarted"])
+            self.assertFalse(records[0]["goSent"])
 
     def test_fixed_sibling_loader_refuses_companion_drift_before_and_after_work(self):
         module = subject()
