@@ -17,7 +17,7 @@ def dispatch_start(args: argparse.Namespace, remainder: list[str]) -> dict[str, 
 
     if remainder:
         raise LifecycleError("start-argument-unknown", f"unknown start arguments: {' '.join(remainder)}")
-    project_root = Path.cwd()
+    project_root = Path.cwd().resolve(strict=True)
     project_profile, profile_path = discover_project_profile(
         project_root=project_root,
         explicit_path=args.project_profile,

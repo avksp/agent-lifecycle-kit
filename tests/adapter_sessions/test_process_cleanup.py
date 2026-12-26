@@ -108,10 +108,11 @@ class ProcessCleanupTests(unittest.TestCase):
             release.wait(5)
 
         try:
+            # Process creation shares this deadline. Leave time for the observer to enter.
             began = time.monotonic()
             result = run_process(
                 [sys.executable, "-c", "import time; time.sleep(30)"],
-                env=dict(os.environ), timeout_seconds=0.1, cleanup_grace_seconds=0.2,
+                env=dict(os.environ), timeout_seconds=0.8, cleanup_grace_seconds=0.2,
                 stdin_text="private",
                 on_started=block_start, on_input=lambda _event: None,
             )
@@ -125,6 +126,21 @@ class ProcessCleanupTests(unittest.TestCase):
             self.assertIsNone(result["inputObservation"])
         finally:
             release.set()
+
+    def test_r69h_already_expired_observer_skips_callback(self) -> None:
+        lease = process_module._ObserverSlots(1).acquire()
+        self.assertIsNotNone(lease)
+        called = threading.Event()
+        try:
+            timed_out, error = process_module._observe_process_before_deadline(
+                lambda _event: called.set(), {}, time.monotonic() - 1, lease
+            )
+            self.assertTrue(timed_out)
+            self.assertIsNone(error)
+            self.assertFalse(called.is_set())
+            self.assertEqual(lease.threads, [])
+        finally:
+            lease.process_finished()
 
     @unittest.skipUnless(os.name == "posix", "process-group fixture uses POSIX sessions")
     def test_r11_observer_slot_exhaustion_refuses_before_popen(self) -> None:

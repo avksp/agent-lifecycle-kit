@@ -58,7 +58,18 @@ def _measure(module, root: Path, baseline: str) -> tuple[dict, dict]:
     tracemalloc.start()
     started = time.perf_counter()
     try:
-        with patch.object(subprocess, "Popen", counted):
+        with ExitStack() as launches:
+            launches.enter_context(patch.object(subprocess, "Popen", counted))
+            if os.name == "nt":
+                from agent_lifecycle.changesets.windows_job import WindowsJobProcess
+
+                native_start = WindowsJobProcess.start
+
+                def counted_native(process, argv, *args, **kwargs):
+                    children.append(list(argv))
+                    return native_start(process, argv, *args, **kwargs)
+
+                launches.enter_context(patch.object(WindowsJobProcess, "start", counted_native))
             try:
                 result = module.capture_task_change_set(root, baseline=baseline, write_paths=["src"])
                 outcome = {"result": result}
@@ -186,6 +197,7 @@ class SnapshotScalingTests(unittest.TestCase):
                 observed, measured = _measure(snapshot, root, base)
                 self.assertIn("result", observed)
                 self.assertEqual(observed["result"]["changedFileCount"], count)
+                self.assertGreater(measured["gitChildren"], 0)
                 self.assertLessEqual(measured["gitChildren"], 8)
                 measurements.append({"files": count, **measured})
         print("SNAPSHOT_MEASUREMENTS=" + json.dumps(measurements, sort_keys=True))
