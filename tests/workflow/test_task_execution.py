@@ -648,7 +648,10 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
             with self.subTest(tokens=tokens, ceiling=ceiling), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 state, args, receipt, result = self._usage_attempt(root, tokens, ceiling=ceiling)
-                commit_task_result(state, **args)
+                reply = commit_task_result(state, **args)
+                codes = ["model-usage-token-overrun"] if failures else []
+                codes.append("model-usage-unavailable")
+                self.assertEqual(reply["tasks"][0]["usageWarningCodes"], codes)
                 task = json.loads(state.read_bytes())["tasks"][0]
                 self.assertEqual(task["status"], "VERIFYING")
                 recorded = task["modelUsageReceipt"]
@@ -662,12 +665,36 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
                 self.assertEqual(validation["warnings"][1:], warnings)
                 review_path = "work/WS-01/attempt-1/task-review.json"
                 write_json_create(root / review_path, _review(attempt=1, result_hash=canonical_digest(result)))
-                accept_task(state, task_id="WS-01", operation_id="accept-op", expected_revision=3,
+                reply = accept_task(state, task_id="WS-01", operation_id="accept-op", expected_revision=3,
                             review_path=review_path, reason="accepted")
+                self.assertEqual(reply["tasks"][0]["usageWarningCodes"], codes)
                 accepted = json.loads(state.read_bytes())["tasks"][0]
                 self.assertEqual(accepted["status"], "ACCEPTED")
+                self.assertNotIn("usageWarningCodes", accepted)
                 self.assertEqual(accepted["modelUsageReceipt"], recorded)
                 self.assertEqual(accepted["modelRoute"], _model_route())
+
+    def test_compact_usage_warnings_only_show_known_current_codes(self) -> None:
+        from agent_lifecycle.workflow.state import summarize_state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write_state(Path(tmp), phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
+            state = load_state(path)
+            task = state["tasks"][0]
+            warning = {"code": "model-usage-unavailable", "details": "private"}
+            valid = {"warnings": [warning, warning]}
+            task["attemptHistory"] = [{"modelUsageReceipt": {"validation": valid}}]
+            for receipt in (None, [], {"validation": False}, {"riskValidation": {"warnings": "bad"}}):
+                task["modelUsageReceipt"] = receipt
+                self.assertNotIn("usageWarningCodes", summarize_state(path, state)["tasks"][0])
+            task["modelUsageReceipt"] = {
+                "validation": {"warnings": [None, {"code": []}, {"code": "private"}, warning]},
+                "riskValidation": valid,
+            }
+            before = canonical_digest(state)
+            summary = summarize_state(path, state)
+            self.assertEqual(summary["tasks"][0]["usageWarningCodes"], ["model-usage-unavailable"])
+            self.assertEqual(canonical_digest(state), before)
 
     def test_absent_null_and_zero_tokens_remain_distinct_at_commit(self) -> None:
         missing = ["cumulativeContextBytes", "inputTokens", "outputTokens", "toolCalls", "wallSeconds"]
@@ -712,7 +739,9 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
                 state, args, receipt, _ = self._usage_attempt(Path(tmp), 101, binding=binding)
                 with self.assertRaises(LifecycleError):
                     validate_attempt_risk_usage(json.loads(state.read_bytes())["tasks"][0], receipt)
-                commit_task_result(state, **args)
+                reply = commit_task_result(state, **args)
+                self.assertEqual(reply["tasks"][0]["usageWarningCodes"],
+                                 ["model-usage-token-overrun", "model-usage-unavailable"])
                 task = json.loads(state.read_bytes())["tasks"][0]
                 self.assertEqual(task["status"], "VERIFYING")
                 self.assertEqual(task["modelUsageReceipt"]["validation"]["status"], "PASS")
