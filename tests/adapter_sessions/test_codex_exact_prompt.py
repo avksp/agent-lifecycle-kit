@@ -1153,14 +1153,16 @@ class ExactPromptPrivateInputTests(unittest.TestCase):
                 "reviewText": "- [P1] F1 | " + "!/" * 8000,
                 "findings": [{}]}
         program = (
-            "import json,sys; "
+            "import faulthandler,json,sys\n"
             "from agent_lifecycle.adapter_sessions.codex_source_subject "
-            "import _review_findings_match_v4; "
-            "print(_review_findings_match_v4(json.loads(sys.stdin.read())))"
+            "import _review_findings_match_v4\n"
+            "faulthandler.dump_traceback_later(5, exit=True)\n"
+            "print(_review_findings_match_v4(json.loads(sys.stdin.read())))\n"
+            "faulthandler.cancel_dump_traceback_later()\n"
         )
         observed = subprocess.run(
             [sys.executable, "-B", "-c", program], input=json.dumps(body),
-            text=True, capture_output=True, timeout=5, check=False,
+            text=True, capture_output=True, timeout=20, check=False,
         )
         self.assertEqual(observed.returncode, 0, observed.stderr)
         self.assertEqual(observed.stdout.strip(), "False")
