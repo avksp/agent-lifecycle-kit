@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -32,25 +33,69 @@ def _read(root: Path, path: str) -> bytes:
     return read_stable_repository_file(root, path, max_bytes=MAX_JSON_INPUT_BYTES, label="adopted plan")
 
 
-def _verified_inventory(root: Path, state: dict[str, Any], packet: dict[str, Any]) -> tuple[dict[str, Any], set[str]]:
+def _verified_inventory(
+    root: Path,
+    state: dict[str, Any],
+    packet: dict[str, Any],
+    *,
+    observe_manifest: Callable[[bytes], None] | None = None,
+) -> tuple[dict[str, Any], set[str]]:
     path = state["manifestPath"]
-    manifest = load_json_object(_read(root, path), label="adopted manifest")
+    manifest_bytes = _read(root, path)
+    manifest = load_json_object(manifest_bytes, label="adopted manifest")
     digest = canonical_digest(manifest)
     if digest != state.get("planDigest") or digest != packet.get("manifestDigest"):
         raise LifecycleError("plan-manifest-identity-mismatch", "Adopted plan manifest differs")
-    directory = manifest["package"]["planArtifactRoot"].rstrip("/")
+    package = manifest.get("package")
+    directory = package.get("planArtifactRoot") if isinstance(package, dict) else None
+    if not isinstance(directory, str) or not directory.rstrip("/"):
+        raise LifecycleError("plan-manifest-identity-mismatch", "Adopted plan has no artifact directory")
+    directory = directory.rstrip("/")
     lock_path = f"{directory}/plan.lock.json"
     raw = _read(root, lock_path)
     if hashlib.sha256(raw).hexdigest() != packet["planLockSha256"]:
         raise LifecycleError("plan-lock-identity-mismatch", "Adopted plan lock differs")
     lock = load_json_object(raw, label="adopted lock")
     verification = verify_plan_package_integrity(manifest, lock, repository_root=root)
+    if observe_manifest is not None:
+        observe_manifest(manifest_bytes)
     if verification.get("filesystemVerified") is not True:
         return manifest, set()
     files = {entry["path"] for entry in verification["entries"] if entry["path"].startswith(directory + "/")}
     if path not in files:
         return manifest, set()
     return manifest, files | {lock_path}
+
+
+def verified_snapshot_paths(
+    root: Path,
+    state_path: Path,
+    state: dict[str, Any],
+    candidates: set[str],
+    *,
+    verify_commit: Callable[[dict[str, dict[str, Any]]], str] | None = None,
+) -> dict[str, str | None]:
+    """Prove ignored controller paths for managed task and release snapshots."""
+    from agent_lifecycle.compiler.task_packets import verified_packet_paths
+    from agent_lifecycle.contracts.workflow_state_authority import require_storage_root
+
+    require_storage_root(state_path, state)
+    journal_hash, manifest_hash = hashlib.sha256(), hashlib.sha256()
+    verified = verified_authority_paths(
+        root, state_path, state, candidates, observe_line=journal_hash.update, verify_commit=verify_commit
+    )
+    manifest, files = _verified_inventory(root, state, state["packetSet"], observe_manifest=manifest_hash.update)
+    directory = manifest["package"]["planArtifactRoot"].rstrip("/")
+    files.update({state["manifestPath"], f"{directory}/plan.lock.json"})
+    verified.update(files & candidates)
+    hashes = {task["id"]: task["packet"]["sha256"] for task in state["tasks"]}
+    verified.update(verified_packet_paths(manifest, hashes, candidates, read=lambda path: _read(root, path)))
+    # Pinned canonical files have already been verified against fixed identities.
+    proofs: dict[str, str | None] = dict.fromkeys(verified)
+    for name, digest in ((state["manifestPath"], manifest_hash), (state["eventLog"], journal_hash)):
+        if name in verified:
+            proofs[name] = digest.hexdigest()
+    return proofs
 
 
 def classify_controller_files(

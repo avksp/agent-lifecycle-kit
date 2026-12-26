@@ -223,7 +223,7 @@ def _initialize_managed_git_state(
     })
     state["packetSet"] = {
         "manifestDigest": state["planDigest"],
-        "packetSetHash": "a" * 64,
+        "packetSetHash": canonical_digest({"packets": {t["id"]: t["packet"]["sha256"] for t in state["tasks"]}}),
         "planLockSha256": hashlib.sha256(lock_path.read_bytes()).hexdigest(),
     }
     state["tasks"][0].setdefault("attemptHistory", [])

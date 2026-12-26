@@ -50,7 +50,7 @@ from agent_lifecycle.workflow import (
 from agent_lifecycle.workflow.artifacts import package_root
 from agent_lifecycle.workflow.closing_window import operator_claim_refusal
 from agent_lifecycle.workflow.initialization import initialize_compiled_workflow, project_workflow_initialization
-from agent_lifecycle.workflow.source_worktree import build_current_task_change_set
+from agent_lifecycle.workflow.reviews import build_current_task_change_set
 from agent_lifecycle.workflow.state import load_state
 from agent_lifecycle.workflow.storage import task_evidence
 from agent_lifecycle.workflow.task_transitions import register_retained_result

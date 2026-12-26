@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from io import BufferedReader, RawIOBase
 from pathlib import Path
@@ -23,13 +23,15 @@ def hold_review_journal(
     root: Path,
     journal_path: Path,
     state: dict[str, Any],
+    *,
+    observe_line: Callable[[bytes], None] | None = None,
 ) -> Iterator[tuple[dict[str, dict[str, Any]], AuthorityAppendInput]]:
     with ExitStack() as stack:
         try:
             journal = stack.enter_context(open_authority_read(journal_path, root=root))
         except FileNotFoundError:
             raise LifecycleError("task-snapshot-journal-mismatch", "Workflow requires its native journal") from None
-        events = _require_complete_journal(*_journal_records(journal, state), state)
+        events = _require_complete_journal(*_journal_records(journal, state, observe_line), state)
         expected = AuthorityAppendInput(os.fstat(journal.fileno()))
         try:
             yield events, expected
@@ -41,7 +43,9 @@ def hold_review_journal(
             raise
 
 
-def _journal_records(handle: BinaryIO, state: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], int]:
+def _journal_records(
+    handle: BinaryIO, state: dict[str, Any], observe_line: Callable[[bytes], None] | None = None
+) -> tuple[dict[str, dict[str, Any]], int]:
     ledger = state["operationLedger"]
     events: dict[str, dict[str, Any]] = {}
     revision = total = count = 0
@@ -58,6 +62,8 @@ def _journal_records(handle: BinaryIO, state: dict[str, Any]) -> tuple[dict[str,
         operation = ledger.get(operation_id) if isinstance(operation_id, str) else None
         operation_id = _require_journal_operation(event, operation_id, operation, state, revision)
         revision = event["stateRevision"]
+        if observe_line is not None:
+            observe_line(line)
         events[operation_id] = event
     reader.detach()
     return events, revision

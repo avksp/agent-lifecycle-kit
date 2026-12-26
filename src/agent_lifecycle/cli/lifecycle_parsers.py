@@ -454,21 +454,42 @@ def _add_workflow_review_parsers(
     workflow_final_outcome.add_argument("--reason", required=True)
     add_progress_hook_args(workflow_final_outcome)
     workflow_finalize = workflow_sub.add_parser("finalize")
-    workflow_finalize.add_argument("--state", required=True)
+    workflow_finalize.add_argument("--state", required=True, help="Workflow state file to finalize.")
     _add_operator_claim_argument(workflow_finalize)
-    workflow_finalize.add_argument("--operation-id", required=True)
-    workflow_finalize.add_argument("--expected-revision", required=True, type=int)
+    workflow_finalize.add_argument("--operation-id", required=True, help="Unique ID for this finalization request.")
+    workflow_finalize.add_argument(
+        "--expected-revision",
+        required=True,
+        type=int,
+        help="Use identity.stateRevision from workflow status.",
+    )
     workflow_finalize.add_argument("--source-revision", required=True, help=source_help)
-    workflow_finalize.add_argument("--final-audit", required=True)
-    workflow_finalize.add_argument("--proof", required=True)
-    workflow_finalize.add_argument("--proof-integrity")
-    workflow_finalize.add_argument("--goal-record")
-    workflow_finalize.add_argument("--follow-up-register")
-    workflow_finalize.add_argument("--completion-gate-receipt")
-    workflow_finalize.add_argument("--final-implementation-audit")
-    workflow_finalize.add_argument("--release-full-receipt")
-    workflow_finalize.add_argument("--review-mesh-quorum", action="append", default=[])
-    workflow_finalize.add_argument("--reason", required=True)
+    workflow_finalize.add_argument(
+        "--final-audit", required=True, help="Input path to a final audit with PASS and READY_FOR_FINALIZATION."
+    )
+    workflow_finalize.add_argument("--proof", required=True, help="Output path for the final lifecycle proof.")
+    workflow_finalize.add_argument("--proof-integrity", help="Input receipt when proof integrity is required.")
+    workflow_finalize.add_argument("--goal-record", help="Current goal record for this run.")
+    workflow_finalize.add_argument("--follow-up-register", help="Register of work deferred beyond this run.")
+    workflow_finalize.add_argument(
+        "--completion-gate-receipt",
+        help="Input receipt when the completion gate is required.",
+    )
+    workflow_finalize.add_argument(
+        "--final-implementation-audit",
+        help="Input report when a final implementation audit is required.",
+    )
+    workflow_finalize.add_argument(
+        "--release-full-receipt",
+        help="Required for the validation ladder. Must match the current tree. Does not authorize publication.",
+    )
+    workflow_finalize.add_argument(
+        "--review-mesh-quorum",
+        action="append",
+        default=[],
+        help="Final audit quorum evidence. Repeat for each required path.",
+    )
+    workflow_finalize.add_argument("--reason", required=True, help="Reason for finalizing this run.")
     add_progress_hook_args(workflow_finalize)
 
 

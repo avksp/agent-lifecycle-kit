@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -69,7 +70,15 @@ def _verify_backup(
         raise LifecycleError("runtime-binding-mismatch", "Storage backup differs from its migration")
 
 
-def verified_authority_paths(root: Path, state_path: Path, state: dict[str, Any], candidates: set[str]) -> set[str]:
+def verified_authority_paths(
+    root: Path,
+    state_path: Path,
+    state: dict[str, Any],
+    candidates: set[str],
+    *,
+    verify_commit: Callable[[dict[str, dict[str, Any]]], str] | None = None,
+    observe_line: Callable[[bytes], None] | None = None,
+) -> set[str]:
     _, name = authority_location(state_path, root=root)
     journal = event_log_path(state_path, state)
     _, journal_name = authority_location(journal, root=root)
@@ -77,12 +86,14 @@ def verified_authority_paths(root: Path, state_path: Path, state: dict[str, Any]
     receipt = state.get("storageMigration")
     backup = receipt.get("backupPath") if isinstance(receipt, dict) else None
     check_backup = isinstance(backup, str) and backup in candidates
-    if not paths and not check_backup:
+    if not paths and not check_backup and verify_commit is None:
         return set()
     raw = read_authority_bytes(state_path, root=root, max_bytes=MAX_JSON_INPUT_BYTES)
     if raw != canonical_bytes(state) + b"\n":
         raise LifecycleError("runtime-binding-mismatch", "Selected workflow state changed")
-    with hold_review_journal(root, journal, state) as (events, _):
+    with hold_review_journal(root, journal, state, observe_line=observe_line) as (events, _):
+        if verify_commit is not None:
+            paths.update({verify_commit(events)} & candidates)
         if isinstance(receipt, dict) and isinstance(backup, str) and check_backup:
             _verify_backup(root, name, state, events, receipt)
             paths.add(backup)

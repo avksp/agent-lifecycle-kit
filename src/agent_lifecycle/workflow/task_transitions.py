@@ -482,6 +482,7 @@ def accept_task(
         result,
         task["result"],
         repository_root=root,
+        snapshot_path=state_path,
         require_freshness=task_result_freshness_required(state),
     )
     ownership_paths = freshness["allChangedFiles"] if freshness is not None else result.get("changedFiles", [])

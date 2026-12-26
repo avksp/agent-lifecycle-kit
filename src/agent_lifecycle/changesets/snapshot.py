@@ -6,11 +6,11 @@ import hashlib
 import os
 import stat
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from agent_lifecycle.changesets.git import GIT_TIMEOUT_SECONDS, changed_files, resolve_revision
+from agent_lifecycle.changesets.git import GIT_TIMEOUT_SECONDS, changed_files, changed_path_inventory, resolve_revision
 from agent_lifecycle.changesets.git_io import BoundedProcess, run_bounded_command
 from agent_lifecycle.contracts import LifecycleError, canonical_digest
 from agent_lifecycle.contracts.authority_io import (
@@ -51,6 +51,127 @@ def capture_task_change_set(
     return capture_selected_task_change_set(root, baseline_sha, write_paths, changed_files(root, base=baseline_sha))
 
 
+_PendingResult = tuple[str, str, dict[str, Any] | None]
+
+
+def _current_pending_path(value: _PendingResult | None, snapshot: dict[str, Any]) -> str | None:
+    if value is None or value[2] is None:
+        return None
+    try:
+        require_current_task_change_set(value[2], snapshot)
+    except LifecycleError:
+        return None
+    return value[0]
+
+
+def capture_managed_task_change_set(
+    repository_root: Path,
+    *,
+    baseline: str,
+    write_paths: list[str],
+    protected_paths: set[str],
+    verified_ignored: Callable[[set[str]], dict[str, str | None]] | None = None,
+    read_pending: Callable[[set[str]], _PendingResult | None] | None = None,
+) -> dict[str, Any]:
+    """Keep every observed product visible unless the caller proves controller ownership."""
+    root = repository_root.resolve()
+    sha = resolve_revision(root, baseline, label="task result baseline")
+    for prefix in write_paths:
+        for path in protected_paths:
+            if is_under_authority_path(path, prefix, operation_root=root) or is_under_authority_path(
+                prefix, path, operation_root=root
+            ):
+                raise LifecycleError("task-snapshot-runtime-overlap", "Task writes overlap controller paths")
+    inventory = changed_path_inventory(root, base=sha)
+    ordinary = changed_files(root, base=sha)
+    complete = sorted(set(inventory.tracked) | set(inventory.untracked) | set(ordinary))
+    ignored_candidates: set[str] = set()
+    verified_before: dict[str, str | None] = {}
+    if verified_ignored is not None:
+        require_changed_file_limit(len(complete))
+        ignored_candidates = set(inventory.untracked) - set(ordinary) - set(inventory.tracked)
+        verified_before = verified_ignored(ignored_candidates)
+    pending = read_pending(ignored_candidates) if read_pending else None
+    snapshot = capture_selected_task_change_set(root, sha, write_paths, complete)
+    if verified_ignored is not None and verified_ignored(ignored_candidates) != verified_before:
+        raise LifecycleError("task-snapshot-runtime-changed", "Repository changed during task capture")
+    if inventory != changed_path_inventory(root, base=sha) or ordinary != changed_files(root, base=sha):
+        raise LifecycleError("task-snapshot-runtime-changed", "Repository changed during task capture")
+    if read_pending and read_pending(ignored_candidates) != pending:
+        raise LifecycleError("task-snapshot-runtime-changed", "Pending result changed during capture")
+    current = _current_pending_path(pending, snapshot)
+    if current is not None:
+        ignored_candidates.discard(current)
+    visible = sorted(
+        set(ordinary)
+        | set(inventory.tracked)
+        | set(snapshot["changedFiles"])
+        | (ignored_candidates - verified_before.keys())
+    )
+    return {**snapshot, "allChangedFiles": visible, "repositoryChangedFileCount": len(visible)}
+
+
+def _release_identities(root: Path, paths: list[str]) -> list[tuple[int, ...] | None]:
+    """Detect changes across both controller verification and product reads."""
+    identities: list[tuple[int, ...] | None] = []
+    for path in paths:
+        candidate = root / path
+        _reject_parent_symlinks(root, candidate)
+        try:
+            identities.append(_stat_identity(candidate.lstat()))
+        except FileNotFoundError:
+            identities.append(None)
+        except OSError as exc:
+            raise LifecycleError("release-full-validation-tree-race", "Release path changed during capture") from exc
+    return identities
+
+
+def capture_release_change_set(
+    repository_root: Path,
+    *,
+    baseline: str,
+    write_paths: list[str],
+    verified_ignored: Callable[[set[str]], dict[str, str | None]],
+) -> dict[str, Any]:
+    """Hash the complete release tree, retaining all tracked, ordinary and task-owned paths."""
+    root = repository_root.resolve()
+    sha = resolve_revision(root, baseline, label="release baseline")
+    inventory = changed_path_inventory(root, base=sha)
+    ordinary = changed_files(root, base=sha)
+    complete = sorted(set(inventory.tracked) | set(inventory.untracked) | set(ordinary))
+    require_changed_file_limit(len(complete))
+    observed_authority_paths(complete, operation_root=root)
+    writes = [normalize_authority_path(path, label="task write path") for path in write_paths]
+    ignored = set(inventory.untracked) - set(ordinary) - set(inventory.tracked)
+    candidates = {
+        path
+        for path in ignored
+        if not any(
+            is_under_authority_path(path, prefix, operation_root=root)
+            or is_under_authority_path(prefix, path, operation_root=root)
+            for prefix in writes
+        )
+    }
+    identities = _release_identities(root, complete)
+    proofs = verified_ignored(candidates)
+    visible = [path for path in complete if path not in candidates or path not in proofs]
+    current = capture_selected_task_change_set(root, sha, visible, visible)
+    if (
+        current["changedFiles"] != visible
+        or [entry["path"] for entry in current["entries"]] != visible
+        or verified_ignored(candidates) != proofs
+        or inventory != changed_path_inventory(root, base=sha)
+        or ordinary != changed_files(root, base=sha)
+        or any(
+            _current_entry(root, entry["path"]) != {k: v for k, v in entry.items() if k != "path"}
+            for entry in current["entries"]
+        )
+        or _release_identities(root, complete) != identities
+    ):
+        raise LifecycleError("release-full-validation-tree-race", "Release inputs changed during capture")
+    return current
+
+
 def capture_selected_task_change_set(
     root: Path,
     baseline_sha: str,
@@ -68,19 +189,23 @@ def capture_selected_task_change_set(
         operation_root=root,
         expected_root_identity=expected_root_identity,
     )
-    scoped = [
-        path
-        for path in all_changed
-        if any(
-            is_under_authority_path(
-                path,
-                prefix,
-                operation_root=root,
-                expected_root_identity=expected_root_identity,
+    scoped = (
+        all_changed
+        if authority == all_changed
+        else [
+            path
+            for path in all_changed
+            if any(
+                is_under_authority_path(
+                    path,
+                    prefix,
+                    operation_root=root,
+                    expected_root_identity=expected_root_identity,
+                )
+                for prefix in authority
             )
-            for prefix in authority
-        )
-    ]
+        ]
+    )
     transitions: list[dict[str, Any]] = []
     current_entries: list[dict[str, Any]] = []
     total_bytes = 0

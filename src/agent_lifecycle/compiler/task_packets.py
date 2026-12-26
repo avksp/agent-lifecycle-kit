@@ -92,6 +92,46 @@ def compile_task_packets(
     return {"index": index, "packets": packets}
 
 
+def verified_packet_paths(
+    manifest: dict[str, Any], hashes: dict[str, str], candidates: set[str], *, read: Callable[[str], bytes]
+) -> set[str]:
+    """Only recognize canonical compiler outputs bound to every frozen packet hash."""
+    from agent_lifecycle.contracts.canonical import load_json_object
+
+    directory = _default_output_dir(manifest)
+    index_path = (directory / "index.json").as_posix()
+    names = {name: (directory / f"{name}.task-packet.json").as_posix() for name in hashes}
+    paths = set(names.values()) | {index_path}
+    if paths.isdisjoint(candidates):
+        return set()
+    records = []
+    try:
+        for item in _workstreams(manifest):
+            name = item["id"]
+            if name not in hashes:
+                return set()
+            raw = read(names[name])
+            packet = load_json_object(raw, label="snapshot task packet")
+            subject = packet.get("task")
+            if (
+                canonical_digest(packet) != hashes[name]
+                or raw != canonical_bytes(packet) + b"\n"
+                or not isinstance(subject, dict)
+                or subject.get("id") != name
+                or not isinstance(subject.get("dependsOn"), list)
+            ):
+                return set()
+            records.append(_packet_record(directory, packet))
+        if len(records) != len(hashes):
+            return set()
+        index = _index(manifest, canonical_digest(manifest), directory, records)
+        if read(index_path) != canonical_bytes(index) + b"\n":
+            return set()
+    except (LifecycleError, OSError):
+        return set()
+    return paths & candidates
+
+
 def _verify_manifest(root: Path, manifest: dict[str, Any]) -> str:
     if manifest.get("status") != "FROZEN":
         raise LifecycleError("plan-not-frozen", "only FROZEN plans can be compiled")

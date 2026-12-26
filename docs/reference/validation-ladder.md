@@ -52,3 +52,27 @@ equal the required full set and its plan, lock, source, current-tree and catalog
 lineage must match. Focused receipts cannot substitute for it, and the existing
 post-merge publication gates remain separate.
 
+## Capture the release tree in Python
+
+For a v7 run in `FINAL_AUDIT`, use the selected workflow state after recording
+the final audit. Run this code from outside the checkout with ALK installed.
+
+```python
+from pathlib import Path
+from agent_lifecycle.workflow.audit_evidence import release_current_tree_digest
+
+state = Path("/absolute/path/to/run.state.json")
+before = release_current_tree_digest(state)
+# Run every required catalog check here and collect its evidence.
+after = release_current_tree_digest(state)
+if before != after:
+    raise RuntimeError("Release tree changed during validation")
+```
+
+Keep logs outside the checkout. The receipt must be absent during both
+measurements. Matching digests alone do not establish a pass. Only after all
+required checks pass on the same tree may the host use `after` as
+`currentTreeDigest` in a new receipt. Write it to a distinct Git-ignored path
+outside task writes and controller outputs. Finalization verifies the receipt
+and recomputes the digest. This helper runs no checks and grants no publication
+permission.

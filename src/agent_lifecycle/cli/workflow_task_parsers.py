@@ -89,7 +89,7 @@ def add_workflow_task_parsers(
         "budget-decision",
         help="pause a task after a budget overrun or apply a pending decision",
         description=(
-            "Use this command for a failed route token limit or hard ceiling on a RUNNING task. "
+            "To request a pause, the RUNNING task must exceed its route budget for billable tokens. "
             "Missing usage data alone does not require a pause. "
             "To pause, omit --action and supply "
             "--model-usage-receipt and --budget-policy. To apply a pending decision, supply "

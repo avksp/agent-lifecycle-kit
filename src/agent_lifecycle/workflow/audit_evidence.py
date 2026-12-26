@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
+from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
 from typing import cast as _validated_cast
@@ -12,7 +13,11 @@ from typing import cast as _validated_cast
 from agent_lifecycle.changesets import require_current_task_change_set
 from agent_lifecycle.changesets.git_io import run_bounded_command
 from agent_lifecycle.changesets.git_meta import LinkedGitSource
-from agent_lifecycle.changesets.snapshot import capture_task_change_set, read_bound_product_entry
+from agent_lifecycle.changesets.snapshot import (
+    capture_release_change_set,
+    capture_task_change_set,
+    read_bound_product_entry,
+)
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_json_object
 from agent_lifecycle.contracts.canonical import sha256_hex
 from agent_lifecycle.contracts.evidence_receipt_schemas import (
@@ -24,9 +29,15 @@ from agent_lifecycle.contracts.evidence_receipt_schemas import (
     require_evidence_command_inventory as _validate_command_inventory,
 )
 from agent_lifecycle.contracts.paths import normalize_repo_path, read_stable_repository_file
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V7
 from agent_lifecycle.quality.validation_ladder import require_release_full_validation_receipt
 from agent_lifecycle.workflow.artifacts import artifact_identity, evidence_artifact_path, require_artifact_identity
-from agent_lifecycle.workflow.source_worktree import capture_attempt_product, hold_attempt_source_worktree
+from agent_lifecycle.workflow.source_worktree import (
+    capture_attempt_product,
+    hold_attempt_source_worktree,
+    require_release_receipt_destination,
+    verified_release_paths,
+)
 
 
 def has_typed_evidence(entries: Any) -> bool:
@@ -466,6 +477,8 @@ def _validate_release_full_validation(
     root: Path,
     *,
     release_full_receipt_path: str | None,
+    state_path: Path,
+    outputs: set[str],
 ) -> dict[str, Any] | None:
     manifest_path = state.get("manifestPath")
     if not isinstance(manifest_path, str) or not manifest_path:
@@ -512,9 +525,18 @@ def _validate_release_full_validation(
     lock = read_json_object(root / lock_rel, label="plan lock")
     if lock.get("manifestHash") != manifest_digest:
         raise LifecycleError("release-full-validation-stale", "plan lock lineage is stale")
-    current = _capture_release_current_tree(root, source_revision=str(state.get("sourceRevision")), state=state)
     receipt_rel = normalize_repo_path(release_full_receipt_path, label="release-full validation receipt")
     receipt = read_json_object(root / receipt_rel, label="release-full validation receipt")
+    identity = artifact_identity(root, receipt_rel, receipt)
+    if state.get("schemaVersion") == WORKFLOW_STATE_V7:
+        require_release_receipt_destination(root, state, receipt_rel, outputs)
+    current = _capture_release_current_tree(
+        root,
+        source_revision=str(state.get("sourceRevision")),
+        state=state,
+        state_path=state_path,
+        release_receipt=identity,
+    )
     validation = require_release_full_validation_receipt(
         receipt,
         source_revision=str(state.get("sourceRevision")),
@@ -524,8 +546,30 @@ def _validate_release_full_validation(
         catalog_digest=str(catalog.get("catalogDigest")),
         required_check_ids=required_check_ids,
     )
-    identity = artifact_identity(root, receipt_rel, receipt)
+    require_artifact_identity(root, identity, label="release-full validation receipt")
     return {"receipt": identity, "validation": validation, "currentTree": current}
+
+
+def release_current_tree_digest(state_path: Path) -> str:
+    """Return the current release-tree digest for a FINAL_AUDIT workflow."""
+    from agent_lifecycle.workflow.artifacts import package_root
+    from agent_lifecycle.workflow.state import load_state
+
+    state = load_state(state_path)
+    if state.get("schemaVersion") != WORKFLOW_STATE_V7:
+        raise LifecycleError(
+            "release-tree-version-required",
+            "release tree digest requires current workflow state schema",
+        )
+    if state.get("phase") != "FINAL_AUDIT":
+        raise LifecycleError("invalid-phase", "release tree digest requires FINAL_AUDIT phase")
+    current = _capture_release_current_tree(
+        package_root(state_path, state),
+        source_revision=state["sourceRevision"],
+        state=state,
+        state_path=state_path,
+    )
+    return str(current["currentTreeDigest"])
 
 
 def _capture_release_current_tree(
@@ -533,6 +577,8 @@ def _capture_release_current_tree(
     *,
     source_revision: str,
     state: dict[str, Any],
+    state_path: Path,
+    release_receipt: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     write_paths = sorted(
         {
@@ -543,26 +589,33 @@ def _capture_release_current_tree(
             if isinstance(path, str)
         }
     )
-    inventory = capture_task_change_set(root, baseline=source_revision, write_paths=write_paths)
-    changed_paths = inventory["allChangedFiles"]
     products = []
+    baselines: set[str] = set()
     for task in state.get("tasks", []):
         if not isinstance(task, dict) or task.get("status") != "ACCEPTED":
             continue
         product = capture_attempt_product(root, state, task)
         if product is None:
             continue
-        if product["baselineSha"] != inventory["baselineSha"]:
-            raise LifecycleError("release-product-mismatch", "Accepted task and release baselines differ")
+        baselines.add(product["baselineSha"])
         result = require_artifact_identity(root, task["result"], label="accepted task result")
         require_current_task_change_set(result, product)
         products.extend(product["entries"])
-    current = capture_task_change_set(root, baseline=source_revision, write_paths=changed_paths)
-    if current["allChangedFiles"] != changed_paths or current["changedFiles"] != changed_paths:
-        raise LifecycleError(
-            "release-full-validation-tree-race",
-            "repository changes moved while the release-full tree identity was captured",
+    if state.get("schemaVersion") == WORKFLOW_STATE_V7:
+        current = capture_release_change_set(
+            root,
+            baseline=source_revision,
+            write_paths=write_paths,
+            verified_ignored=partial(verified_release_paths, root, state_path, state, release_receipt),
         )
+    else:
+        inventory = capture_task_change_set(root, baseline=source_revision, write_paths=write_paths)
+        changed_paths = inventory["allChangedFiles"]
+        current = capture_task_change_set(root, baseline=source_revision, write_paths=changed_paths)
+        if current["allChangedFiles"] != changed_paths or current["changedFiles"] != changed_paths:
+            raise LifecycleError("release-full-validation-tree-race", "Release tree changed during capture")
+    if baselines - {current["baselineSha"]}:
+        raise LifecycleError("release-product-mismatch", "Accepted task and release baselines differ")
     if products:
         observed = {entry["path"]: entry for entry in current["entries"]}
         for entry in products:

@@ -84,6 +84,19 @@ class ParserCompatibilityTests(unittest.TestCase):
                     self.assertTrue((action.help or "").strip())
                     self.assertIn(" ".join(action.help.split()), rendered)
 
+    def test_finalize_help_distinguishes_release_evidence_from_publication(self) -> None:
+        argv = ["workflow", "finalize", "--help"]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as exit_status:
+            build_parser(argv).parse_args(argv)
+        self.assertEqual(exit_status.exception.code, 0)
+        rendered = " ".join(output.getvalue().split())
+        self.assertIn("identity.stateRevision", rendered)
+        self.assertIn("Output path for the final lifecycle proof", rendered)
+        self.assertIn("Required for the validation ladder", rendered)
+        self.assertIn("Must match the current tree", rendered)
+        self.assertIn("Does not authorize publication", rendered)
+
     def test_budget_help_distinguishes_pause_and_apply(self) -> None:
         argv = ["workflow", "budget-decision", "--help"]
         output = io.StringIO()
@@ -91,6 +104,8 @@ class ParserCompatibilityTests(unittest.TestCase):
             build_parser(argv).parse_args(argv)
         self.assertEqual(exit_status.exception.code, 0)
         rendered = " ".join(output.getvalue().split()).replace("- ", "-")
+        self.assertIn("must exceed its route budget for billable tokens", rendered)
+        self.assertNotIn("hard ceiling", rendered)
         self.assertIn("Missing usage data alone does not require a pause.", rendered)
         self.assertIn("omit --action and supply --model-usage-receipt and --budget-policy", rendered)
         self.assertIn("supply --action and --decision-receipt", rendered)

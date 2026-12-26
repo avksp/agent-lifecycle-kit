@@ -1471,11 +1471,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state_path = _write_state(root, phase="RUNNING", max_attempts=2, schema_version=WORKFLOW_STATE_V7)
-            source_revision = _initialize_managed_git_state(root, state_path)
             state = json.loads(state_path.read_text(encoding="utf-8"))
-            # Keep generated workflow storage out of the managed fixture's source change set.
-            with (root / ".git/info/exclude").open("a", encoding="utf-8") as exclude:
-                exclude.write(f'\n/{state["storage"]["root"]}/\n')
             state["tasks"].append(
                 {
                     **state["tasks"][0],
@@ -1487,6 +1483,10 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
                 }
             )
             _write_canonical_fixture(state_path, state)
+            source_revision = _initialize_managed_git_state(root, state_path)
+            # Keep generated workflow storage out of the managed fixture's source change set.
+            with (root / ".git/info/exclude").open("a", encoding="utf-8") as exclude:
+                exclude.write(f'\n/{state["storage"]["root"]}/\n')
             start_task(
                 state_path,
                 task_id="WS-01",
@@ -1640,6 +1640,14 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
                 self.assertEqual((root / "events.jsonl").read_bytes(), events_before)
 
     def test_managed_acceptance_rejects_unowned_repository_change(self) -> None:
+        self._check_unowned_change("outside.txt")
+
+    def test_managed_acceptance_rejects_ignored_unowned_change(self) -> None:
+        self._check_unowned_change("work/consumer-note.txt")
+
+    def _check_unowned_change(self, note: str) -> None:
+        from agent_lifecycle.audit.implementation import build_implementation_audit_report
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state_path = _write_state(root, phase="RUNNING", max_attempts=2, schema_version=WORKFLOW_STATE_V7)
@@ -1653,7 +1661,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
                 reason="launch",
             )
             (root / "src/example.py").write_text("value = 2\n", encoding="utf-8")
-            (root / "outside.txt").write_text("unowned\n", encoding="utf-8")
+            (root / note).write_text("unowned\n", encoding="utf-8")
             result_path = "work/WS-01/attempt-1/task-result.json"
             result = _fresh_result(root, state_path, attempt=1)
             write_json_create(root / result_path, result)
@@ -1671,6 +1679,17 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
             review["taskPacketHash"] = result["taskPacketHash"]
             write_json_create(root / review_path, review)
 
+            journal = root / "events.jsonl"
+            before = state_path.read_bytes(), journal.read_bytes()
+            report = build_implementation_audit_report(
+                manifest_path=root / json.loads(before[0])["manifestPath"],
+                state_path=state_path,
+                task_id="WS-01",
+                result_path=result_path,
+                review_path=review_path,
+            )
+            self.assertIn(note, report["result"]["changedFiles"])
+            self.assertIn("implementation-write-scope-violation", {row["code"] for row in report["findings"]})
             with self.assertRaises(LifecycleError) as raised:
                 accept_task(
                     state_path,
@@ -1682,6 +1701,17 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
                 )
 
             self.assertEqual(raised.exception.code, "task-ownership-violation")
+            self.assertEqual(before, (state_path.read_bytes(), journal.read_bytes()))
+            (root / note).unlink()
+            accept_task(
+                state_path,
+                task_id="WS-01",
+                operation_id="accept-clean",
+                expected_revision=3,
+                review_path=review_path,
+                reason="accepted",
+            )
+            self.assertEqual(json.loads(state_path.read_bytes())["tasks"][0]["status"], "ACCEPTED")
 
 
 if __name__ == "__main__":

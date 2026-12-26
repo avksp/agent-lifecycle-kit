@@ -477,6 +477,8 @@ def finalize_run(
         state,
         root,
         release_full_receipt_path=release_full_receipt_path,
+        state_path=state_path,
+        outputs={final_audit_rel, final_audit_rel + ".operator-signature.json", normalize_repo_path(proof_path)},
     )
     finalization_gate_receipts = _validate_finalization_gates(
         state_path,

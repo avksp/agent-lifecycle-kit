@@ -544,7 +544,8 @@ def _dispatch_task(args: argparse.Namespace) -> dict[str, Any]:
             read_json_object(Path(args.input)),
             kind=args.kind,
             redact_advisory=args.redact_advisory,
-            state=read_json_object(Path(args.state)) if args.state else None,
+            state_path=Path(args.state) if args.state and args.kind == "task-result" else None,
+            state=read_json_object(Path(args.state)) if args.state and args.kind != "task-result" else None,
             task_id=args.task,
             repository_root=Path(args.repository_root),
         )

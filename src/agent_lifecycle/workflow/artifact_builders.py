@@ -38,6 +38,7 @@ def build_authored_artifact(
     kind: str,
     redact_advisory: bool = False,
     state: dict[str, Any] | None = None,
+    state_path: Path | None = None,
     task_id: str | None = None,
     repository_root: Path | None = None,
 ) -> dict[str, Any]:
@@ -57,7 +58,13 @@ def build_authored_artifact(
     if redact_advisory and kind != "json":
         raise LifecycleError("artifact-sensitive-input", "Only explicit advisory JSON may be redacted")
     if kind == "task-result":
-        result = _task_result(result, state, task_id, repository_root)
+        state, repository_root = _authoring_context(state_path, state, repository_root)
+        result = _task_result(result, state, task_id, repository_root, state_path)
+        if state_path is not None:
+            from agent_lifecycle.workflow.state import load_state
+
+            if canonical_digest(load_state(state_path)) != canonical_digest(state):
+                raise LifecycleError("task-snapshot-authority-mismatch", "Task state changed during authoring")
     elif kind == "evidence":
         result = _evidence(result)
     prepare_json_object(result)
@@ -81,15 +88,53 @@ def _bind(value: dict[str, Any], field: str, expected: Any) -> None:
     value[field] = expected
 
 
+def _managed_authoring(state: dict[str, Any]) -> bool:
+    from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V7
+
+    return state.get("schemaVersion") == WORKFLOW_STATE_V7 and (
+        "manifestPath" in state
+        or "packetSet" in state
+        or any(op.get("eventType") == "plan-adopted" for op in state.get("operationLedger", {}).values())
+        or (
+            state.get("planDigest") not in (None, "", "0" * 64)
+            and any("gitMetaPins" in task for task in state["tasks"])
+        )
+    )
+
+
+def _authoring_context(
+    state_path: Path | None, state: dict[str, Any] | None, repository_root: Path | None
+) -> tuple[dict[str, Any] | None, Path | None]:
+    from agent_lifecycle.workflow.artifacts import package_root
+    from agent_lifecycle.workflow.state import load_state
+
+    if state_path is None:
+        if state is None:
+            return None, repository_root
+        validate_workflow_state(state)
+        if _managed_authoring(state):
+            raise LifecycleError(
+                "task-snapshot-state-path-required", "Managed authoring requires the selected state path"
+            )
+        return state, repository_root
+    current = load_state(state_path)
+    root = package_root(state_path, current)
+    if (state is not None and canonical_digest(state) != canonical_digest(current)) or (
+        repository_root is not None and repository_root.resolve() != root.resolve()
+    ):
+        raise LifecycleError("task-snapshot-authority-mismatch", "Task authoring requires the selected state and root")
+    return current, root
+
+
 def _task_result(
     result: dict[str, Any],
     state: dict[str, Any] | None,
     task_id: str | None,
     root: Path | None,
+    state_path: Path | None,
 ) -> dict[str, Any]:
     if state is None or not task_id or root is None:
         raise LifecycleError("artifact-state-required", "Task authoring requires state, task and repository root")
-    validate_workflow_state(state)
     tasks = [item for item in state["tasks"] if item["id"] == task_id]
     if len(tasks) != 1 or tasks[0].get("status") != "RUNNING":
         raise LifecycleError("artifact-task-not-running", "Task authoring requires the current running task")
@@ -110,7 +155,8 @@ def _task_result(
         result,
         {"sha256": canonical_digest(result)},
         repository_root=root,
-        require_freshness=task_result_freshness_required(state),
+        require_freshness=task_result_freshness_required(state) or _managed_authoring(state),
+        snapshot_path=state_path,
         allow_non_accepting_outcome=True,
     )
     return result

@@ -30,6 +30,57 @@ class TaskChangeSetSnapshotTests(unittest.TestCase):
                 self.assertEqual(entry["sha256"], hashlib.sha256(os.fsencode(target)).hexdigest())
                 link.unlink()
 
+    def test_release_never_excludes_an_ancestor_of_a_write(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        _init_repo(root)
+        (root / ".git/info/exclude").write_text("out\n", encoding="utf-8")
+        (root / "out").write_bytes(b"product")
+        visible = snapshot.capture_release_change_set(
+            root,
+            baseline=_git(root, "rev-parse", "HEAD"),
+            write_paths=["out/data"],
+            verified_ignored=lambda paths: dict.fromkeys(paths),
+        )
+        self.assertEqual(visible["changedFiles"], ["out"])
+
+    def test_release_checks_exact_contents_and_controller_proofs(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        _init_repo(root)
+        baseline = _git(root, "rev-parse", "HEAD")
+        (root / ".git/info/exclude").write_text("*.txt\n", encoding="utf-8")
+        for name in ("runtime.txt", "other.txt", "src/product.txt", "tracked.txt", "ordinary.py"):
+            (root / name).write_bytes(b"one")
+        _git(root, "add", "-f", "tracked.txt")
+
+        def proofs(candidates):
+            self.assertEqual(candidates, {"other.txt", "runtime.txt"})
+            return {"runtime.txt": "verified"}
+
+        def capture(verify=proofs):
+            return snapshot.capture_release_change_set(
+                root, baseline=baseline, write_paths=["src"], verified_ignored=verify
+            )
+
+        expected = ["ordinary.py", "other.txt", "src/product.txt", "tracked.txt"]
+        self.assertEqual(capture()["changedFiles"], expected)
+        initial = snapshot.capture_selected_task_change_set
+
+        def change(*args, **kwargs):
+            result = initial(*args, **kwargs)
+            (root / "other.txt").write_bytes(b"two")
+            return result
+
+        with (
+            patch.object(snapshot, "capture_selected_task_change_set", change),
+            self.assertRaises(LifecycleError) as drift,
+        ):
+            capture()
+        self.assertEqual(drift.exception.code, "release-full-validation-tree-race")
+        digests = iter(["old", "new"])
+        with self.assertRaises(LifecycleError) as drift:
+            capture(lambda _: {"runtime.txt": next(digests)})
+        self.assertEqual(drift.exception.code, "release-full-validation-tree-race")
+
     def test_baseline_tree_and_blob_reads_request_isolation_from_bounded_transports(self) -> None:
         root = Path("root")
         baseline = "a" * 40
