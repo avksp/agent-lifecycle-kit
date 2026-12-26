@@ -1,6 +1,15 @@
 # Политика перенаправления при превышении бюджета
 
-Budget caps — защитные ограничения, а не критерии завершения задачи. Если model-backed attempt превышает route, token, wall-clock, invocation или metered spend cap, workflow должен оставить задачу незавершённой и записать budget decision до нового model invocation.
+При регистрации и приёмке готовой работы в процессе v7 отсутствие счётчиков
+(`model-usage-unavailable`) и перерасход токенов (`model-usage-token-overrun`)
+сами по себе дают предупреждение и не блокируют `task-result` или `task-accept`.
+Сохраните известный расход, отметьте недостающие значения как неизвестные
+и учтите перерасход при следующем планировании. Требования к доказательствам
+и независимому ревью сохраняются.
+
+Перед новым вызовом модели проверьте действующие полномочия и лимиты.
+Если есть ожидающее решение по бюджету, сначала завершите его обработку.
+Предупреждение не разрешает дополнительные расходы.
 
 ## Режимы
 
@@ -51,11 +60,25 @@ agent-lifecycle workflow budget-decision \
   --reason "operator selected stronger route"
 ```
 
-Applied receipt — второй immutable artifact `agent-lifecycle-budget-decision-receipt.v1`. Он связывает pending decision receipt, выбранное действие, operator identity для manual mode и next route decision, split packet identity или явные cap deltas.
+При успешном применении ALK создаёт вторую неизменяемую квитанцию
+`agent-lifecycle-budget-decision-receipt.v1`. Она связывает исходную
+квитанцию с действием, в ручном режиме фиксирует идентификатор оператора
+и при необходимости указывает решение о новом маршруте или пакет разделения задачи.
 
-## Критические reviews
+В 2.54 при попытке применить `continue-same-route` с корректным файлом
+`--cap-deltas` после остальных проверок ALK возвращает
+`budget-cap-enforcement-unavailable`. Лимиты и ревизия состояния остаются
+прежними. Процесс сохраняет статус `WAITING_FOR_BUDGET_DECISION`.
 
-Critical review phases не должны автоматически понижать маршрут до `budget` или `local-compact`. Если `forbidDowngradeForCriticalReview` равен true, а default auto action выбирает более дешёвый маршрут, controller выбирает stronger route, split task, продолжение того же route или abort согласно allowed actions.
+## Критическое ревью
+
+В обоих режимах ALK сначала записывает решение, ожидающее применения.
+Если в автоматическом режиме включены `criticalReview` и
+`forbidDowngradeForCriticalReview`, а по умолчанию задано `reroute-cheaper`,
+ALK выбирает первое разрешённое действие в порядке `reroute-stronger`,
+`split-task`, `continue-same-route`, `abort`. Если ни одно из них не разрешено,
+выбор завершается ошибкой. При выборе `continue-same-route` описанный выше
+отказ оставляет решение в ожидании. Автоматического перехода к `abort` нет.
 
 ## Локальная конфигурация
 
