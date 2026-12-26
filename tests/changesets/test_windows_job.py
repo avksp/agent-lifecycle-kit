@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import gc
 import os
 import shutil
 import subprocess
@@ -20,6 +21,11 @@ from agent_lifecycle.contracts import LifecycleError
 
 @unittest.skipUnless(os.name == "nt", "Windows process creation ABI")
 class WindowsJobTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        # Initialize Windows pipe and process support before any handle baseline.
+        subprocess.run([sys.executable, "-I", "-S", "-c", "pass"], capture_output=True, check=True, timeout=8)
+
     def test_job_and_process_structures_match_windows_abi(self) -> None:
         from agent_lifecycle.changesets import windows_job_api as api
 
@@ -341,11 +347,17 @@ class WindowsJobTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 self.mod._application("git", {"PATH": ".;child"})
 
+    def transport_handle_count(self):
+        # The reader and transport form a cycle. Collect their Python lock
+        # objects at both endpoints before comparing native handle counts.
+        gc.collect()
+        return self.handle_count()
+
     def test_transport_releases_retained_thread_and_process_handles(self):
         from agent_lifecycle.changesets.git_io import run_bounded_command
 
         for field in ("thread", "process"):
-            baseline = self.handle_count()
+            baseline = self.transport_handle_count()
             owner = self.mod.WindowsJobProcess()
             original = self.mod.api.close_handle
             failed = []
@@ -370,12 +382,14 @@ class WindowsJobTests(unittest.TestCase):
                 )
             self.assertEqual(len(failed), 1)
             self.assertFalse(owner.has_handles)
-            self.assertEqual(self.handle_count(), baseline)
+            self.assertTrue(owner.stdout.closed)
+            self.assertTrue(owner.stderr.closed)
+            self.assertEqual(self.transport_handle_count(), baseline)
 
     def test_transport_keeps_primary_error_after_retained_group_and_stalled_pipe(self):
         from agent_lifecycle.changesets.git_io import BoundedProcess
 
-        baseline = self.handle_count()
+        baseline = self.transport_handle_count()
         proc, handle, kernel = self.nested_job()
         with patch("agent_lifecycle.changesets.git_io._spawn", return_value=proc):
             transport = BoundedProcess(
@@ -399,5 +413,10 @@ class WindowsJobTests(unittest.TestCase):
         transport.close()
         self.assertEqual(kernel.WaitForSingleObject(handle, 3000), 0)
         self.assertFalse(proc.has_handles)
+        self.assertTrue(transport.closed)
+        self.assertTrue(proc.stdout.closed)
+        self.assertTrue(proc.stderr.closed)
+        self.assertFalse(any(thread.is_alive() for thread in transport.threads))
         self.assertTrue(self.doCleanups())
-        self.assertEqual(self.handle_count(), baseline)
+        del transport
+        self.assertEqual(self.transport_handle_count(), baseline)
