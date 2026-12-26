@@ -67,6 +67,32 @@ class AgentPluginPublicationTests(unittest.TestCase):
         self.assertIn('re.fullmatch(r"v[0-9]+\\.[0-9]+\\.[0-9]+", tag)', plugin_job)
         self.assertNotIn("id-token: write", plugin_job)
 
+    def test_agent_plugin_validates_publication_metadata_before_archive_build(self) -> None:
+        workflow = (ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")
+        plugin_job = _job_block(workflow, "agent-plugin")
+        ancestry = plugin_job.index("- name: Validate release tag ancestry")
+        metadata = plugin_job.index("- name: Validate plugin publication metadata")
+        build = plugin_job.index("- name: Build, validate and upload portable archive")
+        upload = plugin_job.index('gh release upload "$RELEASE_TAG" "$ARCHIVE"')
+
+        self.assertEqual(plugin_job.count("- name: Validate plugin publication metadata"), 1)
+        self.assertLess(ancestry, metadata)
+        self.assertLess(metadata, build)
+        self.assertLess(build, upload)
+        # Compare the entire step so a condition, ignored failure or token cannot slip in.
+        expected = """- name: Validate plugin publication metadata
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python tools/release/validate_publication_versions.py \\
+            --target-version "${RELEASE_TAG#v}" \\
+            --target-ref "${RELEASE_TAG}" \\
+            --evidence /tmp/publication-versions-agent-plugin.json
+          python tools/release/validate_publication_adoption.py \\
+            --target-version "${RELEASE_TAG#v}" \\
+            --evidence /tmp/publication-adoption-agent-plugin.json"""
+        self.assertEqual(plugin_job[metadata:build].strip(), expected)
+
     def test_release_inventory_tracks_pinned_agent_plugins_schema(self) -> None:
         release_common = (ROOT / "tools/release/release_common.py").read_text(encoding="utf-8")
 

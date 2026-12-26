@@ -47,10 +47,11 @@ def main() -> int:
             shutil.rmtree(dist_dir)
         dist_dir.mkdir(parents=True)
         _run_command(
-            [args.python, "-m", "build", "--outdir", str(dist_dir.resolve()), str(ROOT)],
+            [args.python, "-m", "build", "--no-isolation", "--outdir", str(dist_dir.resolve()), str(ROOT)],
             commands,
             blockers,
             cwd=ROOT.parent,
+            env=_clean_python_environment(),
         )
         wheels = sorted(dist_dir.glob("*.whl"))
         source_distributions = sorted([*dist_dir.glob("*.tar.gz"), *dist_dir.glob("*.zip")])
@@ -197,40 +198,36 @@ def _check_artifact(
 ) -> dict[str, Any]:
     command_start = len(commands)
     blocker_start = len(blockers)
-    created = _run_command([python_executable, "-m", "venv", str(venv_dir)], commands, blockers) == 0
-    if created:
-        python = _venv_python(venv_dir)
-        environment = os.environ.copy() if prebuilt else None
-        if environment is not None:
-            for key in ("PYTHONPATH", "PYTHONHOME"):
-                environment.pop(key, None)
-        install = [str(python), "-m", "pip", "install", "--force-reinstall"]
-        if prebuilt and kind == "sdist":
-            build_tools = [
-                "uv",
-                "pip",
-                "install",
-                "--python",
-                str(python),
-                "--no-deps",
-                "--require-hashes",
-                "--only-binary=:all:",
-                "-r",
-                str(ROOT / "tools/ci/build-requirements.txt"),
-            ]
-            try:
-                _run_command(build_tools, commands, blockers, env=environment)
-            except FileNotFoundError:
-                commands.append({"argv": _portable_argv(build_tools), "returncode": None, "status": "NOT_STARTED"})
-                blockers.append({"code": "packaging-build-tool-unavailable", "artifactKind": kind, "tool": "uv"})
-                return {
-                    "kind": kind,
-                    "status": "FAIL",
-                    "artifactIdentity": _file_identity(artifact),
-                    "commandRange": {"start": command_start, "end": len(commands)},
-                }
-            install.extend(("--no-deps", "--no-build-isolation"))
-        _run_command([*install, str(artifact)], commands, blockers, env=environment)
+    python = _venv_python(venv_dir)
+    environment = _clean_python_environment()
+    ready = _run_command([python_executable, "-m", "venv", str(venv_dir)], commands, blockers, env=environment) == 0
+    install = [str(python), "-m", "pip", "install", "--force-reinstall"]
+    if ready and kind == "sdist":
+        installer = ["uv", "pip", "install", "--python", str(python)]
+        if not prebuilt and shutil.which("uv") is None:
+            installer = [str(python), "-m", "pip", "install"]
+        build_tools = [
+            *installer,
+            "--no-deps",
+            "--require-hashes",
+            "--only-binary=:all:",
+            "-r",
+            str(ROOT / "tools/ci/build-requirements.txt"),
+        ]
+        try:
+            ready = _run_command(build_tools, commands, blockers, env=environment) == 0
+        except FileNotFoundError:
+            commands.append({"argv": _portable_argv(build_tools), "returncode": None, "status": "NOT_STARTED"})
+            blockers.append({"code": "packaging-build-tool-unavailable", "artifactKind": kind, "tool": installer[0]})
+            ready = False
+        install.extend(("--no-deps", "--no-build-isolation"))
+    elif not prebuilt:
+        install.append("--no-deps")
+    if ready:
+        # Keep the prebuilt wheel command identical for consumers of the existing proof.
+        install_env = {**environment, "PIP_NO_DEPS": "1"}
+        ready = _run_command([*install, str(artifact.absolute())], commands, blockers, env=install_env) == 0
+    if ready:
         outside = venv_dir.parent / f"{kind}-outside"
         outside.mkdir(parents=True, exist_ok=True)
         lifecycle = _venv_script(venv_dir, "agent-lifecycle")
@@ -252,7 +249,7 @@ def _check_artifact(
             env=environment,
         )
         _run_command([str(lifecycle), "project", "preset", "list"], commands, blockers, cwd=outside, env=environment)
-        marker = _probe_type_marker(python, outside=outside if prebuilt else None, env=environment)
+        marker = _probe_type_marker(python, outside=outside, env=environment)
         commands.append(
             {"argv": _portable_argv([str(python), "-c", "py.typed probe"]), "returncode": 0 if marker else 1}
         )
@@ -266,6 +263,13 @@ def _check_artifact(
         "artifactIdentity": _file_identity(artifact),
         "commandRange": {"start": command_start, "end": len(commands)},
     }
+
+
+def _clean_python_environment() -> dict[str, str]:
+    environment = os.environ.copy()
+    for key in ("PYTHONPATH", "PYTHONHOME"):
+        environment.pop(key, None)
+    return environment
 
 
 def _run_command(
@@ -357,9 +361,10 @@ def _venv_python(venv_dir: Path) -> Path:
 
 
 def _venv_script(venv_dir: Path, name: str) -> Path:
+    scripts = _venv_python(venv_dir).parent
     if sys.platform == "win32":
-        return venv_dir / f"{name}.exe"
-    return venv_dir / "bin" / name
+        return scripts / f"{name}.exe"
+    return scripts / name
 
 
 if __name__ == "__main__":
