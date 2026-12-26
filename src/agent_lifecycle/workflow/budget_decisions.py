@@ -75,6 +75,8 @@ def pause_for_budget_decision(
         if policy_validation["mode"] == "manual"
         else select_auto_budget_action(policy, task=task, route_decision=route)
     )
+    if action == "reroute-cheaper":
+        _require_critical_safety(task, {}, action)
     if action == "continue-same-route":
         raise LifecycleError(
             "budget-cap-enforcement-unavailable",

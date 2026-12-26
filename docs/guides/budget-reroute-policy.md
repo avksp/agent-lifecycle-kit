@@ -87,6 +87,12 @@ The revision and reroute count stay unchanged. ALK does not fall back to
 `abort`. Keep the original usage receipt for submitting completed work.
 The refusal grants no new model call and leaves earlier pauses in place.
 
+A critical review cannot use `reroute-cheaper` even when the policy disables
+automatic fallback. If that action is selected, ALK returns
+`budget-critical-downgrade` before recording the pause. Manual mode still
+pauses for the operator. Check that the policy allows at least one action
+that can be applied to the current task.
+
 ## Local configuration
 
 Concrete provider names, subscription tiers, local model names, and personal

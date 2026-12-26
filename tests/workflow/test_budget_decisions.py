@@ -76,14 +76,19 @@ class WorkflowBudgetDecisionTests(unittest.TestCase):
                 self.assertEqual(decision["priorRouteDecisionDigest"], route["decisionDigest"])
                 self.assertEqual(decision["usageReceiptDigest"], canonical_digest(receipt))
 
-    def test_unavailable_auto_continuation_refuses_before_recording_a_pause(self) -> None:
+    def test_unavailable_auto_action_refuses_before_recording_a_pause(self) -> None:
         for version in (WORKFLOW_STATE_V3, WORKFLOW_STATE_V7):
-            for critical in (False, True):
-                with self.subTest(version=version, critical=critical), tempfile.TemporaryDirectory() as tmp:
+            for critical, forbid, code in (
+                (False, True, "budget-cap-enforcement-unavailable"),
+                (True, True, "budget-cap-enforcement-unavailable"),
+                (True, False, "budget-critical-downgrade"),
+            ):
+                with self.subTest(v=version, critical=critical, forbid=forbid), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
                     state = _write_state(root, phase="RUNNING", schema_version=version)
                     route = _model_route()
                     policy = _budget_policy(mode="auto")
+                    policy["forbidDowngradeForCriticalReview"] = forbid
                     policy["allowedActions"] = ["reroute-cheaper", "continue-same-route", "abort"]
                     if critical:
                         route.update(criticalReview=True, modelClass="strong-reasoning")
@@ -105,7 +110,7 @@ class WorkflowBudgetDecisionTests(unittest.TestCase):
                             budget_policy_path="policy.json",
                             decision_receipt_path="work/WS-01/attempt-1/budget-decision.json",
                         )
-                    self.assertEqual(caught.exception.code, "budget-cap-enforcement-unavailable")
+                    self.assertEqual(caught.exception.code, code)
                     self.assertEqual(before, {p: p.read_bytes() for p in root.rglob("*") if p.is_file()})
 
     def test_available_auto_action_still_records_a_pending_decision(self) -> None:
