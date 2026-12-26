@@ -597,14 +597,31 @@ class ProcessCleanupTests(unittest.TestCase):
             entered.set()
             release.wait(5)
 
+        write_stdin = process_module._write_observed_stdin
+
+        def write_then_wait(process, *args, **kwargs):
+            observation = write_stdin(process, *args, **kwargs)
+            # Establish the real child exit before blocking the input observer.
+            # Only the fixture wait is excluded from the observer's clock.
+            start_ns = time.monotonic_ns()
+            process.wait(timeout=1)
+            elapsed_ns = time.monotonic_ns() - start_ns
+            clock.monotonic_ns.side_effect = lambda: time.monotonic_ns() - elapsed_ns
+            clock.monotonic.side_effect = lambda: time.monotonic() - elapsed_ns / 1_000_000_000
+            return observation
+
         try:
             began = time.monotonic()
-            result = run_process(
-                [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
-                env=dict(os.environ), timeout_seconds=0.2, cleanup_grace_seconds=0.2,
-                stdin_text="private",
-                on_started=lambda _event: None, on_input=block_input,
-            )
+            with (
+                patch.object(process_module, "time", wraps=time) as clock,
+                patch.object(process_module, "_write_observed_stdin", write_then_wait),
+            ):
+                result = run_process(
+                    [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+                    env=dict(os.environ), timeout_seconds=0.2, cleanup_grace_seconds=0.2,
+                    stdin_text="private",
+                    on_started=lambda _event: None, on_input=block_input,
+                )
             self.assertTrue(entered.is_set())
             self.assertLess(time.monotonic() - began, 1.5)
             self.assertTrue(result["timedOut"])
