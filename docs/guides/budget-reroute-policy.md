@@ -77,12 +77,15 @@ state revision stay unchanged. The run remains in `WAITING_FOR_BUDGET_DECISION`.
 
 ## Critical reviews
 
-Both modes record a pending decision. In automatic mode, if `criticalReview`
+A successful pause records a pending decision. In automatic mode, if `criticalReview`
 and `forbidDowngradeForCriticalReview` are true and the default is
 `reroute-cheaper`, the policy selects the first allowed action from the ordered
 list `reroute-stronger`, `split-task`, `continue-same-route`, `abort`. If none is
-allowed, selection fails. If the policy selects `continue-same-route`, the
-refusal above leaves that decision pending without automatically trying `abort`.
+allowed, selection fails. If automatic selection yields `continue-same-route`,
+ALK returns `budget-cap-enforcement-unavailable` before recording a pause.
+The revision and reroute count stay unchanged. ALK does not fall back to
+`abort`. Keep the original usage receipt for submitting completed work.
+The refusal grants no new model call and leaves earlier pauses in place.
 
 ## Local configuration
 

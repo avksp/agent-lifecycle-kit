@@ -76,6 +76,50 @@ class WorkflowBudgetDecisionTests(unittest.TestCase):
                 self.assertEqual(decision["priorRouteDecisionDigest"], route["decisionDigest"])
                 self.assertEqual(decision["usageReceiptDigest"], canonical_digest(receipt))
 
+    def test_unavailable_auto_continuation_refuses_before_recording_a_pause(self) -> None:
+        for version in (WORKFLOW_STATE_V3, WORKFLOW_STATE_V7):
+            for critical in (False, True):
+                with self.subTest(version=version, critical=critical), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    state = _write_state(root, phase="RUNNING", schema_version=version)
+                    route = _model_route()
+                    policy = _budget_policy(mode="auto")
+                    policy["allowedActions"] = ["reroute-cheaper", "continue-same-route", "abort"]
+                    if critical:
+                        route.update(criticalReview=True, modelClass="strong-reasoning")
+                    else:
+                        policy["defaultAutoAction"] = "continue-same-route"
+                    _set_task_model_route(state, route)
+                    start_task(state, task_id="WS-01", operation_id="start-op", expected_revision=1,
+                               source_revision="source", reason="launch")
+                    receipt = _model_usage_receipt(route)
+                    receipt["usage"]["billableTokens"] = route["maxBillableTokens"] + 1
+                    usage = "work/WS-01/attempt-1/model-usage-receipt.json"
+                    write_json_create(root / usage, receipt)
+                    write_json_create(root / "policy.json", policy)
+                    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+                    with self.assertRaises(LifecycleError) as caught:
+                        pause_for_budget_decision(
+                            state, task_id="WS-01", operation_id="pause", expected_revision=2,
+                            source_revision="source", reason="overrun", usage_receipt_path=usage,
+                            budget_policy_path="policy.json",
+                            decision_receipt_path="work/WS-01/attempt-1/budget-decision.json",
+                        )
+                    self.assertEqual(caught.exception.code, "budget-cap-enforcement-unavailable")
+                    self.assertEqual(before, {p: p.read_bytes() for p in root.rglob("*") if p.is_file()})
+
+    def test_available_auto_action_still_records_a_pending_decision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = _write_state(root, phase="RUNNING")
+            policy = _budget_policy(mode="auto")
+            policy["allowedActions"].append("continue-same-route")
+            _pause_budget_overrun(root, state, policy=policy)
+            paused = json.loads(state.read_bytes())
+            self.assertEqual(paused["phase"], "WAITING_FOR_BUDGET_DECISION")
+            self.assertEqual(paused["tasks"][0]["budgetDecision"]["selectedAction"], "reroute-cheaper")
+            self.assertEqual(paused["tasks"][0]["budgetAutoReroutes"], 1)
+
     def test_budget_decision_stays_pending_without_effective_cap_enforcement(self) -> None:
         max_integer = 2**63 - 1
 

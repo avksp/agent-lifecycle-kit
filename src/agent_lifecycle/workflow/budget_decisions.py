@@ -75,6 +75,11 @@ def pause_for_budget_decision(
         if policy_validation["mode"] == "manual"
         else select_auto_budget_action(policy, task=task, route_decision=route)
     )
+    if action == "continue-same-route":
+        raise LifecycleError(
+            "budget-cap-enforcement-unavailable",
+            "Cannot pause for automatic continuation without effective cap enforcement",
+        )
 
     decision_rel = normalize_repo_path(decision_receipt_path, label="budget decision receipt")
     decision = build_budget_decision_receipt(
