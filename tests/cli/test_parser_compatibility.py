@@ -63,7 +63,7 @@ class ParserCompatibilityTests(unittest.TestCase):
                 self.assertEqual(list(selected), [name])
                 check_help(child, selected[name])
 
-    def test_workflow_query_options_have_visible_help(self) -> None:
+    def test_workflow_query_and_control_options_have_visible_help(self) -> None:
         parser = build_parser(["workflow", "--help"])
         workflow = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction)).choices["workflow"]
         commands = next(a for a in workflow._actions if isinstance(a, argparse._SubParsersAction)).choices
@@ -74,13 +74,21 @@ class ParserCompatibilityTests(unittest.TestCase):
             "validation-select",
             "budget-decision",
             "budget-policy-check",
+            "authorize",
+            "authorization-renew",
+            "external-pause",
+            "external-resume",
+            "block",
+            "resolve",
+            "cancel",
         ):
             command = commands[name]
             rendered = " ".join(command.format_help().split())
             for action in command._actions:
-                if not action.option_strings or action.dest == "help" or action.help == argparse.SUPPRESS:
+                if not action.option_strings or action.dest == "help":
                     continue
                 with self.subTest(command=name, option=action.dest):
+                    self.assertNotEqual(action.help, argparse.SUPPRESS)
                     self.assertTrue((action.help or "").strip())
                     self.assertIn(" ".join(action.help.split()), rendered)
 

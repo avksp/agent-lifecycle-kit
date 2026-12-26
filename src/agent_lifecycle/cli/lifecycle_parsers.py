@@ -341,46 +341,46 @@ def _add_workflow_state_parsers(
 def _add_workflow_control_parsers(
     workflow_sub: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
-    workflow_authorize = workflow_sub.add_parser("authorize")
-    workflow_authorize.add_argument("--state", required=True)
-    workflow_authorize.add_argument("--operation-id", required=True)
-    workflow_authorize.add_argument("--expected-revision", required=True, type=int)
-    workflow_authorize.add_argument("--source-revision", required=True)
-    workflow_authorize.add_argument("--receipt", required=True)
-    workflow_authorize.add_argument("--reason", required=True)
-    workflow_renew = workflow_sub.add_parser("authorization-renew")
-    workflow_renew.add_argument("--state", required=True)
-    workflow_renew.add_argument("--operation-id", required=True)
-    workflow_renew.add_argument("--expected-revision", required=True, type=int)
-    workflow_renew.add_argument("--source-revision", required=True)
-    workflow_renew.add_argument("--receipt", required=True)
-    workflow_renew.add_argument("--reason", required=True)
-    workflow_external_pause = workflow_sub.add_parser("external-pause", aliases=["pause-external"])
-    workflow_external_pause.add_argument("--state", required=True)
-    workflow_external_pause.add_argument("--operation-id", required=True)
-    workflow_external_pause.add_argument("--expected-revision", required=True, type=int)
-    workflow_external_pause.add_argument("--action-id", required=True)
-    workflow_external_pause.add_argument("--receipt", required=True)
-    workflow_external_pause.add_argument("--reason", required=True)
-    workflow_external_resume = workflow_sub.add_parser("external-resume", aliases=["resume-external"])
-    workflow_external_resume.add_argument("--state", required=True)
-    workflow_external_resume.add_argument("--operation-id", required=True)
-    workflow_external_resume.add_argument("--expected-revision", required=True, type=int)
-    workflow_external_resume.add_argument("--receipt", required=True)
-    workflow_external_resume.add_argument("--reason", required=True)
-    workflow_block = workflow_sub.add_parser("block")
-    workflow_block.add_argument("--state", required=True)
-    workflow_block.add_argument("--operation-id", required=True)
-    workflow_block.add_argument("--expected-revision", required=True, type=int)
-    workflow_block.add_argument("--blocker-code", required=True)
-    workflow_block.add_argument("--review-task")
-    workflow_block.add_argument("--reason", required=True)
-    workflow_resolve = workflow_sub.add_parser("resolve")
-    workflow_resolve.add_argument("--state", required=True)
-    workflow_resolve.add_argument("--operation-id", required=True)
-    workflow_resolve.add_argument("--expected-revision", required=True, type=int)
-    workflow_resolve.add_argument("--reason", required=True)
-    workflow_cancel = workflow_sub.add_parser(
+    def add_common_arguments(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--state", required=True, help="Path to the workflow state file")
+        parser.add_argument("--operation-id", required=True, help="Unique operation ID")
+        parser.add_argument("--expected-revision", required=True, type=int, help="Current workflow stateRevision")
+
+    def add_reason_argument(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--reason", required=True, help="Reason for this change")
+
+    for name, receipt_help in (
+        ("authorize", "Existing authorization receipt relative to the package root"),
+        ("authorization-renew", "New renewal receipt relative to the package root"),
+    ):
+        grant = workflow_sub.add_parser(name)
+        add_common_arguments(grant)
+        grant.add_argument("--source-revision", required=True, help="Plan base sourceRevision from workflow status")
+        grant.add_argument("--receipt", required=True, help=receipt_help)
+        add_reason_argument(grant)
+
+    pause = workflow_sub.add_parser("external-pause", aliases=["pause-external"])
+    add_common_arguments(pause)
+    pause.add_argument("--action-id", required=True, help="Identifier of the external action")
+    pause.add_argument("--receipt", required=True, help="Expected receipt path relative to the package root")
+    add_reason_argument(pause)
+
+    resume = workflow_sub.add_parser("external-resume", aliases=["resume-external"])
+    add_common_arguments(resume)
+    resume.add_argument("--receipt", required=True, help="Existing receipt at the path specified when pausing")
+    add_reason_argument(resume)
+
+    block = workflow_sub.add_parser("block")
+    add_common_arguments(block)
+    block.add_argument("--blocker-code", required=True, help="Workflow blocker code")
+    block.add_argument("--review-task", help="Task ID required only for a technical review interruption")
+    add_reason_argument(block)
+
+    resolve = workflow_sub.add_parser("resolve")
+    add_common_arguments(resolve)
+    add_reason_argument(resolve)
+
+    cancel = workflow_sub.add_parser(
         "cancel",
         help="Record a terminal workflow stop and preserve attempt history",
         epilog=(
@@ -389,11 +389,9 @@ def _add_workflow_control_parsers(
             "and the exact reason. Use the same operation ID when requesting and applying the signature."
         ),
     )
-    workflow_cancel.add_argument("--state", required=True)
-    workflow_cancel.add_argument("--operation-id", required=True)
-    workflow_cancel.add_argument("--expected-revision", required=True, type=int)
-    workflow_cancel.add_argument("--reason", required=True)
-    workflow_cancel.add_argument("--operator-signature", help="Detached signature path relative to the package root")
+    add_common_arguments(cancel)
+    add_reason_argument(cancel)
+    cancel.add_argument("--operator-signature", help="Detached signature path relative to the package root")
 
 
 def _add_workflow_review_parsers(
