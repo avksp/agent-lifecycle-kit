@@ -11,6 +11,20 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class ProjectProfileBoundaryValidatorTests(unittest.TestCase):
+    def test_missing_containment_calls(self) -> None:
+        from tools.release.validate_project_profile_boundary import _check_path_containment
+
+        source = (ROOT / "src/agent_lifecycle/project/profile.py").read_text(encoding="utf-8")
+        self.assertEqual(source.count(".is_relative_to("), 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_profile = Path(tmp) / "profile.py"
+            temp_profile.write_text(source.replace(".is_relative_to(", ".other("), encoding="utf-8")
+            blockers = []
+            result = _check_path_containment([temp_profile], blockers)
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(blockers[0]["code"], "project-profile-containment-check-missing")
+        self.assertIn(".is_relative_to(", blockers[0]["markers"])
+
     def test_repository_profile_boundary_passes(self) -> None:
         payload = validate_boundary(
             ROOT / "src/agent_lifecycle",

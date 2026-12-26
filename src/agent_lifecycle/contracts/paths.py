@@ -50,7 +50,7 @@ def resolve_repository_file(project_root: Path, repo_path: str, *, label: str = 
         resolved = candidate.resolve(strict=True)
     except OSError as exc:
         raise LifecycleError("repository-file-missing", f"{label}: file does not exist") from exc
-    if not _is_relative_to(resolved, root):
+    if not resolved.is_relative_to(root):
         raise LifecycleError("repository-file-outside-root", f"{label}: resolved file escapes repository root")
     if not resolved.is_file():
         raise LifecycleError("repository-file-not-regular", f"{label}: file must be regular and non-symlinked")
@@ -95,11 +95,3 @@ def _reject_symlink_components(root: Path, candidate: Path, *, label: str) -> No
         if current.parent == current:
             break
         current = current.parent
-
-
-def _is_relative_to(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-    except ValueError:
-        return False
-    return True

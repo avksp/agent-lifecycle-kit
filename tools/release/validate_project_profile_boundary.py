@@ -96,7 +96,7 @@ def _check_named_paths(package_root: Path, paths: Iterable[Path], blockers: list
     for path in paths:
         candidate = path.resolve()
         checked.append(candidate.as_posix())
-        if not candidate.is_file() or not _is_relative_to(candidate, package_root):
+        if not candidate.is_file() or not candidate.is_relative_to(package_root):
             blockers.append({
                 "code": "project-profile-named-file-invalid",
                 "path": candidate.as_posix(),
@@ -173,7 +173,7 @@ def _check_project_implementation(project_files: list[Path], trees: dict[Path, a
 
 def _check_path_containment(project_files: list[Path], blockers: list[dict[str, Any]]) -> dict[str, Any]:
     profile_text = "\n".join(path.read_text(encoding="utf-8") for path in project_files if path.name in {"profile.py", "guidance.py"})
-    required = ("normalize_repo_path", "resolve", "is_symlink", "_is_relative_to", "_reject_symlink_components")
+    required = ("normalize_repo_path", "resolve", "is_symlink", ".is_relative_to(", "_reject_symlink_components")
     missing = [marker for marker in required if marker not in profile_text]
     if missing:
         blockers.append({"code": "project-profile-containment-check-missing", "markers": missing})
@@ -241,14 +241,6 @@ def _attribute_name(node: ast.AST) -> str:
 
 def _is_project_file(package_root: Path, path: Path) -> bool:
     return path.relative_to(package_root).as_posix().startswith("project/")
-
-
-def _is_relative_to(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-    except ValueError:
-        return False
-    return True
 
 
 def main() -> int:

@@ -20,6 +20,39 @@ def _run_cli(argv: list[str]) -> tuple[int, dict[str, object]]:
 
 
 class ProjectProfileCommandTests(unittest.TestCase):
+    def test_output_symlinks(self) -> None:
+        from agent_lifecycle.contracts import LifecycleError
+        from agent_lifecycle.project.presets import render_project_preset
+
+        for target_exists in (False, True):
+            with self.subTest(target_exists=target_exists), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                target = root / "target.json"
+                output = root / "output.json"
+                original = b"original\n"
+                if target_exists:
+                    target.write_bytes(original)
+                try:
+                    output.symlink_to(target)
+                except (NotImplementedError, OSError) as exc:
+                    self.skipTest(f"symlinks unsupported: {exc}")
+                link_target = output.readlink()
+
+                code, error = _run_cli(["project", "profile", "init", "--project-root", str(root), "--out", str(output)])
+                self.assertEqual(code, 2)
+                self.assertEqual(error["code"], "project-profile-output-symlink")
+
+                with self.assertRaises(LifecycleError) as raised:
+                    render_project_preset("quick-change", output_path=output, project_root=root)
+                self.assertEqual(raised.exception.code, "preset-output-symlink")
+
+                self.assertTrue(output.is_symlink())
+                self.assertEqual(output.readlink(), link_target)
+                if target_exists:
+                    self.assertEqual(target.read_bytes(), original)
+                else:
+                    self.assertFalse(target.exists())
+
     def test_init_writes_minimal_valid_json_without_comments(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
