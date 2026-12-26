@@ -61,6 +61,13 @@ def _pem_source(lines: int, *, closed: bool = True) -> str:
 
 def _init_git_repo(path: Path) -> None:
     subprocess.run(["git", "init", "-q", str(path)], check=True)
+    # Empty Git templates omit the paths that the fingerprint tests modify.
+    git_dir = path / ".git"
+    (git_dir / "hooks").mkdir(exist_ok=True)
+    (git_dir / "info").mkdir(exist_ok=True)
+    exclude = git_dir / "info" / "exclude"
+    if not exclude.exists():
+        exclude.touch(exist_ok=False)
     subprocess.run(["git", "-C", str(path), "config", "user.email", "test@example.com"], check=True)
     subprocess.run(["git", "-C", str(path), "config", "user.name", "Test"], check=True)
     (path / "README.md").write_bytes(b"hello\n")
@@ -301,6 +308,15 @@ class DevDispatchTests(unittest.TestCase):
         self._tmp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp_dir.cleanup)
         self.tmp_path = Path(self._tmp_dir.name)
+
+    def test_init_git_repo_supplies_metadata_with_an_empty_template(self) -> None:
+        template = self.tmp_path / "empty-template"
+        template.mkdir()
+        repo = self.tmp_path / "repo"
+        with patch.dict(os.environ, GIT_TEMPLATE_DIR=str(template)):
+            _init_git_repo(repo)
+        self.assertTrue((repo / ".git" / "hooks").is_dir())
+        self.assertEqual((repo / ".git" / "info" / "exclude").read_bytes(), b"")
 
     def test_init_git_repo_disables_automatic_maintenance_and_gc(self) -> None:
         repo = self.tmp_path / "repo"

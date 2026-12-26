@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -13,6 +14,9 @@ import unittest
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
+
+WORKER_ROSTER_SCHEMA = "alk-ci-worker-roster.v2"
+WORKER_ROSTER_MAX_BYTES = 2 * 1024 * 1024
 
 
 class TimedResult(unittest.TextTestResult):
@@ -88,6 +92,12 @@ def inventory(suite):
             yield {"id": item.id(), "module": cls.__module__, "class": cls.__qualname__}
 
 
+def inventory_digest(entries):
+    """Bind the ordered inventory, including repeated test identities."""
+    data = json.dumps(entries, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(data.encode("ascii")).hexdigest()
+
+
 def coverage(discovered, result):
     remaining = Counter(item["id"] for item in discovered)
     for case in result.cases:
@@ -117,31 +127,46 @@ def coverage(discovered, result):
 
 def worker_suite(suite, discovered, roster_path):
     """Validate a coordinator roster before running any assigned original subtree."""
-    path = Path(roster_path)
-    if path.stat().st_size > 2097152:
+    with Path(roster_path).open("rb") as stream:
+        raw = stream.read(WORKER_ROSTER_MAX_BYTES + 1)
+    if len(raw) > WORKER_ROSTER_MAX_BYTES:
         raise ValueError("Worker roster exceeds its bound")
-    roster = json.loads(path.read_text(encoding="utf-8"))
-    if set(roster) != {"schemaVersion", "sourceHead", "fullInventory", "indices", "selectedInventory"}:
+    roster = json.loads(raw.decode("utf-8"))
+    if not isinstance(roster, dict):
+        raise ValueError("Worker roster fields differ")
+    version = roster.get("schemaVersion")
+    if version == WORKER_ROSTER_SCHEMA:
+        full_key, selected_key = "fullInventorySha256", "selectedInventorySha256"
+    elif version == "alk-ci-worker-roster.v1":
+        full_key, selected_key = "fullInventory", "selectedInventory"
+    else:
+        raise ValueError("Worker roster schema differs")
+    if set(roster) != {"schemaVersion", "sourceHead", "indices", full_key, selected_key}:
         raise ValueError("Worker roster fields differ")
     head = Path(".git/HEAD")
     if head.is_symlink() or head.stat().st_size > 65:
         raise ValueError("Worker requires an ordinary detached clone")
     source_head = head.read_text(encoding="ascii").strip()
-    if (roster["schemaVersion"] != "alk-ci-worker-roster.v1"
-            or len(source_head) not in (40, 64) or any(c not in "0123456789abcdef" for c in source_head)
+    if (len(source_head) not in (40, 64) or any(c not in "0123456789abcdef" for c in source_head)
             or source_head != roster["sourceHead"]
-            or roster["fullInventory"] != discovered or type(suite) is not unittest.TestSuite):
+            or type(suite) is not unittest.TestSuite):
+        raise ValueError("Worker source or complete inventory differs")
+    full_identity = inventory_digest(discovered) if version == WORKER_ROSTER_SCHEMA else discovered
+    if roster[full_key] != full_identity:
         raise ValueError("Worker source or complete inventory differs")
     children = list(suite)
     indices = roster["indices"]
-    if (not isinstance(indices, list) or not indices or indices != sorted(set(indices))
-            or any(type(index) is not int or not 0 <= index < len(children) for index in indices)):
+    if (not isinstance(indices, list) or not indices
+            or any(type(index) is not int or not 0 <= index < len(children) for index in indices)
+            or indices != sorted(set(indices))):
         raise ValueError("Worker subtree indices differ")
     selected = unittest.TestSuite(children[index] for index in indices)
     selected_inventory = list(inventory(selected))
-    if not selected_inventory or selected_inventory != roster["selectedInventory"]:
+    selected_identity = (inventory_digest(selected_inventory) if version == WORKER_ROSTER_SCHEMA
+                         else selected_inventory)
+    if not selected_inventory or roster[selected_key] != selected_identity:
         raise ValueError("Worker selected inventory differs")
-    return selected, selected_inventory, roster["sourceHead"]
+    return selected, selected_inventory, source_head
 
 
 def run(args, report, *, prepared=None):
