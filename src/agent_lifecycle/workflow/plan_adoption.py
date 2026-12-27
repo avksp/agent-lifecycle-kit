@@ -23,7 +23,11 @@ from agent_lifecycle.contracts.reviewer_identity_schemas import (
     require_reviewer_attestation_authority,
 )
 from agent_lifecycle.contracts.workflow_state_authority import historical_snapshots
-from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V4, has_current_workflow_semantics
+from agent_lifecycle.contracts.workflow_state_schemas import (
+    WORKFLOW_STATE_V4,
+    WORKFLOW_STATE_V7,
+    has_current_workflow_semantics,
+)
 from agent_lifecycle.freeze import verify_plan_lock_envelope, verify_plan_package_integrity
 from agent_lifecycle.planning.completeness import require_plan_completeness_pass, validate_plan_completeness
 from agent_lifecycle.planning.prerequisites import validate_prerequisite_acceptance
@@ -34,11 +38,18 @@ from agent_lifecycle.planning.task_compatibility import (
 from agent_lifecycle.planning.validation import validate_plan_manifest
 from agent_lifecycle.review_mesh.remediation import native_remedy_context
 from agent_lifecycle.specification import validate_completion_check
-from agent_lifecycle.workflow.artifacts import artifact_identity, package_root, require_artifact_identity
+from agent_lifecycle.workflow.adoption_paths import require_available_revision_paths
+from agent_lifecycle.workflow.artifacts import (
+    artifact_identity,
+    package_root,
+    require_artifact_identity,
+    task_attempt_limit,
+)
 from agent_lifecycle.workflow.checkpoint_gate import normalize_context_checkpoint_policy
 from agent_lifecycle.workflow.events import event_log_path, read_events
 from agent_lifecycle.workflow.immutable_input import adoption_binding, policies_compatible_for_adoption
 from agent_lifecycle.workflow.operation_kernel import commit_state, load_for_update
+from agent_lifecycle.workflow.prior_rework import retain_unapplied_rework
 from agent_lifecycle.workflow.query import status
 from agent_lifecycle.workflow.review_mesh_gate import (
     require_review_mesh_quorum_gate_pass,
@@ -142,17 +153,8 @@ def adopt_plan(
             authorized_by=authorized_by,
             packet_set=packet_set,
             tasks=tasks,
+            incompatibilities=incompatibilities,
         )
-        if incompatibilities:
-            state["unresolvedPlanIncompatibilities"] = incompatibilities
-            state["phase"] = "BLOCKED"
-            state["blocker"] = {
-                "code": "plan-drift",
-                "reason": "Accepted A5 evidence is incompatible; bounded disposition is required",
-                "resumePhase": "READY",
-            }
-            if has_current_workflow_semantics(state):
-                state["blocker"].update(scope="plan", recoveryRoute="adopt-plan")
         plan_root = manifest["package"]["planArtifactRoot"]
         frozen_lock = read_json_object(root / plan_root / "plan.lock.json", label="plan lock")
         verify_plan_lock_envelope(manifest, frozen_lock)
@@ -214,12 +216,16 @@ def start_execution(
     state["phase"] = (
         "FINAL_AUDIT" if required and all(task.get("status") == "ACCEPTED" for task in required) else "RUNNING"
     )
+    payload: dict[str, Any] = {"previousPhase": previous, "phase": state["phase"], "reason": reason}
+    clocks = ("runStartedAt", "runDeadlineAt")
+    if state["schemaVersion"] == WORKFLOW_STATE_V7 and all(isinstance(state.get(key), str) for key in clocks):
+        payload["runClocks"] = {key: state[key] for key in clocks}
     commit_state(
         state_path,
         state,
         operation_id=operation_id,
         event_type="execution-started",
-        payload={"previousPhase": previous, "phase": state["phase"], "reason": reason},
+        payload=payload,
     )
     return status(state_path)
 
@@ -765,6 +771,10 @@ def _archive_prior_snapshot(state: dict[str, Any]) -> None:
         }
     )
 
+    if isinstance(state.get("manifestPath"), str) and isinstance(state.get("packetSet"), dict):
+        state["priorSnapshots"][-1].update(
+            manifestPath=state["manifestPath"], packetSet=copy.deepcopy(state["packetSet"])
+        )
     if marker is not None:
         state["priorSnapshots"][-1].update(reviewRemedyAuthority=marker, reviewMesh=prior_policy)
     if "operatorSignaturePolicy" in state:
@@ -787,11 +797,17 @@ def _replace_plan_state(
     authorized_by: str | None,
     packet_set: dict[str, Any],
     tasks: list[dict[str, Any]],
+    incompatibilities: list[dict[str, Any]] | None = None,
 ) -> None:
     budgets = dict(manifest.get("orchestration", {}))
+    limit = task_attempt_limit(budgets)
+    # A typed plan hold can only proceed through another adoption, never task start.
+    if not incompatibilities or not has_current_workflow_semantics(state):
+        require_available_revision_paths(state, tasks, root, limit)
     _set_adopted_plan_clock(state_path, state, start_mode, budgets)
 
     _archive_prior_snapshot(state)
+    retain_unapplied_rework(root, state, tasks)
     try:
         state["manifestPath"] = manifest_path.resolve().relative_to(root.resolve()).as_posix()
     except ValueError as exc:
@@ -859,6 +875,16 @@ def _replace_plan_state(
     else:
         state["phase"] = "READY" if state["authorization"].get("granted") else "AWAITING_AUTHORIZATION"
     state["lastPlanReview"] = _last_plan_review(root, manifest)
+    if incompatibilities:
+        state["unresolvedPlanIncompatibilities"] = incompatibilities
+        state["phase"] = "BLOCKED"
+        state["blocker"] = {
+            "code": "plan-drift",
+            "reason": "Accepted A5 evidence is incompatible; bounded disposition is required",
+            "resumePhase": "READY",
+        }
+        if has_current_workflow_semantics(state):
+            state["blocker"].update(scope="plan", recoveryRoute="adopt-plan")
 
 
 def _replace_completion_check_state(state: dict[str, Any], manifest: dict[str, Any]) -> None:
@@ -969,4 +995,10 @@ def _inherit_plan_incompatibilities(state: dict[str, Any], tasks: list[dict[str,
             task["priorFinancialObligations"] = copy.deepcopy(
                 previous.get("priorFinancialObligations", unresolved[task["id"]].get("financialObligations", previous))
             )
+        elif "usageTotals" in previous:
+            # A new revision starts a fresh attempt with the same cumulative costs.
+            task["usageTotals"] = copy.deepcopy(previous["usageTotals"])
+        elif previous:
+            # Missing telemetry must stay unknown across successive resets.
+            task.pop("usageTotals", None)
     return unresolved

@@ -333,6 +333,17 @@ and resume it with `workflow external-resume` only after the matching receipt
 has been written. Typed blockers expose their legal route, so a generic
 `resolve-blocker` cannot clear a task or plan blocker.
 
+If review delivery stops while a task is `VERIFYING`, preserve the attempt
+and use the [review interruption procedure](../reference/workflow-completeness.md).
+Check the original request and reconcile its cost before resolving the blocker.
+For an existing external job, use [read-only recovery](../reference/source-native-workflow-accounting.md)
+to check the same response. Keep the run blocked if the outcome or cost is unknown.
+
+After `workflow resolve`, project `workflow continue` again. When
+`task-review-apply` reports `INPUT_REQUIRED`, supply the matching independent
+review and any required implementation audit. A new reviewer call requires
+separate authorization and verified budget for the same task, attempt and result.
+
 After the required tasks are accepted, apply the independent final-audit
 decision explicitly:
 

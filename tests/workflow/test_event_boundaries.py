@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import traceback
 import unittest
@@ -15,11 +16,39 @@ from agent_lifecycle.workflow.artifacts import artifact_identity, require_artifa
 from agent_lifecycle.workflow.continuation_batch import _events_by_operation
 from agent_lifecycle.workflow.events import read_events
 from agent_lifecycle.workflow.initialization import initialize_workflow_state
+from agent_lifecycle.workflow.operation_kernel import commit_state
 from agent_lifecycle.workflow.run_transitions import block_run
 from agent_lifecycle.workflow.state import load_state, write_state_replace
 
 
 class WorkflowEventBoundaryTests(unittest.TestCase):
+    def test_journal_input_refusal_precedes_native_output_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            state_path = root / "run.state.json"
+            journal = root / "events.jsonl"
+            initialize_workflow_state(state_path, run_id="run", package_id="package", event_log=journal.name)
+            commit_state(state_path, load_state(state_path), operation_id="first", event_type="test-event", payload={})
+            state = load_state(state_path)
+            before = (state_path.read_bytes(), journal.read_bytes())
+            persisted = []
+            with self.assertRaises(LifecycleError) as raised:
+                commit_state(
+                    state_path, state, operation_id="next", event_type="test-event", payload={},
+                    expected_journal=authority_io.AuthorityAppendInput(None),
+                    persist_artifacts=(lambda: persisted.append(True),),
+                )
+            self.assertEqual(raised.exception.code, "authority-input-changed")
+            self.assertEqual((state_path.read_bytes(), journal.read_bytes()), before)
+            self.assertEqual(persisted, [])
+
+            with authority_io.open_authority_read(journal, root=root) as handle:
+                expected = authority_io.AuthorityAppendInput(os.fstat(handle.fileno()))
+            commit_state(
+                state_path, state, operation_id="next", event_type="test-event", payload={}, expected_journal=expected,
+            )
+            self.assertIn(b'"operationId":"next"', journal.read_bytes())
+
     def test_current_and_archived_identity_require_exact_canonical_lf_bytes(self) -> None:
         value = {"value": 1}
         canonical = canonical_bytes(value) + b"\n"

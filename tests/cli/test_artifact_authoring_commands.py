@@ -65,18 +65,24 @@ class ArtifactAuthoringCliTests(unittest.TestCase):
             root = Path(tmp)
             source, out = root / "input.json", root / "new/artifact.json"
             source.write_text('{"z":2,\n "a":1}', encoding="utf-8")
-            code, result = _run_cli(
-                ["task", "artifact-create", "--kind", "json", "--input", str(source), "--out", str(out)]
-            )
+            create = ["task", "artifact-create", "--kind", "json", "--input", str(source), "--out"]
+            code, result = _run_cli([*create, str(out)])
             self.assertEqual(code, 0, result)
             self.assertEqual(out.read_bytes(), b'{"a":1,"z":2}\n')
             self.assertFalse(result["authoritative"])
             code, display = _run_cli(["task", "artifact-inspect", "--input", str(out)])
             self.assertEqual(code, 0, display)
             self.assertEqual(json.loads(display["display"]), {"a": 1, "z": 2})
-            code, _ = _run_cli(["task", "artifact-create", "--kind", "json", "--input", str(source), "--out", str(out)])
+            source.write_text('{"z":3,\n "a":1}', encoding="utf-8")
+            code, collision = _run_cli([*create, str(out)])
             self.assertEqual(code, 2)
+            self.assertEqual(collision["code"], "output-already-exists")
+            self.assertIn("Choose a separate output path for this attempt", collision["message"])
             self.assertEqual(out.read_bytes(), b'{"a":1,"z":2}\n')
+            retry_out = root / "attempt-2/artifact.json"
+            code, result = _run_cli([*create, str(retry_out)])
+            self.assertEqual(code, 0, result)
+            self.assertEqual(retry_out.read_bytes(), b'{"a":1,"z":3}\n')
 
     def test_invalid_inputs_and_links_create_no_output_parents(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -246,6 +252,33 @@ class ArtifactAuthoringCliTests(unittest.TestCase):
                 for name, expected_pin in candidate_pins.items():
                     candidate_pin = hashlib.sha256(actual[name]).hexdigest()
                     self.assertEqual(candidate_pin == expected_pin, ending == b"\n")
+
+    def test_freeze_prepare_names_array_input_and_accepts_examples_in_an_object(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path, manifest = _write_draft(root)
+            examples = path.parent / "examples.json"
+            (path.parent / "valid.json").write_bytes(b"{}")
+            examples.write_bytes(b'[{"id":"sample-value"}]')
+            manifest["planFiles"].extend(["plan/valid.json", "plan/examples.json"])
+            path.write_bytes(canonical_bytes(manifest) + b"\n")
+            before = {file: file.read_bytes() for file in path.parent.iterdir()}
+
+            code, result = _freeze_prepare_cli(root)
+            self.assertEqual(code, 2, result)
+            self.assertEqual(result["code"], "invalid-json-object")
+            self.assertEqual(result["message"], "plan/examples.json: expected object")
+            self.assertEqual(result["details"], {})
+            self.assertEqual(set(result), {"schemaVersion", "code", "message", "details"})
+            self.assertEqual(result["schemaVersion"], "agent-lifecycle-error.v1")
+            self.assertFalse((root / "candidates").exists())
+            self.assertEqual(before, {file: file.read_bytes() for file in path.parent.iterdir()})
+
+            wrapped = b'{"cases":[{"id":"sample-value"}]}'
+            examples.write_bytes(wrapped)
+            code, result = _freeze_prepare_cli(root)
+            self.assertEqual(code, 0, result)
+            self.assertEqual((root / "candidates/first/examples.json").read_bytes(), wrapped)
 
     def test_freeze_prepare_rejects_invalid_json_before_creating_outputs(self):
         invalid = (

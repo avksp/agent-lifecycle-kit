@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
 from copy import deepcopy
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from typing import cast as _validated_cast
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_json_object
-from agent_lifecycle.contracts.ownership_paths import (
-    is_under_authority_path,
-    normalize_authority_path,
-    observed_authority_paths,
-    require_manifest_authority_paths,
+from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES, load_json_object
+from agent_lifecycle.contracts.operator_signature_schemas import require_operator_authority
+from agent_lifecycle.contracts.paths import normalize_repo_path, read_stable_repository_file
+from agent_lifecycle.contracts.workflow_authorization_schemas import (
+    RECEIPTED_AUTHORIZATION_STATES,
+    require_open_retained_result_deadlines,
 )
-from agent_lifecycle.contracts.paths import normalize_repo_path
 from agent_lifecycle.contracts.workflow_state_schemas import has_current_workflow_semantics
 from agent_lifecycle.freeze import verify_plan_lock_envelope
 from agent_lifecycle.host_protocol.lifecycle_gate import (
@@ -28,8 +30,10 @@ from agent_lifecycle.workflow.artifacts import (
     artifact_identity,
     artifact_path,
     package_root,
+    require_artifact_identity,
     validate_attempt_history,
 )
+from agent_lifecycle.workflow.authorization import verify_retained_result_registration
 from agent_lifecycle.workflow.gates import record_gate_receipts, validate_controller_gates
 from agent_lifecycle.workflow.implementation_audit_gate import (
     task_implementation_audit_required,
@@ -41,6 +45,7 @@ from agent_lifecycle.workflow.model_usage import (
     validate_task_model_usage_receipt,
 )
 from agent_lifecycle.workflow.operation_kernel import commit_state, load_for_update
+from agent_lifecycle.workflow.plan_ownership import validate_task_write_scope as _validate_task_write_scope
 from agent_lifecycle.workflow.query import status
 from agent_lifecycle.workflow.reviews import (
     _read_committed_result,
@@ -52,8 +57,14 @@ from agent_lifecycle.workflow.reviews import (
 )
 from agent_lifecycle.workflow.risk_execution_gate import validate_attempt_risk_usage
 from agent_lifecycle.workflow.selectors import find_task, ready_tasks, unlock_ready_tasks
-from agent_lifecycle.workflow.state import now_iso, require_git_meta_pins
+from agent_lifecycle.workflow.state import (
+    GIT_META_PINS_FIELD,
+    deadline_after,
+    now_iso,
+    require_git_meta_pins,
+)
 from agent_lifecycle.workflow.task_start import (
+    _apply_attempt_wall_cap,
     _current_plan_envelope,
     clear_active_attempt_references,
     require_source_and_authorization,
@@ -84,6 +95,166 @@ def commit_task_result(
     reason: str,
 ) -> dict[str, Any]:
     state = _mutable_state(state_path, operation_id, expected_revision)
+    payload, _ = _prepare_task_result(
+        state_path,
+        state,
+        task_id=task_id,
+        operation_id=operation_id,
+        source_revision=source_revision,
+        result_path=result_path,
+        model_usage_receipt_path=model_usage_receipt_path,
+        budget_targets_path=budget_targets_path,
+        reason=reason,
+    )
+    commit_state(state_path, state, operation_id=operation_id, event_type="task-result-committed", payload=payload)
+    return status(state_path)
+
+
+@workflow_transaction
+def register_retained_result(
+    state_path: Path,
+    *,
+    task_id: str,
+    operation_id: str,
+    expected_revision: int,
+    source_revision: str,
+    result_path: str,
+    registration_receipt_path: str,
+    model_usage_receipt_path: str | None = None,
+    budget_targets_path: str | None = None,
+    reason: str,
+) -> dict[str, Any]:
+    """Commit one signed result for an active attempt under an expired execution grant."""
+    state = load_for_update(
+        state_path, operation_id=operation_id, expected_revision=expected_revision, authorization_required=False
+    )
+    if (
+        state.get("schemaVersion") not in RECEIPTED_AUTHORIZATION_STATES
+        or state.get("phase") != "RUNNING"
+        or state.get("startMode") != "approval-required"
+        or state.get("blocker") is not None
+        or state.get("closingWindow") is not None
+        or any(task.get("status") == "BLOCKED" for task in state["tasks"])
+    ):
+        raise LifecycleError("invalid-phase", "Registration requires an unblocked, approval-required RUNNING workflow")
+    task = find_task(state, task_id)
+    if task.get("status") != "RUNNING" or task.get("result") is not None or not task.get("attempt"):
+        raise LifecycleError(
+            "invalid-task-status", "Registration requires a running attempt without a committed result"
+        )
+    require_open_retained_result_deadlines(state, task, now=datetime.now(UTC))
+    if GIT_META_PINS_FIELD not in task:
+        raise LifecycleError("git-meta-pins-unavailable", "Registration requires Git metadata pinned at task start")
+
+    inputs: dict[str, Any] = {
+        "task_id": task_id,
+        "operation_id": operation_id,
+        "source_revision": source_revision,
+        "result_path": result_path,
+        "model_usage_receipt_path": model_usage_receipt_path,
+        "budget_targets_path": budget_targets_path,
+        "reason": reason,
+        "retained": True,
+    }
+    proposed = deepcopy(state)
+    payload, evidence = _prepare_task_result(state_path, proposed, **inputs)
+    bindings = {
+        "operationId": operation_id,
+        "taskId": task_id,
+        "attempt": task["attempt"],
+        "result": payload["result"],
+        "reason": reason,
+        "changeSetDigest": evidence["changeSetDigest"],
+        "evidenceDigest": canonical_digest(evidence),
+    }
+    registration, recheck_authorization = verify_retained_result_registration(
+        state_path, state, task, receipt_path=registration_receipt_path, bindings=bindings
+    )
+    rechecked = deepcopy(state)
+    if _prepare_task_result(state_path, rechecked, **inputs) != (payload, evidence) or proposed != rechecked:
+        raise LifecycleError("retained-result-evidence-changed", "Prepared result or required evidence changed")
+    root = package_root(state_path, state)
+    for identity in (payload["result"], payload["modelUsageReceipt"], *evidence["controllerGateReceipts"]):
+        if identity is not None:
+            require_artifact_identity(root, identity, label="prepared task result evidence")
+    budget = evidence["budgetTargets"]
+    if budget is not None:
+        raw = read_stable_repository_file(root, budget["path"], max_bytes=MAX_JSON_INPUT_BYTES)
+        if hashlib.sha256(raw).hexdigest() != budget["sha256"]:
+            raise LifecycleError("retained-result-evidence-changed", "Budget targets changed")
+    recheck_authorization()
+    commit_state(
+        state_path,
+        proposed,
+        operation_id=operation_id,
+        event_type="task-result-committed",
+        payload={**payload, "retainedResultRegistration": {**registration, "evidence": evidence}},
+    )
+    return status(state_path)
+
+
+def _require_original_wall_caps(
+    state: dict[str, Any], task: dict[str, Any], manifest: dict[str, Any], events: list[dict[str, Any]]
+) -> None:
+    budgets = state.get("budgets", {})
+    frozen = manifest.get("orchestration", {})
+    capped = dict(task)
+    starts = [
+        event
+        for event in events
+        if (event.get("runId"), event.get("packageId")) == (state["runId"], state["packageId"])
+    ]
+    try:
+        run_start, attempt_start = (
+            datetime.fromisoformat(value) for value in (state["runStartedAt"], task["attemptStartedAt"])
+        )
+        runs = [
+            datetime.fromisoformat(event["recordedAt"]) for event in starts if event["eventType"] == "execution-started"
+        ]
+        task_event = next(
+            event
+            for event in starts
+            if event["eventType"] == "task-started"
+            and event["payload"]["taskId"] == task["id"]
+            and event["payload"]["attempt"] == task["attempt"]
+        )
+        task_recorded = datetime.fromisoformat(task_event["recordedAt"])
+        if not run_start <= min(runs) <= max(runs) <= attempt_start <= task_recorded <= datetime.now(UTC):
+            raise ValueError
+        limits = {
+            key: min(int(budgets.get(key, default)), int(frozen.get(key, default)))
+            for key, default in (("maxRunWallSeconds", 86400), ("maxTaskWallSeconds", 3600))
+        }
+        run_limit = deadline_after(state["runStartedAt"], limits["maxRunWallSeconds"])
+        capped["attemptDeadlineAt"] = deadline_after(task["attemptStartedAt"], limits["maxTaskWallSeconds"])
+        _apply_attempt_wall_cap({"budgets": limits}, capped)
+        if any(
+            datetime.fromisoformat(deadline) > datetime.fromisoformat(limit)
+            for deadline, limit in (
+                (state["runDeadlineAt"], run_limit),
+                (task["attemptDeadlineAt"], capped["attemptDeadlineAt"]),
+            )
+        ):
+            raise ValueError
+    except (AttributeError, KeyError, OverflowError, StopIteration, TypeError, ValueError):
+        raise LifecycleError(
+            "retained-result-deadline-unavailable", "Registration requires original wall limits"
+        ) from None
+
+
+def _prepare_task_result(
+    state_path: Path,
+    state: dict[str, Any],
+    *,
+    task_id: str,
+    operation_id: str,
+    source_revision: str,
+    result_path: str,
+    model_usage_receipt_path: str | None,
+    budget_targets_path: str | None,
+    reason: str,
+    retained: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     if state["phase"] != "RUNNING":
         raise LifecycleError("invalid-phase", "task result requires RUNNING phase")
     if state.get("sourceRevision") != source_revision:
@@ -92,7 +263,7 @@ def commit_task_result(
     if task.get("status") != "RUNNING":
         raise LifecycleError("invalid-task-status", f"task {task_id} is not RUNNING")
     validate_attempt_history(state_path, state, task)
-    _require_current_a5_admission(state_path, state, task, operation_id)
+    _require_current_a5_admission(state_path, state, task, operation_id, retained=retained)
     gate_receipts = validate_controller_gates(
         state_path,
         state,
@@ -114,11 +285,10 @@ def commit_task_result(
         result,
         identity,
         repository_root=root,
-        require_freshness=task_result_freshness_required(state),
+        require_freshness=retained or task_result_freshness_required(state),
         allow_non_accepting_outcome=has_current_workflow_semantics(state),
     )
-    policy = state.get("writePolicy")
-    if isinstance(policy, dict):
+    if retained or isinstance(state.get("writePolicy"), dict):
         _validate_task_write_scope(
             state,
             task,
@@ -130,6 +300,7 @@ def commit_task_result(
         )
     control_post_action = _validate_control_post_action(state, task, result, root)
     model_usage_identity = None
+    budget_targets_identity = None
     if model_usage_receipt_required(task):
         if model_usage_receipt_path is None:
             raise LifecycleError(
@@ -139,11 +310,23 @@ def commit_task_result(
         usage_path = normalize_repo_path(model_usage_receipt_path, label="model usage receipt")
         receipt = read_json_object(root / usage_path, label="model usage receipt")
         model_usage_identity = artifact_identity(root, usage_path, receipt)
+        budget_targets: dict[str, Any] | None
+        if retained and budget_targets_path is not None:
+            budget_path = normalize_repo_path(budget_targets_path, label="budget targets")
+            raw = read_stable_repository_file(root, budget_path, max_bytes=MAX_JSON_INPUT_BYTES, label="budget targets")
+            budget_targets = load_json_object(raw, label="budget targets")
+            budget_targets_identity = {
+                "path": budget_path,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "bytes": len(raw),
+            }
+        else:
+            budget_targets = _read_budget_targets(root, budget_targets_path)
         validation = validate_task_model_usage_receipt(
             state,
             task,
             receipt,
-            budget_targets=_read_budget_targets(root, budget_targets_path),
+            budget_targets=budget_targets,
             repository_root=root,
         )
         risk_validation = validate_attempt_risk_usage(task, receipt, limited_validation=validation)
@@ -181,20 +364,22 @@ def commit_task_result(
     from agent_lifecycle.workflow.limited_usage import require_task_source_frontier_current
 
     require_task_source_frontier_current(root, state, task)
-    commit_state(
-        state_path,
-        state,
-        operation_id=operation_id,
-        event_type="task-result-committed",
-        payload={
-            "taskId": task_id,
-            "attempt": task["attempt"],
-            "result": identity,
-            "modelUsageReceipt": model_usage_identity,
-            "reason": reason,
-        },
-    )
-    return status(state_path)
+    payload = {
+        "taskId": task_id,
+        "attempt": task["attempt"],
+        "result": identity,
+        "modelUsageReceipt": model_usage_identity,
+        "reason": reason,
+    }
+    if not retained:
+        return payload, {}
+    return payload, {
+        "changeSetDigest": canonical_digest(result["changeSet"]),
+        "controllerGateReceipts": gate_receipts,
+        "modelUsageReceipt": model_usage_identity,
+        "budgetTargets": budget_targets_identity,
+        "lifecycleControlPostActionDigest": control_post_action["gateDigest"] if control_post_action else None,
+    }
 
 
 @workflow_transaction
@@ -247,19 +432,25 @@ def accept_task(
         require_freshness=task_result_freshness_required(state),
     )
     ownership_paths = freshness["allChangedFiles"] if freshness is not None else result.get("changedFiles", [])
-    ownership_receipt = _validate_task_write_scope(
-        state,
-        task,
-        result,
-        changed_files=ownership_paths,
-        include_plan_scope=freshness is not None,
-        repository_root=root,
-    )
+    verified_evidence: set[str] = set()
     implementation_audit = _validate_implementation_audit(
         state_path,
         state,
         task,
         implementation_audit_path=implementation_audit_path,
+        verified_evidence=verified_evidence,
+    )
+    ownership_receipt = _validate_task_write_scope(
+        state,
+        task,
+        result,
+        changed_files=ownership_paths,
+        state_path=state_path,
+        audit_identity=implementation_audit,
+        review_identity=identity,
+        verified_evidence=verified_evidence,
+        include_plan_scope=freshness is not None,
+        repository_root=root,
     )
     _require_control_task_acceptance(state, task)
     record_gate_receipts(task, gate_receipts)
@@ -419,6 +610,7 @@ def _validate_implementation_audit(
     task: dict[str, Any],
     *,
     implementation_audit_path: str | None,
+    verified_evidence: set[str],
 ) -> dict[str, Any] | None:
     if implementation_audit_path is None:
         if task_implementation_audit_required(state_path, state, task):
@@ -429,7 +621,9 @@ def _validate_implementation_audit(
                 {"taskId": task.get("id")},
             )
         return None
-    return validate_task_implementation_audit_artifact(state_path, state, task, implementation_audit_path)
+    return validate_task_implementation_audit_artifact(
+        state_path, state, task, implementation_audit_path, verified_evidence=verified_evidence
+    )
 
 
 def _mutable_state(state_path: Path, operation_id: str, expected_revision: int) -> dict[str, Any]:
@@ -441,6 +635,8 @@ def _require_current_a5_admission(
     state: dict[str, Any],
     task: dict[str, Any],
     operation_id: str,
+    *,
+    retained: bool = False,
 ) -> None:
     from agent_lifecycle.workflow.events import event_log_path, read_events
     from agent_lifecycle.workflow.immutable_input import (
@@ -450,11 +646,16 @@ def _require_current_a5_admission(
     )
 
     if is_unadopted_ordinary_context(state, task):
+        if retained:
+            raise LifecycleError("a5-context-invalid", "Registration requires an adopted frozen plan")
         return
     root = package_root(state_path, state)
     manifest, lock, verification = _current_plan_envelope(root, state)
     if verification.get("manifestHash") != state["planDigest"] or lock.get("manifestHash") != state["planDigest"]:
         raise LifecycleError("a5-context-invalid", "A5 consumer plan identity is not verified")
+    events = list(read_events(event_log_path(state_path, state)))
+    if retained:
+        events = _retained_registration_events(root, state, manifest, verification, events, operation_id)
     registry = (
         read_json_object(root / "profiles/immutable-input-adapter-capabilities.v1.json", label="A5 route boundaries")
         if "immutableInput" in manifest
@@ -475,10 +676,47 @@ def _require_current_a5_admission(
             "sourceRevision": state["sourceRevision"],
         },
         registry=registry,
-        trusted_original_admission=original_admission_from_events(
-            state, task, list(read_events(event_log_path(state_path, state)))
-        ),
+        trusted_original_admission=original_admission_from_events(state, task, events, require_legacy_start=retained),
     )
+    if retained:
+        _require_original_wall_caps(state, task, manifest, events)
+
+
+def _retained_registration_events(
+    root: Path,
+    state: dict[str, Any],
+    manifest: dict[str, Any],
+    verification: dict[str, Any],
+    events: list[dict[str, Any]],
+    operation_id: str,
+) -> list[dict[str, Any]]:
+    if any(event.get("operationId") == operation_id for event in events):
+        raise LifecycleError("duplicate-operation", "Operation already recorded in the workflow journal")
+    base = manifest.get("baseRevision")
+    if (
+        verification["planRevision"] != state["planRevision"]
+        or manifest["package"].get("id") != state["packageId"]
+        or not isinstance(base, dict)
+        or base.get("sha") != state["sourceRevision"]
+    ):
+        raise LifecycleError("plan-lock-mismatch", "Frozen plan lineage differs from workflow state")
+    if require_operator_authority(manifest) != require_operator_authority(state, state=True):
+        raise LifecycleError("operator-signature-invalid", "Registration signing policy differs from the frozen plan")
+    lock_path = f"{manifest['package']['planArtifactRoot'].rstrip('/')}/plan.lock.json"
+    raw = read_stable_repository_file(root, lock_path, max_bytes=MAX_JSON_INPUT_BYTES, label="frozen plan lock")
+    packet_set = state.get("packetSet")
+    if not isinstance(packet_set, dict) or hashlib.sha256(raw).hexdigest() != packet_set.get("planLockSha256"):
+        raise LifecycleError("plan-lock-mismatch", "Registration requires the adopted plan lock bytes")
+    return [
+        event
+        for event in events
+        if event.get("eventType") != "task-started"
+        or (
+            isinstance(event.get("payload"), dict)
+            and event["payload"].get("planDigest") == state["planDigest"]
+            and event["payload"].get("sourceRevision") == state["sourceRevision"]
+        )
+    ]
 
 
 def _read_budget_targets(root: Path, budget_targets_path: str | None) -> dict[str, Any] | None:
@@ -519,137 +757,6 @@ def _mark_task_accepted(
         state["phase"] = "FINAL_AUDIT" if complete and not active else "RUNNING"
     else:
         state["phase"] = "RUNNING" if ready_tasks(state) else "FINAL_AUDIT"
-
-
-def _validate_task_write_scope(
-    state: dict[str, Any],
-    task: dict[str, Any],
-    result: dict[str, Any],
-    *,
-    changed_files: list[str] | None = None,
-    include_plan_scope: bool = False,
-    repository_root: Path | None = None,
-    protected_only: bool = False,
-) -> dict[str, Any]:
-    changed_files = result.get("changedFiles") if changed_files is None else changed_files
-    if not isinstance(changed_files, list) or not all(isinstance(path, str) for path in changed_files):
-        raise LifecycleError("task-result-invalid", "task result changedFiles must be a list of strings")
-    changed_files = observed_authority_paths(changed_files, operation_root=repository_root)
-    policy_value = state.get("writePolicy")
-    policy = policy_value if isinstance(policy_value, dict) else {}
-    tasks_value = state.get("tasks")
-    planned_tasks = tasks_value if isinstance(tasks_value, list) else []
-    require_manifest_authority_paths(
-        {
-            **policy,
-            "workstreams": [
-                item for item in planned_tasks if isinstance(item, dict) and item.get("id") != task.get("id")
-            ]
-            + [task],
-        },
-        operation_root=repository_root,
-    )
-    writes = [
-        normalize_authority_path(path, label="task write path")
-        for path in task.get("writes", [])
-        if isinstance(path, str)
-    ]
-    plan_writes = []
-    if include_plan_scope:
-        plan_writes = [
-            normalize_authority_path(path, label="plan write path")
-            for planned_task in state.get("tasks", [])
-            if isinstance(planned_task, dict) and planned_task.get("id") != task.get("id")
-            for path in planned_task.get("writes", [])
-            if isinstance(path, str)
-        ]
-    if not writes:
-        if changed_files and (state.get("manifestPath") or state.get("packetSet")):
-            raise LifecycleError(
-                "task-write-scope-missing",
-                "adopted task state has changed files but no write scope",
-                {"taskId": task.get("id"), "changedFiles": changed_files},
-            )
-        return {
-            "schemaVersion": "agent-task-ownership-receipt.v1",
-            "status": "SKIPPED_NO_WRITE_SCOPE",
-            "runId": state.get("runId"),
-            "packageId": state.get("packageId"),
-            "taskId": task.get("id"),
-            "attempt": task.get("attempt"),
-            "planDigest": state.get("planDigest"),
-            "sourceRevision": state.get("sourceRevision"),
-            "changedFileCount": len(changed_files),
-            "entries": [],
-            "blockers": [],
-        }
-    forbidden_roots = [
-        normalize_authority_path(path, label="forbidden write path")
-        for path in [*policy.get("forbiddenWrites", []), *task.get("forbiddenWrites", [])]
-        if isinstance(path, str)
-    ]
-    read_only_roots = [
-        normalize_authority_path(path, label="read-only path")
-        for path in [*policy.get("readOnly", []), *task.get("readOnly", [])]
-        if isinstance(path, str)
-    ]
-    lead_owned_roots = [
-        normalize_authority_path(item["path"], label="lead-owned path")
-        for item in [*policy.get("leadOwned", []), *task.get("leadOwned", [])]
-        if isinstance(item, dict) and isinstance(item.get("path"), str)
-    ]
-    entries: list[dict[str, Any]] = []
-    for raw_path in changed_files:
-        path = normalize_repo_path(raw_path, label="changed file path")
-        forbidden = [
-            root for root in forbidden_roots if is_under_authority_path(path, root, operation_root=repository_root)
-        ]
-        read_only = [
-            root for root in read_only_roots if is_under_authority_path(path, root, operation_root=repository_root)
-        ]
-        owned = [root for root in writes if is_under_authority_path(path, root, operation_root=repository_root)]
-        plan_owned = [
-            root for root in plan_writes if is_under_authority_path(path, root, operation_root=repository_root)
-        ]
-        lead_owned = [
-            root for root in lead_owned_roots if is_under_authority_path(path, root, operation_root=repository_root)
-        ]
-        if not forbidden and not read_only and repository_root is not None:
-            granted = owned or plan_owned or lead_owned
-            if any(not is_under_authority_path(path, prefix) for prefix in granted):
-                raise LifecycleError("ambiguous-authority-path", "filesystem alias would broaden a write grant")
-        if forbidden:
-            entries.append({"path": path, "category": "forbidden", "matched": forbidden})
-        elif read_only:
-            entries.append({"path": path, "category": "read-only", "matched": read_only})
-        elif owned:
-            entries.append({"path": path, "category": "task-owned", "matched": owned})
-        elif plan_owned:
-            entries.append({"path": path, "category": "plan-owned", "matched": plan_owned})
-        elif lead_owned:
-            entries.append({"path": path, "category": "lead-owned", "matched": lead_owned})
-        else:
-            entries.append({"path": path, "category": "unowned"})
-    blocking_categories = {"forbidden", "read-only"} if protected_only else {"forbidden", "read-only", "unowned"}
-    blockers = [entry for entry in entries if entry["category"] in blocking_categories]
-    receipt = {
-        "schemaVersion": "agent-task-ownership-receipt.v1",
-        "status": "PASS" if not blockers else "FAIL",
-        "runId": state.get("runId"),
-        "packageId": state.get("packageId"),
-        "taskId": task.get("id"),
-        "attempt": task.get("attempt"),
-        "planDigest": state.get("planDigest"),
-        "sourceRevision": state.get("sourceRevision"),
-        "changedFileCount": len(entries),
-        "entries": entries,
-        "blockers": blockers,
-    }
-    if blockers:
-        raise LifecycleError(
-            "task-ownership-violation", "task result changed files are outside task write scope", {"ownership": receipt}
-        )
-    return receipt
 
 
 def _require_rework_budget(state: dict[str, Any], task: dict[str, Any]) -> None:

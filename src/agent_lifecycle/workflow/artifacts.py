@@ -303,7 +303,12 @@ def attempt_artifacts_exist(
 
 def _max_task_attempts(state: dict[str, Any]) -> int:
     budgets = state.get("budgets")
-    value = budgets.get("maxTaskAttempts", 1) if isinstance(budgets, dict) else 1
+    return task_attempt_limit(budgets if isinstance(budgets, dict) else {})
+
+
+def task_attempt_limit(budgets: dict[str, Any]) -> int:
+    """Use the same attempt bound during plan adoption and task start."""
+    value = budgets.get("maxTaskAttempts", 1)
     if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 10:
         raise LifecycleError("task-attempt-budget-invalid", "maxTaskAttempts must be an integer from 1 through 10")
     return value

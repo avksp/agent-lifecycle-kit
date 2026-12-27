@@ -1,0 +1,305 @@
+"""Identify frozen controller files in a managed task's Git observations."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+from typing import Any
+
+from agent_lifecycle.changesets.snapshot import task_changed_paths
+from agent_lifecycle.contracts import LifecycleError, canonical_digest
+from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES, load_json_object
+from agent_lifecycle.contracts.ownership_paths import (
+    is_under_authority_path,
+    normalize_authority_path,
+    observed_authority_paths,
+    require_manifest_authority_paths,
+)
+from agent_lifecycle.contracts.paths import normalize_repo_path, read_stable_repository_file
+from agent_lifecycle.contracts.workflow_state_authority import historical_snapshots
+from agent_lifecycle.contracts.workflow_storage import verified_storage_paths
+from agent_lifecycle.freeze import verify_plan_package_integrity
+from agent_lifecycle.workflow.authority_ownership import verified_authority_paths
+from agent_lifecycle.workflow.reviews import task_result_freshness_required
+from agent_lifecycle.workflow.runtime_ownership import verified_audit_path, verified_runtime_paths
+
+
+def _read(root: Path, path: str) -> bytes:
+    return read_stable_repository_file(root, path, max_bytes=MAX_JSON_INPUT_BYTES, label="adopted plan")
+
+
+def _verified_inventory(root: Path, state: dict[str, Any], packet: dict[str, Any]) -> tuple[dict[str, Any], set[str]]:
+    path = state["manifestPath"]
+    manifest = load_json_object(_read(root, path), label="adopted manifest")
+    digest = canonical_digest(manifest)
+    if digest != state.get("planDigest") or digest != packet.get("manifestDigest"):
+        raise LifecycleError("plan-manifest-identity-mismatch", "Adopted plan manifest differs")
+    directory = manifest["package"]["planArtifactRoot"].rstrip("/")
+    lock_path = f"{directory}/plan.lock.json"
+    raw = _read(root, lock_path)
+    if hashlib.sha256(raw).hexdigest() != packet["planLockSha256"]:
+        raise LifecycleError("plan-lock-identity-mismatch", "Adopted plan lock differs")
+    lock = load_json_object(raw, label="adopted lock")
+    verification = verify_plan_package_integrity(manifest, lock, repository_root=root)
+    if verification.get("filesystemVerified") is not True:
+        return manifest, set()
+    files = {entry["path"] for entry in verification["entries"] if entry["path"].startswith(directory + "/")}
+    if path not in files:
+        return manifest, set()
+    return manifest, files | {lock_path}
+
+
+def classify_controller_files(
+    root: Path,
+    state: dict[str, Any],
+    task: dict[str, Any],
+    entries: list[dict[str, Any]],
+    *,
+    state_path: Path | None = None,
+    audit_identity: dict[str, Any] | None = None,
+    review_identity: dict[str, Any] | None = None,
+    verified_evidence: set[str] | None = None,
+) -> None:
+    """Use the same adopted inventory in managed audit and application."""
+    candidates = {entry["path"] for entry in entries if entry["category"] == "unowned"}
+    if not candidates or not task_result_freshness_required(state) or not isinstance(state.get("manifestPath"), str):
+        return
+    manifest, frozen = _verified_inventory(root, state, state["packetSet"])
+    runtime = verified_runtime_paths(root, state, task, candidates, manifest, review_identity=review_identity)
+    if audit_identity is not None and audit_identity.get("path") in candidates:
+        runtime.update(verified_audit_path(root, task, audit_identity, review_identity, entries))
+    if verified_evidence:
+        runtime.update(candidates & verified_evidence)
+    if state_path is not None:
+        runtime.update(verified_authority_paths(root, state_path, state, candidates))
+    remaining = candidates - frozen - runtime
+    storage = state.get("storage")
+    if isinstance(storage, dict) and any(path.startswith(f"{storage.get('root')}/objects/") for path in remaining):
+        runtime.update(remaining & verified_storage_paths(root, state))
+        remaining.difference_update(runtime)
+    if remaining and state.get("priorSnapshots"):
+        runtime.update(verified_prior_paths(root, state, task, remaining))
+    for entry in entries:
+        if entry["category"] != "unowned":
+            continue
+        if entry["path"] in frozen:
+            entry.update(category="plan-authority", owners=["controller"])
+        elif entry["path"] in runtime:
+            entry.update(category="runtime-artifact", owners=["controller"])
+
+
+def _prior_task(state: dict[str, Any], snapshot: dict[str, Any], task_id: str) -> dict[str, Any] | None:
+    revision = snapshot.get("planRevision")
+    current = state.get("planRevision")
+    if type(revision) is not int or type(current) is not int or not 0 < revision < current:
+        return None
+    if snapshot.get("planDigest") == state.get("planDigest") or not task_result_freshness_required(snapshot):
+        return None
+    if any(not state.get(key) or snapshot.get(key) != state[key] for key in ("runId", "packageId")):
+        return None
+    tasks = snapshot.get("tasks")
+    if not isinstance(tasks, list) or not isinstance(snapshot.get("manifestPath"), str):
+        return None
+    matches = [item for item in tasks if isinstance(item, dict) and item.get("id") == task_id]
+    return matches[0] if len(matches) == 1 else None
+
+
+def verified_prior_paths(root: Path, state: dict[str, Any], task: dict[str, Any], candidates: set[str]) -> set[str]:
+    """Reopen only observed historical files with a retained plan and packet binding."""
+    verified: set[str] = set()
+    for snapshot in historical_snapshots(state, root=root):
+        if not isinstance(snapshot, dict):
+            continue
+        prior = _prior_task(state, snapshot, task["id"])
+        if prior is None:
+            continue
+        index = snapshot["packetSet"]
+        refs = (index, prior.get("packet"), prior.get("result"))
+        paths = {ref["path"] for ref in refs if isinstance(ref, dict) and isinstance(ref.get("path"), str)}
+        rework = prior.get("unappliedRework")
+        review = rework if isinstance(rework, dict) else None
+        observed_review = review is not None and review.get("path") in candidates
+        if len(paths) != 3 or (not observed_review and paths.isdisjoint(candidates)):
+            continue
+        manifest, frozen = _verified_inventory(root, snapshot, index)
+        if not frozen or manifest.get("planRevision") != snapshot["planRevision"]:
+            raise LifecycleError("runtime-binding-mismatch", "Archived inventory does not match the prior plan")
+        verified.update(verified_runtime_paths(root, snapshot, prior, candidates, manifest, review_identity=review))
+    return verified
+
+
+def _path_ownership(raw_path: str, scopes: dict[str, list[str]], repository_root: Path | None) -> dict[str, Any]:
+    """Match in policy order so restrictions always take precedence over grants."""
+    path = normalize_repo_path(raw_path, label="changed file path")
+    matches = {
+        category: [root for root in roots if is_under_authority_path(path, root, operation_root=repository_root)]
+        for category, roots in scopes.items()
+    }
+    for category, matched in matches.items():
+        if not matched:
+            continue
+        if (
+            category not in {"forbidden", "read-only"}
+            and repository_root is not None
+            and any(not is_under_authority_path(path, prefix) for prefix in matched)
+        ):
+            raise LifecycleError("ambiguous-authority-path", "filesystem alias would broaden a write grant")
+        return {"path": path, "category": category, "matched": matched}
+    return {"path": path, "category": "unowned"}
+
+
+def _write_grants(
+    state: dict[str, Any], task: dict[str, Any], repository_root: Path | None, include_plan_scope: bool
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    policy_value = state.get("writePolicy")
+    policy = policy_value if isinstance(policy_value, dict) else {}
+    tasks_value = state.get("tasks")
+    planned_tasks = tasks_value if isinstance(tasks_value, list) else []
+    require_manifest_authority_paths(
+        {
+            **policy,
+            "workstreams": [
+                item for item in planned_tasks if isinstance(item, dict) and item.get("id") != task.get("id")
+            ]
+            + [task],
+        },
+        operation_root=repository_root,
+    )
+    writes = [
+        normalize_authority_path(path, label="task write path")
+        for path in task.get("writes", [])
+        if isinstance(path, str)
+    ]
+    plan_writes = []
+    if include_plan_scope:
+        plan_writes = [
+            normalize_authority_path(path, label="plan write path")
+            for planned_task in state.get("tasks", [])
+            if isinstance(planned_task, dict) and planned_task.get("id") != task.get("id")
+            for path in planned_task.get("writes", [])
+            if isinstance(path, str)
+        ]
+    return policy, writes, plan_writes
+
+
+def _ordered_scopes(
+    policy: dict[str, Any], task: dict[str, Any], writes: list[str], plan_writes: list[str]
+) -> dict[str, list[str]]:
+    forbidden_roots = [
+        normalize_authority_path(path, label="forbidden write path")
+        for path in [*policy.get("forbiddenWrites", []), *task.get("forbiddenWrites", [])]
+        if isinstance(path, str)
+    ]
+    read_only_roots = [
+        normalize_authority_path(path, label="read-only path")
+        for path in [*policy.get("readOnly", []), *task.get("readOnly", [])]
+        if isinstance(path, str)
+    ]
+    lead_owned_roots = [
+        normalize_authority_path(item["path"], label="lead-owned path")
+        for item in [*policy.get("leadOwned", []), *task.get("leadOwned", [])]
+        if isinstance(item, dict) and isinstance(item.get("path"), str)
+    ]
+    return {
+        "forbidden": forbidden_roots,
+        "read-only": read_only_roots,
+        "task-owned": writes,
+        "plan-owned": plan_writes,
+        "lead-owned": lead_owned_roots,
+    }
+
+
+def validate_task_write_scope(
+    state: dict[str, Any],
+    task: dict[str, Any],
+    result: dict[str, Any],
+    *,
+    changed_files: list[str] | None = None,
+    include_plan_scope: bool = False,
+    repository_root: Path | None = None,
+    protected_only: bool = False,
+    state_path: Path | None = None,
+    audit_identity: dict[str, Any] | None = None,
+    review_identity: dict[str, Any] | None = None,
+    verified_evidence: set[str] | None = None,
+    before_start: bool = False,
+) -> dict[str, Any]:
+    changed_files = result.get("changedFiles") if changed_files is None else changed_files
+    if not isinstance(changed_files, list) or not all(isinstance(path, str) for path in changed_files):
+        raise LifecycleError("task-result-invalid", "task result changedFiles must be a list of strings")
+    changed_files = observed_authority_paths(changed_files, operation_root=repository_root)
+    policy, writes, plan_writes = _write_grants(state, task, repository_root, include_plan_scope)
+    if not writes:
+        if changed_files and (state.get("manifestPath") or state.get("packetSet")):
+            raise LifecycleError(
+                "task-write-scope-missing",
+                "adopted task state has changed files but no write scope",
+                {"taskId": task.get("id"), "changedFiles": changed_files},
+            )
+        return {
+            "schemaVersion": "agent-task-ownership-receipt.v1",
+            "status": "SKIPPED_NO_WRITE_SCOPE",
+            "runId": state.get("runId"),
+            "packageId": state.get("packageId"),
+            "taskId": task.get("id"),
+            "attempt": task.get("attempt"),
+            "planDigest": state.get("planDigest"),
+            "sourceRevision": state.get("sourceRevision"),
+            "changedFileCount": len(changed_files),
+            "entries": [],
+            "blockers": [],
+        }
+    scopes = _ordered_scopes(policy, task, writes, plan_writes)
+    entries = [_path_ownership(path, scopes, repository_root) for path in changed_files]
+    if include_plan_scope and not protected_only and repository_root is not None:
+        classify_controller_files(
+            repository_root,
+            state,
+            task,
+            entries,
+            state_path=state_path,
+            audit_identity=audit_identity,
+            review_identity=review_identity,
+            verified_evidence=verified_evidence,
+        )
+    blocking_categories = {"forbidden", "read-only"} if protected_only else {"forbidden", "read-only", "unowned"}
+    blockers = [entry for entry in entries if entry["category"] in blocking_categories]
+    receipt = {
+        "schemaVersion": "agent-task-ownership-receipt.v1",
+        "status": "PASS" if not blockers else "FAIL",
+        "runId": state.get("runId"),
+        "packageId": state.get("packageId"),
+        "taskId": task.get("id"),
+        "attempt": task.get("attempt"),
+        "planDigest": state.get("planDigest"),
+        "sourceRevision": state.get("sourceRevision"),
+        "changedFileCount": len(entries),
+        "entries": entries,
+        "blockers": blockers,
+    }
+    if blockers:
+        message = "task result changed files are outside task write scope"
+        if before_start:
+            message = "protected changes already exist before task start"
+        raise LifecycleError("task-ownership-violation", message, {"ownership": receipt})
+    return receipt
+
+
+def check_protected_intake(root: Path, state: dict[str, Any], task: dict[str, Any], attempt: int) -> None:
+    """Refuse existing protected changes before charging a managed attempt."""
+    policy = state.get("writePolicy")
+    if not isinstance(policy, dict) or not task_result_freshness_required(state):
+        return
+    if not any(scope.get(key) for scope in (policy, task) for key in ("forbiddenWrites", "readOnly")):
+        return
+    paths = task_changed_paths(root, baseline=state["sourceRevision"])
+    validate_task_write_scope(
+        state,
+        {**task, "attempt": attempt},
+        {},
+        changed_files=paths,
+        include_plan_scope=True,
+        repository_root=root,
+        protected_only=True,
+        before_start=True,
+    )

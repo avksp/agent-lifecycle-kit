@@ -414,32 +414,46 @@ def _pre_action_invariants(
         blockers.append({"code": "plan-digest-mismatch"})
     if state.get("planRevision") != manifest.get("planRevision"):
         blockers.append({"code": "plan-revision-mismatch"})
-    state_revision = state.get("stateRevision")
-    if not isinstance(state_revision, int) or isinstance(state_revision, bool) or state_revision < 1:
-        blockers.append({"code": "state-revision-invalid"})
-    if expected_state_revision is not None and state_revision != expected_state_revision:
-        blockers.append({"code": "state-revision-mismatch"})
+    blockers.extend(_pre_action_state_blockers(state, expected_state_revision))
     if not isinstance(action_digest, str) or len(action_digest) != 64:
         blockers.append({"code": "action-digest-invalid"})
-    if next_action is None:
-        blockers.append({"code": "next-action-missing"})
-    else:
-        raw_projected = next_action.get("projectedAction")
-        projected: dict[str, Any] = raw_projected if isinstance(raw_projected, dict) else next_action
-        expected_types = action_types_for_operation(operation)
-        if projected.get("type") not in expected_types:
-            blockers.append({"code": "next-action-mismatch", "operation": operation, "actual": projected.get("type")})
-        if (
-            task_id is not None
-            and isinstance(projected.get("taskIds"), list)
-            and projected.get("taskIds")
-            and task_id not in projected["taskIds"]
-        ):
-            blockers.append({"code": "next-task-mismatch", "taskId": task_id})
+    blockers.extend(_projected_action_blockers(operation, next_action, task_id))
     normalized_paths = _normalize_paths(paths, blockers, "action-paths")
     if operation in {"file-edit", "shell-command"} and not normalized_paths:
         blockers.append({"code": "action-paths-missing"})
     blockers.extend(_ownership_blockers(ownership))
+    return blockers
+
+
+def _pre_action_state_blockers(state: dict[str, Any], expected_revision: int | None) -> list[dict[str, Any]]:
+    blockers: list[dict[str, Any]] = []
+    if state.get("phase") == "CANCELLED":
+        blockers.append({"code": "terminal-run"})
+    revision = state.get("stateRevision")
+    if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
+        blockers.append({"code": "state-revision-invalid"})
+    if expected_revision is not None and revision != expected_revision:
+        blockers.append({"code": "state-revision-mismatch"})
+    return blockers
+
+
+def _projected_action_blockers(
+    operation: str, next_action: dict[str, Any] | None, task_id: str | None
+) -> list[dict[str, Any]]:
+    if next_action is None:
+        return [{"code": "next-action-missing"}]
+    blockers: list[dict[str, Any]] = []
+    raw_projected = next_action.get("projectedAction")
+    projected: dict[str, Any] = raw_projected if isinstance(raw_projected, dict) else next_action
+    if projected.get("type") not in action_types_for_operation(operation):
+        blockers.append({"code": "next-action-mismatch", "operation": operation, "actual": projected.get("type")})
+    if (
+        task_id is not None
+        and isinstance(projected.get("taskIds"), list)
+        and projected.get("taskIds")
+        and task_id not in projected["taskIds"]
+    ):
+        blockers.append({"code": "next-task-mismatch", "taskId": task_id})
     return blockers
 
 

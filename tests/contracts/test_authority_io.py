@@ -597,6 +597,41 @@ class AuthorityWriteTests(unittest.TestCase):
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
 
+    def test_journal_append_checks_the_guarded_input_at_both_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "events.jsonl"
+            absent = authority_io.AuthorityAppendInput(None)
+            authority_io.require_authority_append_input(path, absent, root=root)
+            authority_io.append_authority_bytes(path, b"one\n", root=root, expected=absent)
+            with authority_io.open_authority_read(path, root=root) as handle:
+                present = authority_io.AuthorityAppendInput(os.fstat(handle.fileno()))
+            authority_io.require_authority_append_input(path, present, root=root)
+            authority_io.append_authority_bytes(path, b"two\n", root=root, expected=present)
+
+            for previous in (absent, present):
+                with self.assertRaises(LifecycleError) as preflight:
+                    authority_io.require_authority_append_input(path, previous, root=root)
+                self.assertEqual(preflight.exception.code, "authority-input-changed")
+                with self.assertRaises(LifecycleError) as append:
+                    authority_io.append_authority_bytes(path, b"three\n", root=root, expected=previous)
+                self.assertEqual(append.exception.code, "authority-input-changed")
+            self.assertEqual(path.read_bytes(), b"one\ntwo\n")
+
+    def test_journal_preflight_distinguishes_confirmed_absence_from_unavailable_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "new" / "events.jsonl"
+            absent = authority_io.AuthorityAppendInput(None)
+            authority_io.require_authority_append_input(path, absent, root=root)
+            with (
+                patch.object(authority_io, "hold_authority_parent", side_effect=FileNotFoundError),
+                self.assertRaises(LifecycleError) as raised,
+            ):
+                authority_io.require_authority_append_input(path, absent, root=root)
+            self.assertEqual(raised.exception.code, "authority-input-changed")
+            self.assertFalse(path.exists())
+
     def test_parent_symlink_never_redirects_create_replace_or_append(self) -> None:
         for operation in (
             authority_io.create_authority_bytes,

@@ -7,7 +7,12 @@ from pathlib import Path
 from typing import Any
 
 from agent_lifecycle.contracts import LifecycleError
-from agent_lifecycle.contracts.authority_io import append_authority_bytes, open_authority_read, resolve_authority_anchor
+from agent_lifecycle.contracts.authority_io import (
+    AuthorityAppendInput,
+    append_authority_bytes,
+    open_authority_read,
+    resolve_authority_anchor,
+)
 from agent_lifecycle.contracts.canonical import (
     MAX_JSON_INPUT_BYTES,
     DuplicateJsonMemberError,
@@ -27,7 +32,16 @@ def event_log_path(state_path: Path, state: dict[str, Any]) -> Path:
     return root / relative_name
 
 
-def read_events(path: Path) -> Iterator[dict[str, Any]]:
+def _validate_event_line(line: bytes, line_number: int, *, require_terminated: bool) -> None:
+    if len(line) > MAX_JSON_INPUT_BYTES:
+        raise LifecycleError("json-input-too-large", "JSON input exceeds the configured byte limit")
+    if require_terminated and not line.endswith(b"\n"):
+        raise LifecycleError(
+            "invalid-workflow-event-log", "Cannot append after an unterminated event", {"line": line_number}
+        )
+
+
+def read_events(path: Path, *, require_terminated: bool = False) -> Iterator[dict[str, Any]]:
     """Replay a stable journal; consume fully before acting on its records."""
 
     try:
@@ -37,8 +51,7 @@ def read_events(path: Path) -> Iterator[dict[str, Any]]:
             operations: set[str] = set()
             while line := handle.readline(MAX_JSON_INPUT_BYTES + 1):
                 line_number += 1
-                if len(line) > MAX_JSON_INPUT_BYTES:
-                    raise LifecycleError("json-input-too-large", "JSON input exceeds the configured byte limit")
+                _validate_event_line(line, line_number, require_terminated=require_terminated)
                 if not line.strip():
                     continue
                 try:
@@ -106,6 +119,7 @@ def append_event(
     event_type: str,
     payload: dict[str, Any],
     prepared_event: dict[str, Any] | None = None,
+    expected_journal: AuthorityAppendInput | None = None,
 ) -> dict[str, Any]:
     event = prepared_event or prepare_event(
         state=state, operation_id=operation_id, event_type=event_type, payload=payload
@@ -122,5 +136,5 @@ def append_event(
     data = prepare_json_object(event, label="prospective workflow event")
     path = event_log_path(state_path, state)
     root = resolve_authority_anchor(state_path, state.get("packageRoot", "."))
-    append_authority_bytes(path, data, root=root)
+    append_authority_bytes(path, data, root=root, expected=expected_journal)
     return event

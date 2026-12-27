@@ -22,39 +22,21 @@ from agent_lifecycle.quality.validation_ladder import require_release_full_valid
 from agent_lifecycle.workflow.artifacts import artifact_identity
 
 
-def validate_task_evidence_paths(
-    root: Path,
-    manifest: dict[str, Any],
-    state: dict[str, Any],
-    task: dict[str, Any],
-    result_identity: dict[str, Any],
-    snapshot: dict[str, Any] | None,
-    evidence_paths: list[str],
-) -> dict[str, Any]:
-    """Bind each typed receipt to a frozen descriptor and the current task subject."""
-    required = task.get("evidenceIds", [])
-    if not isinstance(required, list) or any(not isinstance(item, str) for item in required):
-        raise LifecycleError("evidence-contract-invalid", "task evidence IDs are invalid")
-    acceptance = manifest.get("acceptance")
-    entries = acceptance.get("evidence", []) if isinstance(acceptance, dict) else []
-    typed = isinstance(entries, list) and any(
+def has_typed_evidence(entries: Any) -> bool:
+    return isinstance(entries, list) and any(
         isinstance(item, dict) and isinstance(item.get("validation"), dict) for item in entries
     )
-    if not typed:
-        supplied = []
-        for path in evidence_paths:
-            rel = normalize_repo_path(path, label="evidence")
-            supplied.append(artifact_identity(root, rel, read_json_object(root / rel, label="evidence")))
-        return {
-            "requiredEvidenceIds": required,
-            "suppliedEvidence": supplied,
-            "missingEvidenceIds": required if required and not supplied else [],
-        }
+
+
+def _require_evidence_ids(manifest: dict[str, Any], task: dict[str, Any], required: list[str]) -> None:
     workstreams = manifest.get("workstreams")
     if isinstance(workstreams, list):
         owners = [item for item in workstreams if isinstance(item, dict) and item.get("id") == task.get("id")]
         if len(owners) != 1 or owners[0].get("evidenceIds") != required:
             raise LifecycleError("evidence-contract-invalid", "task evidence IDs differ from the frozen plan")
+
+
+def _typed_descriptors(entries: list[Any], required: list[str]) -> dict[str, dict[str, Any]]:
     descriptor_by_id: dict[str, dict[str, Any]] = {}
     for entry in entries:
         if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
@@ -65,6 +47,86 @@ def validate_task_evidence_paths(
         descriptor_by_id[evidence_id] = entry
     if len(set(required)) != len(required):
         raise LifecycleError("evidence-id-duplicate", "task evidence ID is duplicated")
+    return descriptor_by_id
+
+
+def has_task_log_paths(entries: Any, required: list[str]) -> bool:
+    """Only tasks declaring log paths opt into exact path coverage."""
+    return isinstance(entries, list) and any(
+        isinstance(item, dict) and item.get("id") in required and "artifactPath" in item for item in entries
+    )
+
+
+def _log_paths(entries: list[Any], required: list[str], attempt: Any) -> dict[str, str]:
+    paths: dict[str, str] = {}
+    if len(set(required)) != len(required):
+        raise LifecycleError("evidence-id-duplicate", "task evidence ID is duplicated")
+    for item in entries:
+        if not isinstance(item, dict) or item.get("id") not in required:
+            continue
+        key = item["id"]
+        path = item.get("artifactPath")
+        if not isinstance(path, str):
+            raise LifecycleError("evidence-contract-invalid", "required log has no artifactPath")
+        if "{attempt}" in path:
+            if type(attempt) is not int or attempt < 1:
+                raise LifecycleError("evidence-contract-invalid", "log requires a current attempt")
+            path = path.replace("{attempt}", str(attempt))
+        rel = normalize_repo_path(path, label="evidence log")
+        if key in paths.values() or rel in paths:
+            raise LifecycleError("evidence-id-duplicate", "required log ID or path is duplicated")
+        paths[rel] = key
+    if len(paths) != len(required):
+        raise LifecycleError("evidence-contract-invalid", "missing required log descriptor")
+    return paths
+
+
+def _validate_task_logs(
+    root: Path, task: dict[str, Any], required: list[str], entries: Any, evidence_paths: list[str]
+) -> dict[str, Any]:
+    expected = _log_paths(entries, required, task.get("attempt")) if has_task_log_paths(entries, required) else {}
+    seen: set[str] = set()
+    supplied = []
+    for path in evidence_paths:
+        rel = normalize_repo_path(path, label="evidence")
+        if expected and rel not in expected:
+            raise LifecycleError("evidence-contract-invalid", "log path is not required by this task attempt")
+        value = read_json_object(root / rel, label="evidence")
+        if expected:
+            key = expected[rel]
+            if key in seen:
+                raise LifecycleError("evidence-id-duplicate", "task log is duplicated")
+            if value.get("evidenceId", key) != key or value.get("taskId", task.get("id")) != task.get("id"):
+                raise LifecycleError("evidence-subject-mismatch", "log identity does not match task evidence")
+            if "attempt" in value and (type(value["attempt"]) is not int or value["attempt"] != task.get("attempt")):
+                raise LifecycleError("evidence-subject-mismatch", "log attempt differs from current attempt")
+            seen.add(key)
+        supplied.append(artifact_identity(root, rel, value))
+    missing = [key for key in required if key not in seen] if expected or not supplied else []
+    return {"requiredEvidenceIds": required, "suppliedEvidence": supplied, "missingEvidenceIds": missing}
+
+
+def validate_task_evidence_paths(
+    root: Path,
+    manifest: dict[str, Any],
+    state: dict[str, Any],
+    task: dict[str, Any],
+    result_identity: dict[str, Any],
+    snapshot: dict[str, Any] | None,
+    evidence_paths: list[str],
+) -> dict[str, Any]:
+    """Check log coverage and bind typed receipts to the current task subject."""
+    required = task.get("evidenceIds", [])
+    if not isinstance(required, list) or any(not isinstance(item, str) for item in required):
+        raise LifecycleError("evidence-contract-invalid", "task evidence IDs are invalid")
+    acceptance = manifest.get("acceptance")
+    entries = acceptance.get("evidence", []) if isinstance(acceptance, dict) else []
+    typed = has_typed_evidence(entries)
+    if typed or has_task_log_paths(entries, required):
+        _require_evidence_ids(manifest, task, required)
+    if not typed:
+        return _validate_task_logs(root, task, required, entries, evidence_paths)
+    descriptor_by_id = _typed_descriptors(entries, required)
     if snapshot is None or not isinstance(snapshot.get("snapshotHash"), str):
         raise LifecycleError("evidence-subject-mismatch", "current task snapshot is unavailable")
     seen: set[str] = set()

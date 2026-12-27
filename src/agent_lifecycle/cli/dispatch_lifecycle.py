@@ -11,6 +11,7 @@ from agent_lifecycle.cli.progress_hooks import (
     maybe_emit_workflow_progress_hook,
     validate_workflow_progress_hook_request,
 )
+from agent_lifecycle.cli.workflow_query_commands import dispatch_workflow_query
 from agent_lifecycle.compiler import build_phase_packet
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_json_object, write_json_create
 from agent_lifecycle.contracts.phase_packet_schemas import (
@@ -20,7 +21,6 @@ from agent_lifecycle.contracts.phase_packet_schemas import (
 )
 from agent_lifecycle.freeze import verify_plan_lock
 from agent_lifecycle.quality import build_validation_selection
-from agent_lifecycle.reporting.change_summary import build_digest_display_view
 from agent_lifecycle.workflow import (
     accept_task,
     adopt_plan,
@@ -29,13 +29,13 @@ from agent_lifecycle.workflow import (
     apply_task_review_outcome,
     authorize_execution,
     block_run,
+    cancel_run,
     commit_task_result,
     continue_workflow,
     continue_workflow_batch,
     finalize_run,
     initialize_workflow_state,
     migrate_workflow_state,
-    next_action,
     pause_for_budget_decision,
     pause_for_external_action,
     renew_execution_authorization,
@@ -45,7 +45,6 @@ from agent_lifecycle.workflow import (
     run_workflow_step,
     start_execution,
     start_task,
-    status,
     validate_budget_exceeded_policy,
 )
 from agent_lifecycle.workflow.artifacts import build_current_task_change_set, package_root
@@ -53,6 +52,7 @@ from agent_lifecycle.workflow.closing_window import operator_claim_refusal
 from agent_lifecycle.workflow.initialization import initialize_compiled_workflow, project_workflow_initialization
 from agent_lifecycle.workflow.state import load_state
 from agent_lifecycle.workflow.storage import task_evidence
+from agent_lifecycle.workflow.task_transitions import register_retained_result
 
 
 def dispatch_lifecycle(args: argparse.Namespace) -> dict[str, Any]:
@@ -62,14 +62,6 @@ def dispatch_lifecycle(args: argparse.Namespace) -> dict[str, Any]:
     if args.command == "audit":
         return dispatch_audit(args)
     raise LifecycleError("command-not-implemented", "lifecycle command is not implemented")
-
-
-def _dispatch_workflow_query(args: argparse.Namespace, state_path: Path) -> dict[str, Any]:
-    if args.workflow_command == "next":
-        return next_action(status(state_path, full=True)["state"])
-    payload = status(state_path, full=args.full)
-    prefix = getattr(args, "digest_prefix_length", None)
-    return build_digest_display_view(payload, minimum_length=prefix) if prefix is not None else payload
 
 
 def _dispatch_execution_grant(args: argparse.Namespace, state_path: Path) -> dict[str, Any]:
@@ -154,9 +146,9 @@ def _dispatch_workflow(args: argparse.Namespace) -> dict[str, Any]:
         return validate_budget_exceeded_policy(read_json_object(Path(args.policy), label="budget policy"))
     if args.workflow_command in {"init", "state-migrate", "migrate-runner-artifact"}:
         return _dispatch_workflow_initialization(args)
-    state_path = Path(args.state)
     if args.workflow_command in {"status", "next"}:
-        return _dispatch_workflow_query(args, state_path)
+        return dispatch_workflow_query(args)
+    state_path = Path(args.state)
     if args.workflow_command == "validation-select":
         return _dispatch_validation_select(args, state_path)
     if args.workflow_command == "run":
@@ -294,6 +286,14 @@ def _dispatch_source_usage_prepare(args: argparse.Namespace) -> dict[str, Any]:
 def _dispatch_workflow_task(args: argparse.Namespace, state_path: Path) -> dict[str, Any]:
     if args.workflow_command == "task-snapshot":
         return _dispatch_task_snapshot(args, state_path)
+    if args.workflow_command == "cancel":
+        return cancel_run(
+            state_path,
+            operation_id=args.operation_id,
+            expected_revision=args.expected_revision,
+            reason=args.reason,
+            signature_path=args.operator_signature,
+        )
     if args.workflow_command == "block":
         return block_run(
             state_path,
@@ -322,10 +322,8 @@ def _dispatch_workflow_task(args: argparse.Namespace, state_path: Path) -> dict[
             strategy_inputs=_strategy_inputs(args),
             reason=args.reason,
         )
-    if args.workflow_command == "task-result":
-        validate_workflow_progress_hook_request(args, command="workflow task-result")
-        payload = commit_task_result(
-            state_path,
+    if args.workflow_command in {"task-result", "task-result-register"}:
+        result_inputs = dict(
             task_id=args.task,
             operation_id=args.operation_id,
             expected_revision=args.expected_revision,
@@ -335,6 +333,12 @@ def _dispatch_workflow_task(args: argparse.Namespace, state_path: Path) -> dict[
             budget_targets_path=args.budget_targets,
             reason=args.reason,
         )
+        if args.workflow_command == "task-result-register":
+            return register_retained_result(
+                state_path, registration_receipt_path=args.registration_receipt, **result_inputs
+            )
+        validate_workflow_progress_hook_request(args, command="workflow task-result")
+        payload = commit_task_result(state_path, **result_inputs)
         maybe_emit_workflow_progress_hook(args, command="workflow task-result", state_path=state_path)
         return payload
     if args.workflow_command == "budget-decision":

@@ -824,16 +824,16 @@ def _latest_status(attempt_root: Path) -> dict[str, Any]:
 
 
 def _load_private_json(path: Path, label: str) -> dict[str, Any]:
-    last_error: LifecycleError | None = None
-    for _ in range(5):
+    remaining_attempts = 5
+    while True:
         try:
             require_private_json(path)
             return read_json_object(path, label=label)
-        except LifecycleError as exc:
-            last_error = exc
+        except LifecycleError:
+            remaining_attempts -= 1
             time.sleep(0.01)
-    assert last_error is not None
-    raise last_error
+            if remaining_attempts == 0:
+                raise
 
 
 def _monitor_cancel(

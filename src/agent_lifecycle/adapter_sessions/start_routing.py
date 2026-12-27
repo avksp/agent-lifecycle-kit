@@ -193,11 +193,11 @@ def _load_managed_attempt_strategy(
         "current frozen plan differs",
     )
     adopted = task.get("attemptExecutionStrategy")
-    _require_managed_projection(isinstance(adopted, dict), "running task lacks adopted strategy")
-    assert isinstance(adopted, dict)
+    if not isinstance(adopted, dict):
+        raise LifecycleError("strategy-active-attempt-mismatch", "running task lacks adopted strategy")
     strategy_path = adopted.get("path")
-    _require_managed_projection(isinstance(strategy_path, str), "adopted strategy path missing")
-    assert isinstance(strategy_path, str)
+    if not isinstance(strategy_path, str):
+        raise LifecycleError("strategy-active-attempt-mismatch", "adopted strategy path missing")
     relative = normalize_repo_path(strategy_path, label="adopted strategy")
     strategy = read_json_object(root / relative, label="adopted current strategy")
     validation = validate_execution_strategy(strategy)
@@ -354,25 +354,34 @@ def prepare_stage_start(
         )
     updated = _stage_start_model_inputs(arguments, selected, root)
     if mode == "implement":
-        required = (
-            "state_path",
-            "task_file",
-            "lock_path",
-            "task_id",
-            "operation_id",
-            "expected_revision",
-            "source_revision",
-        )
-        if any(updated.get(key) is None for key in required):
-            raise LifecycleError(
-                "stage-binding-native-input-required",
-                "managed stage selection requires all existing frozen task bindings",
-            )
-        assert state is not None
-        selected_task = find_task(state, updated["task_id"])
-        if selected_task.get("status") not in {"RUNNING", "VALIDATING", "VERIFYING"}:
-            selected["preparationReceipt"] = _prepare_stage_strategy(updated, selected, profile_path, root)
+        _prepare_managed_implement_selection(updated, selected, state, profile_path, root)
     return updated, selected
+
+
+def _prepare_managed_implement_selection(
+    updated: dict[str, Any],
+    selected: dict[str, Any],
+    state: dict[str, Any] | None,
+    profile_path: Path,
+    root: Path,
+) -> None:
+    required = (
+        "state_path",
+        "task_file",
+        "lock_path",
+        "task_id",
+        "operation_id",
+        "expected_revision",
+        "source_revision",
+    )
+    if state is None or any(updated.get(key) is None for key in required):
+        raise LifecycleError(
+            "stage-binding-native-input-required",
+            "managed stage selection requires all existing frozen task bindings",
+        )
+    selected_task = find_task(state, updated["task_id"])
+    if selected_task.get("status") not in {"RUNNING", "VALIDATING", "VERIFYING"}:
+        selected["preparationReceipt"] = _prepare_stage_strategy(updated, selected, profile_path, root)
 
 
 def _probe_preparation(

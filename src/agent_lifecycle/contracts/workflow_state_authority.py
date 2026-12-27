@@ -25,7 +25,11 @@ from agent_lifecycle.contracts.workflow_storage import (
     validate_archived_storage,
     validate_storage,
 )
-from agent_lifecycle.contracts.workflow_storage_context import StorageOperation, choose_operation
+from agent_lifecycle.contracts.workflow_storage_context import (
+    StorageOperation,
+    choose_operation,
+    require_storage_operation,
+)
 from agent_lifecycle.contracts.workflow_storage_io import check_deadline
 from agent_lifecycle.contracts.workflow_storage_schemas import IO_DEADLINE_SECONDS, uses_reference_storage
 
@@ -162,7 +166,7 @@ def read_workflow_authority_with_bytes(
         selected, _ = choose_operation(root or operation.root, operation)
         return _read_authority_state(path, root or selected.root, selected)
     with workflow_authority_operation(path) as operation:
-        assert operation is not None
+        operation = require_storage_operation(operation)
         return _read_authority_state(path, root or operation.root, operation)
 
 

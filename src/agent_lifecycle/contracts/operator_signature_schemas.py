@@ -19,7 +19,7 @@ PAYLOAD = "agent-operator-decision.v1"
 ENVELOPE = "agent-operator-signature.v1"
 VALIDATION = "agent-operator-signature-validation.v1"
 WORKFLOW_STATE_V7 = "agent-workflow-state.v7"
-KINDS = frozenset({"freeze", "authorize", "accept"})
+KINDS = frozenset({"freeze", "authorize", "accept", "cancel"})
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _FINGERPRINT = re.compile(r"ed25519:[0-9a-f]{64}\Z")
 

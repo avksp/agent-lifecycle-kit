@@ -9,12 +9,6 @@ from pathlib import Path
 from typing import Any
 
 from agent_lifecycle.contracts import LifecycleError
-from agent_lifecycle.reporting.progress_hooks import (
-    HOOK_COMMANDS,
-    PROGRESS_HOOK_ENV,
-    build_progress_hook_receipt,
-    write_progress_hook_receipt,
-)
 
 PROGRESS_HOOK_MODES = ("off", "stderr", "receipt")
 PROGRESS_HOOK_SUPPORT_LEVELS = ("AUTO", "WATCH", "MANUAL", "UNSUPPORTED")
@@ -38,6 +32,8 @@ def validate_workflow_progress_hook_request(args: argparse.Namespace, *, command
     mode = _resolve_hook_mode(args)
     if mode == "off":
         return
+    from agent_lifecycle.reporting.progress_hooks import HOOK_COMMANDS
+
     if command not in HOOK_COMMANDS:
         raise LifecycleError(
             "progress-hook-command-unsupported",
@@ -61,6 +57,12 @@ def maybe_emit_workflow_progress_hook(
     mode = _resolve_hook_mode(args)
     if mode == "off":
         return None
+    from agent_lifecycle.reporting.progress_hooks import (
+        HOOK_COMMANDS,
+        build_progress_hook_receipt,
+        write_progress_hook_receipt,
+    )
+
     proof = _managed_workflow_proof(args, command)
     receipt = build_progress_hook_receipt(
         adapter_id=args.progress_adapter,
@@ -84,6 +86,8 @@ def _resolve_hook_mode(args: argparse.Namespace) -> str:
     flag_value = getattr(args, "progress_hook", None)
     if flag_value:
         return flag_value
+    from agent_lifecycle.reporting.progress_hooks import PROGRESS_HOOK_ENV
+
     env_value = os.environ.get(PROGRESS_HOOK_ENV, "").strip().lower()
     if not env_value:
         return "off"

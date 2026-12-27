@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_lifecycle.contracts import LifecycleError, workflow_storage_io
+from agent_lifecycle.contracts import LifecycleError, workflow_state_authority, workflow_storage_io
 from agent_lifecycle.contracts.canonical import canonical_bytes
 from agent_lifecycle.contracts.workflow_storage import iter_historical_snapshots, task_evidence
 from agent_lifecycle.contracts.workflow_storage_context import StorageOperation
@@ -48,6 +49,20 @@ class WorkflowStorageIntegrationTests(unittest.TestCase):
             "entries": [{"new": True}],
         }
         return state
+
+    def test_missing_authority_context_refuses_before_reading_state(self):
+        before = self.path.read_bytes()
+        with (
+            patch.object(workflow_state_authority, "workflow_authority_operation", return_value=nullcontext(None)),
+            patch.object(workflow_state_authority, "_read_authority_state") as read,
+            self.assertRaises(LifecycleError) as refusal,
+        ):
+            load_state(self.path)
+
+        self.assertEqual(refusal.exception.code, "workflow-storage-context-required")
+        self.assertIn("nextAction", refusal.exception.details)
+        read.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), before)
 
     def test_outer_native_context_and_callbacks_share_cache_start_and_deadline(self):
         with (

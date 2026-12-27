@@ -1,0 +1,89 @@
+"""Bind observed workflow records to the selected state and its operation journal."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+from typing import Any
+
+from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest
+from agent_lifecycle.contracts.authority_io import authority_location, read_authority_bytes
+from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES, load_json_object
+from agent_lifecycle.contracts.workflow_state_authority import validate_workflow_authority
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V4, WORKFLOW_STATE_V5
+from agent_lifecycle.contracts.workflow_storage_schemas import uses_reference_storage
+from agent_lifecycle.workflow._review_journal import hold_review_journal
+from agent_lifecycle.workflow.events import event_log_path
+
+
+def storage_migration_receipt(source: dict[str, Any], raw: bytes, state_name: str, operation_id: str) -> dict[str, Any]:
+    raw_sha = hashlib.sha256(raw).hexdigest()
+    body = {
+        "schemaVersion": "agent-workflow-storage-migration-receipt.v1",
+        "status": "PASS",
+        "runId": source["runId"],
+        "packageId": source["packageId"],
+        "fromSchemaVersion": WORKFLOW_STATE_V4,
+        "toSchemaVersion": WORKFLOW_STATE_V5,
+        "sourceStateSha256": raw_sha,
+        "sourceStateBytes": len(raw),
+        "sourceStateRevision": source["stateRevision"],
+        "targetStateRevision": source["stateRevision"] + 1,
+        "operationId": operation_id,
+        "storageRoot": state_name + ".storage",
+        "backupPath": state_name + ".v4-backup-" + raw_sha + ".json",
+    }
+    return {**body, "receiptDigest": canonical_digest(body)}
+
+
+def _verify_backup(
+    root: Path, state_name: str, state: dict[str, Any], events: dict[str, dict[str, Any]], receipt: dict[str, Any]
+) -> None:
+    operation = receipt.get("operationId")
+    event = events.get(operation) if isinstance(operation, str) else None
+    if not uses_reference_storage(state) or not event or event.get("eventType") != "workflow-state-migrated":
+        raise LifecycleError("runtime-binding-mismatch", "Storage migration operation is missing")
+    digest = receipt.get("sourceStateSha256")
+    if not isinstance(digest, str) or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+        raise LifecycleError("runtime-binding-mismatch", "Invalid migration source digest")
+    path = f"{state_name}.v4-backup-{digest}.json"
+    if receipt.get("backupPath") != path:
+        raise LifecycleError("runtime-binding-mismatch", "Unexpected storage backup path")
+    try:
+        raw = read_authority_bytes(root / path, root=root, max_bytes=MAX_JSON_INPUT_BYTES)
+    except OSError as exc:
+        raise LifecycleError("runtime-binding-mismatch", "Storage backup is unavailable") from exc
+    source = load_json_object(raw, label="migration source")
+    if source.get("schemaVersion") != WORKFLOW_STATE_V4:
+        raise LifecycleError("runtime-binding-mismatch", "Storage migration source must be v4")
+    validate_workflow_authority(source)
+    expected = storage_migration_receipt(source, raw, state_name, event["operationId"])
+    if (
+        canonical_bytes(expected) != canonical_bytes(receipt)
+        or canonical_bytes(event["payload"].get("migrationReceipt")) != canonical_bytes(receipt)
+        or event["stateRevision"] != expected["targetStateRevision"]
+        or state["storage"]["root"] != expected["storageRoot"]
+        or state["runId"] != source["runId"]
+        or state["packageId"] != source["packageId"]
+    ):
+        raise LifecycleError("runtime-binding-mismatch", "Storage backup differs from its migration")
+
+
+def verified_authority_paths(root: Path, state_path: Path, state: dict[str, Any], candidates: set[str]) -> set[str]:
+    _, name = authority_location(state_path, root=root)
+    journal = event_log_path(state_path, state)
+    _, journal_name = authority_location(journal, root=root)
+    paths = {name, journal_name} & candidates
+    receipt = state.get("storageMigration")
+    backup = receipt.get("backupPath") if isinstance(receipt, dict) else None
+    check_backup = isinstance(backup, str) and backup in candidates
+    if not paths and not check_backup:
+        return set()
+    raw = read_authority_bytes(state_path, root=root, max_bytes=MAX_JSON_INPUT_BYTES)
+    if raw != canonical_bytes(state) + b"\n":
+        raise LifecycleError("runtime-binding-mismatch", "Selected workflow state changed")
+    with hold_review_journal(root, journal, state) as (events, _):
+        if isinstance(receipt, dict) and isinstance(backup, str) and check_backup:
+            _verify_backup(root, name, state, events, receipt)
+            paths.add(backup)
+    return paths

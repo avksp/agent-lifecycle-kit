@@ -448,6 +448,58 @@ class StageBindingAdoptionTests(unittest.TestCase):
             self.assertEqual(inspect.call_count, 2)
             self.assertEqual(len(selected["alternatives"]), 1)
 
+    def test_only_legacy_first_plan_allows_absent_usage(self) -> None:
+        state = {"schemaVersion": "agent-workflow-state.v3", "budgets": {"maxToolCallsPerTask": 1}}
+        stage_launch._require_tool_capacity(state, {})
+        for changes in (
+            {"priorSnapshots": [{}]},
+            {"schemaVersion": "agent-workflow-state.v4"},
+            {"schemaVersion": "agent-workflow-state.v5"},
+            {"budgets": None},
+            {"budgets": {}},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(LifecycleError) as caught:
+                stage_launch._require_tool_capacity({**state, **changes}, {})
+            self.assertEqual(caught.exception.code, "stage-binding-admission-unavailable")
+
+    def test_stage_sink_distinguishes_unknown_tool_usage_from_exhaustion(self) -> None:
+        from types import SimpleNamespace
+
+        from tests.accounting.test_generic_source_usage import GenericFixture
+
+        with tempfile.TemporaryDirectory() as directory:
+            f = GenericFixture(Path(directory).resolve())
+            f.start()
+            state = json.loads(f.state_path.read_bytes())
+            selected = select(f.root, f.profile, state=state, task_id="WS-01")
+            sealed = stage_launch.seal_stage_launch(
+                selected, state_path=f.state_path, task_id="WS-01", source_revision="source"
+            )
+            context = SimpleNamespace(root=f.root)
+            limit = state["budgets"]["maxToolCallsPerTask"]
+            unknown = "stage-binding-admission-unavailable"
+            with patch.object(stage_launch, "capture_git_worktree_identity", return_value={"head": "source"}):
+                stage_launch.verify_stage_sink(context, sealed)
+                for totals, expected in (
+                    (None, unknown),
+                    ({}, unknown),
+                    ({"toolCalls": None}, unknown),
+                    ({"toolCalls": False}, unknown),
+                    ({"toolCalls": -1}, unknown),
+                    ({"toolCalls": limit}, "stage-binding-admission-exhausted"),
+                ):
+                    with self.subTest(totals=totals):
+                        state["tasks"][0]["usageTotals"] = totals
+                        f.state_path.write_text(json.dumps(state), encoding="utf-8")
+                        before = f.state_path.read_bytes()
+                        with self.assertRaises(LifecycleError) as caught:
+                            stage_launch.verify_stage_sink(context, sealed)
+                        self.assertEqual(caught.exception.code, expected)
+                        self.assertEqual(f.state_path.read_bytes(), before)
+                state["tasks"][0]["usageTotals"] = {"toolCalls": limit - 1}
+                f.state_path.write_text(json.dumps(state), encoding="utf-8")
+                stage_launch.verify_stage_sink(context, sealed)
+
     def test_adopted_managed_projection_refuses_identity_drift_without_new_attempt(self) -> None:
         """Current adoption is consumed read-only, including native v3 metadata."""
         from agent_lifecycle.adapter_sessions.start_routing import resolve_managed_execution_strategy

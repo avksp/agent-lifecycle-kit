@@ -14,7 +14,7 @@ from unittest.mock import patch
 from agent_lifecycle.contracts import LifecycleError
 from agent_lifecycle.contracts.canonical import DuplicateJsonMemberError
 from agent_lifecycle.workflow import events
-from agent_lifecycle.workflow.operation_kernel import _last_event
+from agent_lifecycle.workflow.operation_kernel import _scan_journal
 
 
 def _line(index: int) -> bytes:
@@ -60,12 +60,13 @@ class EventLogScalingTests(unittest.TestCase):
                 started = time.perf_counter()
                 try:
                     with patch.object(events, "open_authority_read", counted):
-                        last = _last_event(path)
+                        last, recorded = _scan_journal(path, "op-1")
                     wall = time.perf_counter() - started
                     peak = tracemalloc.get_traced_memory()[1]
                 finally:
                     tracemalloc.stop()
                 self.assertEqual(total, path.stat().st_size)
+                self.assertTrue(recorded)
                 self.assertEqual(last["operationId"], f"op-{size}")
                 self.assertEqual(last["stateRevision"], size)
                 measurements.append(
@@ -79,7 +80,7 @@ class EventLogScalingTests(unittest.TestCase):
                 )
         print("EVENT_REPLAY_MEASUREMENTS=" + json.dumps(measurements, sort_keys=True))
 
-    def test_early_middle_and_tail_corruption_cannot_authorize_last_event(self) -> None:
+    def test_early_middle_and_tail_corruption_cannot_authorize_journal(self) -> None:
         for index in (0, 499, 999):
             for bad in (b"{broken\n", b'{"stateRevision":4,"stateRevision":5}\n', _line(1), _line(2000)):
                 # A high revision at the last line is valid. Use a regression
@@ -93,7 +94,7 @@ class EventLogScalingTests(unittest.TestCase):
                     lines[index] = replacement
                     path.write_bytes(b"".join(lines))
                     with self.assertRaises((LifecycleError, DuplicateJsonMemberError)):
-                        _last_event(path)
+                        _scan_journal(path, "op-1")
 
 
 if __name__ == "__main__":

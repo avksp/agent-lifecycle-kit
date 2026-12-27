@@ -1,7 +1,7 @@
 # Operator signatures
 
 ALK can check public detached Ed25519 signatures before a plan freeze,
-execution authorization, or final run acceptance. The feature is off by
+execution authorization, workflow cancellation, or final run acceptance. The feature is off by
 default. It adds a check to existing gates. It does not replace plan review,
 execution permission, task acceptance, final audit, or release verification.
 
@@ -52,11 +52,14 @@ gates remain required; a JSON-schema PASS grants no authority.
 ## Prepare and sign a decision
 
 The public CLI family is `operator-signature`, with `request` and `verify`
-actions. Select `--kind freeze`, `authorize`, or `accept`.
+actions. Select `--kind freeze`, `authorize`, `accept`, or `cancel`.
 
-For freeze, supply `--manifest`. For authorize or accept, supply `--state`,
-`--subject`, and the exact future `--operation-id`. The subject is the actual
-authorization or renewal receipt, or the complete independent final audit.
+For freeze, supply `--manifest`. For the other decisions, supply `--state`,
+`--subject`, and the exact future `--operation-id`. For `authorize`, use the authorization
+or renewal receipt. For `accept`, use the complete independent final audit.
+For `cancel`, the subject is a JSON object with `schemaVersion` set to
+`agent-workflow-cancellation.v1`, `stateDigest` taken from
+`identity.canonicalJson.sha256` in `workflow status`, and the exact `reason`.
 For freeze, paths resolve from the working directory. For state decisions,
 `--state` resolves from the working directory; `--subject`, `--signature` and
 `--out` resolve from the state's declared package root.
@@ -101,7 +104,10 @@ prepared manifest. A subsequent manifest edit requires a new reviewed decision.
 
 For authorization or renewal, append `.operator-signature.json` to the exact
 receipt path. For final acceptance, append the same suffix to the final-audit
-path. These are public, bounded regular repository files; symlinks and malformed
+path. For cancellation, pass the envelope to `workflow cancel --operator-signature`
+using a path relative to the package root. Use the same `--operation-id` and
+`--reason`, and supply the state revision from `workflow status` as `--expected-revision`.
+These are public, bounded regular repository files; symlinks and malformed
 or oversized input are refused. The envelope limit is 1 MiB.
 
 Use `verify` with the same authoritative inputs and `--signature`. Optional

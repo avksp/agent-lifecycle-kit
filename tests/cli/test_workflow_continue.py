@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ from contextlib import ExitStack, chdir
 from pathlib import Path
 from unittest import mock
 
+from agent_lifecycle.contracts.workflow_storage_context import StorageOperation
 from tests.workflow.test_continuation_batch import _write_batch_bundle
 from tests.workflow.test_transaction_projection import _bundle as _initialization_bundle
 from tests.workflow.test_transaction_projection import _inventory
@@ -210,6 +212,81 @@ class WorkflowContinueCliTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertEqual(payload["code"], "execution-target-output-conflict")
             self.assertEqual(before, _inventory(root))
+
+    def test_composed_initialization_cli_deadline_reports_retained_packets(self) -> None:
+        def expire_before_state_write(*_args: object) -> None:
+            operation = StorageOperation.current()
+            assert operation is not None
+            operation._deadline = operation.started
+            operation.check()
+
+        with tempfile.TemporaryDirectory() as tmp, chdir(Path(tmp).resolve()):
+            root = Path.cwd()
+            manifest = _initialization_bundle(root)
+            args = [
+                "workflow",
+                "init",
+                "--state",
+                "runtime/run.state.json",
+                "--manifest",
+                str(manifest),
+                "--run-id",
+                "unit-run",
+                "--package-id",
+                "canonical-fixture",
+            ]
+            code, projected = _run_cli(args)
+            self.assertEqual(code, 0, projected)
+            self.assertTrue(all(output["disposition"] == "ABSENT" for output in projected["outputs"]))
+            for attempt in ("fresh", "exact-existing"):
+                with self.subTest(attempt=attempt):
+                    with mock.patch(
+                        "agent_lifecycle.workflow.initialization.create_private_json",
+                        side_effect=expire_before_state_write,
+                    ) as write_state:
+                        code, error = _run_cli(
+                            [
+                                *args,
+                                "--apply",
+                                "--projected-target-digest",
+                                projected["bindingDigest"],
+                                "--operation-id",
+                                f"cli-deadline-{attempt}",
+                            ]
+                        )
+                    write_state.assert_called_once()
+                    self.assertEqual(code, 2, error)
+                    self.assertEqual(error["code"], "workflow-storage-deadline-exceeded")
+                    self.assertEqual(error["message"], "Storage cooperative I/O deadline exceeded")
+                    self.assertGreaterEqual(error["details"]["elapsedSeconds"], 0)
+                    self.assertFalse((root / "runtime/run.state.json").exists())
+                    self.assertFalse((root / "events.jsonl").exists())
+                    self.assertNotIn("executionAuthorized", error)
+
+                    code, recovered = _run_cli(args)
+                    self.assertEqual(code, 0, recovered)
+                    projected = recovered
+                    self.assertFalse(recovered["authorityClaimed"])
+                    outputs = {output["path"]: output for output in recovered["outputs"]}
+                    self.assertEqual(outputs["runtime/run.state.json"]["disposition"], "ABSENT")
+                    self.assertEqual(outputs["events.jsonl"]["disposition"], "ABSENT")
+                    packets = error["details"]["publications"]
+                    self.assertEqual(
+                        [packet["path"] for packet in packets],
+                        [
+                            "work/output/workflow/task-packets/WS-01.task-packet.json",
+                            "work/output/workflow/task-packets/index.json",
+                        ],
+                    )
+                    for packet in packets:
+                        output = outputs[packet["path"]]
+                        data = (root / packet["path"]).read_bytes()
+                        self.assertEqual(packet["outcome"], "COMPILER_RETAINED")
+                        self.assertEqual(output["disposition"], "EXACT_MATCH")
+                        self.assertEqual(packet["bytes"], len(data))
+                        self.assertEqual(packet["bytes"], output["expectedBytes"])
+                        self.assertEqual(packet["sha256"], hashlib.sha256(data).hexdigest())
+                        self.assertEqual(packet["sha256"], output["observedSha256"])
 
     def test_new_apply_options_cannot_silently_change_legacy_init(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

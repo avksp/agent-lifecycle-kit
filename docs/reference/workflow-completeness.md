@@ -102,6 +102,14 @@ usage may increase but cannot decrease or lose its history. Recovery keeps the
 same attempt and does not invent a review artifact or erase a semantic finding.
 `review-interruption-*` and `review-recovery-*` errors explain refusal.
 
+After a technical review interruption, check `status` in the
+`workflow continue` response. Exit code 0 with `BLOCKED` means the
+command successfully reported a pause. `reviewRecoveryEligible=true`
+only describes local eligibility to resolve the blocker. Keep the run
+paused until the external request outcome and cost are reconciled.
+A task showing zero `reportedTokens` does not establish that the external
+review cost was zero. Sending another request requires separate approval.
+
 This route does not schedule a provider request, grant another attempt, enlarge
 a budget, reset a deadline or implement provider retry policy. Existing external
 action receipts remain the route for separately required external actions.

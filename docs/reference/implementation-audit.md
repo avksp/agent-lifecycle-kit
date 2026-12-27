@@ -117,6 +117,32 @@ mutation. It consumes the current task result, independent review and, when
 required, implementation audit, then applies `ACCEPTED`, `REWORK`,
 `CONTRACT_CHANGE` or `BLOCKED` without rewriting sibling task state.
 
+### Evidence files and write scope
+
+A valid independent review requesting `REWORK` still identifies its review file.
+ALK checks ownership before applying the review decision. A real scope violation
+can still produce `CONTRACT_CHANGE`. The blocker lists up to 20 offending paths
+and their categories in `context.violations`. The full list is available in
+`ownership.report.entries`.
+
+For untyped logs, once a required ID has an explicit `artifactPath`, declare
+a distinct path for every required ID in the task. ALK lists missing IDs and
+rejects duplicate or unrelated paths. In a log path, `{attempt}` expands to the
+current attempt number. The resolved path must still be in scope. If a log
+contains `evidenceId`, `taskId` or `attempt`, each value must match. Older tasks
+without any declared log paths retain the presence check only.
+
+For an untyped log produced by the worker, declare its exact repository-relative
+path in both `acceptance.evidence[].artifactPath` and that workstream's `writes`
+before freeze. Create the log before capturing the task result snapshot, then
+pass the same file to the audit with `--evidence`. Its bytes are part of the
+worker's change set. A late write makes the snapshot stale. Use a new approved
+plan revision if the existing scope omits that output. Keep previous files intact.
+
+Keep controller records outside worker write scope. For typed receipts that
+reference a committed result, use the frozen validation descriptor and the
+registered path. ALK checks the subject and revalidates the receipt at acceptance.
+
 ## Workflow gates
 
 Plans or tasks can declare implementation audit as mandatory with

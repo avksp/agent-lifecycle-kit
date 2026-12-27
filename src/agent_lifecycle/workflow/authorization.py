@@ -2,23 +2,43 @@
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from agent_lifecycle.contracts import LifecycleError, read_json_object
-from agent_lifecycle.contracts.operator_signature import operator_observed_at, verify_operator_subject
-from agent_lifecycle.contracts.paths import normalize_repo_path
+from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_json_object
+from agent_lifecycle.contracts.canonical import load_json_object
+from agent_lifecycle.contracts.operator_signature import (
+    MAX_SIGNATURE_BYTES,
+    expected_operator_decision,
+    operator_observed_at,
+    verify_operator_envelope,
+    verify_operator_subject,
+)
+from agent_lifecycle.contracts.operator_signature_schemas import operator_interval, validate_operator_envelope
+from agent_lifecycle.contracts.paths import normalize_repo_path, read_stable_repository_file
 from agent_lifecycle.contracts.workflow_authorization_schemas import (
+    WORKFLOW_AUTHORIZATION_RECEIPT,
+    WORKFLOW_AUTHORIZATION_RENEWAL_RECEIPT,
+    WORKFLOW_RETAINED_RESULT_AUTHORIZATION,
     authorization_renewal_bindings,
+    require_consumed_execution_grant,
+    require_open_retained_result_deadlines,
+    require_retained_result_authorization_window,
+    validate_retained_result_authorization,
     validate_workflow_authorization_receipt,
     validate_workflow_authorization_renewal_receipt,
 )
-from agent_lifecycle.workflow.artifacts import artifact_identity, package_root
+from agent_lifecycle.workflow.artifacts import artifact_identity, package_root, require_artifact_identity
 from agent_lifecycle.workflow.events import event_log_path, read_events
 from agent_lifecycle.workflow.operation_kernel import commit_state, load_for_update
 from agent_lifecycle.workflow.query import status
-from agent_lifecycle.workflow.state import now_iso
+from agent_lifecycle.workflow.state import load_state, now_iso
 from agent_lifecycle.workflow.transactions import workflow_transaction
+
+_RETAINED_RESULT_ERROR = "invalid-retained-result-authorization"
 
 
 @workflow_transaction
@@ -49,6 +69,9 @@ def authorize_execution(
     receipt_rel = normalize_repo_path(receipt_path, label="authorization receipt")
     receipt = read_json_object(root / receipt_rel, label="authorization receipt")
     validation = validate_workflow_authorization_receipt(receipt, state=state)
+    used_ids, _ = _authorization_history(state_path, state)
+    if validation["authorizationId"] in used_ids:
+        raise LifecycleError("authorization-receipt-replayed", "Authorization identity was already consumed")
     operator_signature = verify_operator_subject(
         state,
         "authorize",
@@ -77,6 +100,7 @@ def authorize_execution(
         operation_id=operation_id,
         event_type="execution-authorized",
         payload={
+            "authorizationId": validation["authorizationId"],
             "authorizationReceipt": identity,
             **({"operatorSignature": operator_signature} if operator_signature is not None else {}),
             "reason": reason,
@@ -102,27 +126,13 @@ def renew_execution_authorization(
     if state.get("sourceRevision") != source_revision:
         raise LifecycleError("source-revision-mismatch", "source revision mismatch")
     root = package_root(state_path, state)
-    authorization = state.get("authorization")
-    if not isinstance(authorization, dict):
-        raise LifecycleError("invalid-authorization-renewal", "Renewal requires a consumed grant")
-    previous_identity = authorization.get("authorizationReceipt")
-    if not isinstance(previous_identity, dict) or not isinstance(previous_identity.get("path"), str):
-        raise LifecycleError("invalid-authorization-renewal", "Renewal requires an immutable consumed receipt")
-    previous_rel = normalize_repo_path(previous_identity["path"], label="previous authorization receipt")
-    previous = read_json_object(root / previous_rel, label="previous authorization receipt")
-    if artifact_identity(root, previous_rel, previous) != previous_identity:
-        raise LifecycleError("invalid-authorization-renewal", "Consumed receipt identity differs")
+    authorization = require_consumed_execution_grant(state)
+    previous_identity, previous = _read_consumed_receipt(root, authorization, "invalid-authorization-renewal")
     receipt_rel = normalize_repo_path(receipt_path, label="authorization renewal receipt")
-    if receipt_rel == previous_rel:
+    if receipt_rel == previous_identity["path"]:
         raise LifecycleError("authorization-receipt-replayed", "Renewal must use a new immutable receipt")
     receipt = read_json_object(root / receipt_rel, label="authorization renewal receipt")
-    used_ids = {
-        event["payload"][name]
-        for event in read_events(event_log_path(state_path, state))
-        if event.get("eventType") == "execution-authorization-renewed"
-        for name in ("previousAuthorizationId", "authorizationId")
-        if isinstance(event.get("payload"), dict) and isinstance(event["payload"].get(name), str)
-    }
+    used_ids, _ = _authorization_history(state_path, state)
     validation = validate_workflow_authorization_renewal_receipt(
         receipt, state=state, previous_receipt=previous, used_authorization_ids=used_ids
     )
@@ -164,6 +174,188 @@ def renew_execution_authorization(
         },
     )
     return status(state_path)
+
+
+def _read_consumed_receipt(
+    root: Path, grant: dict[str, Any], failure_code: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    identity = grant["authorizationReceipt"]
+    if not isinstance(identity, dict) or not isinstance(identity.get("path"), str):
+        raise LifecycleError(failure_code, "The consumed grant must have an immutable receipt")
+    return identity, require_artifact_identity(root, identity, label="previous authorization receipt")
+
+
+def _authorization_history(state_path: Path, state: dict[str, Any]) -> tuple[set[str], dict[str, Any] | None]:
+    root = package_root(state_path, state)
+    used_ids: set[str] = set()
+    latest = None
+    execution_id = None
+    for event in read_events(event_log_path(state_path, state)):
+        if event.get("runId") != state["runId"] or event.get("packageId") != state["packageId"]:
+            continue
+        event_type = event.get("eventType")
+        payload = event.get("payload")
+        if event_type in ("task-result-committed", "execution-authorized", "execution-authorization-renewed"):
+            if not isinstance(payload, dict):
+                raise LifecycleError(
+                    "invalid-workflow-event-log", "Authorization or task result event payload is invalid"
+                )
+        else:
+            continue
+        if event_type == "task-result-committed":
+            if "retainedResultRegistration" not in payload:
+                continue
+            registration = payload["retainedResultRegistration"]
+            if not isinstance(registration, dict):
+                raise LifecycleError("invalid-workflow-event-log", "Retained result registration event is invalid")
+            receipt = _historical_receipt(
+                root, registration.get("authorizationReceipt"), WORKFLOW_RETAINED_RESULT_AUTHORIZATION
+            )
+            receipt_id = receipt["authorizationId"]
+            if registration.get("authorizationId") != receipt_id:
+                raise LifecycleError("invalid-workflow-event-log", "Recorded registration authorization ID differs")
+            used_ids.add(receipt_id)
+        else:
+            initial = event_type == "execution-authorized"
+            schema = WORKFLOW_AUTHORIZATION_RECEIPT if initial else WORKFLOW_AUTHORIZATION_RENEWAL_RECEIPT
+            receipt = _historical_receipt(root, payload.get("authorizationReceipt"), schema)
+            actual = receipt["authorizationId"]
+            if payload.get("authorizationId", actual if initial else None) != actual:
+                raise LifecycleError("invalid-workflow-event-log", "Recorded execution authorization ID differs")
+            if not initial:
+                predecessor = receipt.get("previousAuthorizationReceipt")
+                recorded = payload.get("previousAuthorization")
+                if (
+                    latest is None
+                    or payload.get("previousAuthorizationId") != execution_id
+                    or predecessor != latest["payload"]["authorizationReceipt"]
+                    or not isinstance(recorded, dict)
+                    or predecessor != recorded.get("authorizationReceipt")
+                ):
+                    raise LifecycleError("invalid-workflow-event-log", "Renewal predecessor differs")
+            latest, execution_id = event, actual
+            used_ids.add(actual)
+    return used_ids, latest
+
+
+def _historical_receipt(root: Path, identity: Any, schema: str) -> dict[str, Any]:
+    if not isinstance(identity, dict):
+        raise LifecycleError("invalid-workflow-event-log", "Authorization history lacks an immutable receipt")
+    receipt = require_artifact_identity(root, identity, label="consumed authorization")
+    value = receipt.get("authorizationId")
+    if receipt.get("schemaVersion") != schema or not isinstance(value, str) or not value:
+        raise LifecycleError("invalid-workflow-event-log", "Historical authorization ID is unavailable")
+    return receipt
+
+
+def _require_current_predecessor(
+    root: Path, state: dict[str, Any], previous: dict[str, Any], latest: dict[str, Any] | None
+) -> None:
+    grant = state["authorization"]
+    if (
+        latest is None
+        or latest["stateRevision"] != previous["stateRevision"] + 1
+        or any(previous[key] != state[key] for key in ("planRevision", "planDigest", "sourceRevision"))
+        or latest["payload"].get("authorizationReceipt") != grant["authorizationReceipt"]
+        or latest["payload"].get("operatorSignature") != grant.get("operatorSignature")
+        or state["operationLedger"].get(latest.get("operationId"))
+        != {
+            "stateRevision": latest["stateRevision"],
+            "eventType": latest["eventType"],
+            "recordedAt": latest.get("recordedAt"),
+        }
+    ):
+        raise LifecycleError(_RETAINED_RESULT_ERROR, "The latest execution grant differs from its consuming operation")
+    policy = state.get("operatorSignaturePolicy")
+    if isinstance(policy, dict) and policy["mode"] == "required":
+        path = grant["authorizationReceipt"]["path"] + ".operator-signature.json"
+        signed, artifact = _read_operator_envelope(root, path)
+        expected = expected_operator_decision(
+            {**state, "stateRevision": previous["stateRevision"]},
+            "authorize",
+            operation_id=latest["operationId"],
+            subject=previous,
+        )
+        # Revalidate the exact historical subject without making a wall-clock claim.
+        proof = verify_operator_envelope(policy, signed, expected, observed_at=signed["payload"]["validFrom"])
+        if proof["signatureVerified"] is not True or {**proof, "artifact": artifact} != grant.get("operatorSignature"):
+            raise LifecycleError(_RETAINED_RESULT_ERROR, "Required predecessor signature evidence is invalid")
+
+
+def _read_operator_envelope(root: Path, path: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    raw = read_stable_repository_file(root, path, max_bytes=MAX_SIGNATURE_BYTES, label="operator signature")
+    signed = validate_operator_envelope(load_json_object(raw))
+    return signed, {"path": path, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def verify_retained_result_registration(
+    state_path: Path,
+    state: dict[str, Any],
+    task: dict[str, Any],
+    *,
+    receipt_path: str,
+    bindings: dict[str, Any],
+) -> tuple[dict[str, Any], Callable[[], None]]:
+    root = package_root(state_path, state)
+    grant = require_consumed_execution_grant(state, failure_code=_RETAINED_RESULT_ERROR)
+    previous_identity, previous = _read_consumed_receipt(root, grant, _RETAINED_RESULT_ERROR)
+    path = normalize_repo_path(receipt_path, label="retained result authorization")
+    if path == previous_identity["path"]:
+        raise LifecycleError("authorization-receipt-replayed", "Registration requires a new immutable receipt")
+    receipt = read_json_object(root / path, label="retained result authorization")
+    identity = artifact_identity(root, path, receipt)
+    used_ids, latest = _authorization_history(state_path, state)
+    signed_bindings = validate_retained_result_authorization(
+        receipt, state=state, previous_receipt=previous, bindings=bindings, used_authorization_ids=used_ids
+    )
+    _require_current_predecessor(root, state, previous, latest)
+
+    def require_windows(observed_at: str) -> None:
+        now = datetime.fromisoformat(observed_at)
+        require_open_retained_result_deadlines(state, task, now=now)
+        require_retained_result_authorization_window(receipt, now=now)
+
+    signature_path = path + ".operator-signature.json"
+    observed_at = operator_observed_at()
+    require_windows(observed_at)
+    signature = verify_operator_subject(
+        state,
+        "authorize",
+        root=root,
+        signature_path=signature_path,
+        observed_at=observed_at,
+        operation_id=bindings["operationId"],
+        subject=receipt,
+    )
+    if signature is None or signature["status"] != "VALID" or signature["signatureVerified"] is not True:
+        raise LifecycleError("operator-signature-required", "Registration requires a verified operator signature")
+    if receipt["authorizedBy"] != signature["signerFingerprint"]:
+        raise LifecycleError("operator-signature-invalid", "Registration actor differs from the verified signer")
+    signed_artifact = signature["artifact"]
+
+    def recheck() -> None:
+        require_artifact_identity(root, identity, label="retained result authorization")
+        if _authorization_history(state_path, state) != (used_ids, latest):
+            raise LifecycleError(_RETAINED_RESULT_ERROR, "Authorization history changed before registration")
+        _require_current_predecessor(root, state, previous, latest)
+        signed, artifact = _read_operator_envelope(root, signature_path)
+        if artifact != signed_artifact:
+            raise LifecycleError("retained-result-evidence-changed", "Registration signature changed")
+        # The verified interval lies within the pinned key interval.
+        start, end = operator_interval(signed["payload"])
+        if canonical_digest(load_state(state_path)) != signed_bindings["registrationStateDigest"]:
+            raise LifecycleError("state-revision-mismatch", "Workflow state changed before registration commit")
+        final_observation = operator_observed_at()
+        require_windows(final_observation)
+        if not start <= datetime.fromisoformat(final_observation) < end:
+            raise LifecycleError("operator-signature-invalid", "Registration signature expired or is not yet valid")
+
+    return {
+        "authorizationId": receipt["authorizationId"],
+        "authorizationReceipt": identity,
+        "operatorSignature": signature,
+        "bindings": signed_bindings,
+    }, recheck
 
 
 __all__ = ["authorize_execution", "renew_execution_authorization"]

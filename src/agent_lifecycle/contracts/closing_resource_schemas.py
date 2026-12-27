@@ -8,6 +8,9 @@ from typing import Any, NoReturn
 from agent_lifecycle.contracts.canonical import canonical_bytes
 from agent_lifecycle.contracts.errors import LifecycleError
 
+ORDINARY_OPERATOR_CLAIM = "ORDINARY_LIMITED"
+PROTECTED_OPERATOR_CLAIM = "PROTECTED_ADOPTION_OR_CLOSING"
+
 _MAX = (1 << 63) - 1
 _DIGEST = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
 _UINT = {"type": "integer", "minimum": 0, "maximum": _MAX}

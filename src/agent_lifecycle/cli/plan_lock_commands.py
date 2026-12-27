@@ -284,14 +284,14 @@ def _candidate_bytes(
         if name == old + "/plan.manifest.json":
             data = canonical_bytes(candidate) + b"\n"
         elif name.endswith(".json"):
-            _validate_candidate_json(data)
+            _validate_candidate_json(data, source=name)
             data = data.replace(b"\r\n", b"\n")
         prepared[output] = data
     return prepared
 
 
-def _validate_candidate_json(data: bytes) -> None:
-    pending: list[Any] = [load_json_object(data)]
+def _validate_candidate_json(data: bytes, *, source: str) -> None:
+    pending: list[Any] = [load_json_object(data, label=source)]
     # Keep rejecting lone surrogates, which the previous UTF-8 writer rejected.
     try:
         while pending:

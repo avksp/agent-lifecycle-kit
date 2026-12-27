@@ -38,6 +38,7 @@ def build_ownership_report_from_manifest(
     paths: list[str],
     *,
     manifest_path: Path | None = None,
+    managed: bool = False,
     base: str | None = None,
     repository_root: Path | None = None,
 ) -> dict[str, Any]:
@@ -45,24 +46,31 @@ def build_ownership_report_from_manifest(
 
     require_manifest_authority_paths(manifest, operation_root=repository_root)
     classifiers = _classifiers(manifest, manifest_path, repository_root=repository_root)
+    if managed:
+        # Only the workflow's verified inventory can assign controller authority.
+        classifiers.update(manifestPath=None, planArtifactRoot=None, managed=True)
     entries = [
         _classify_path(path, classifiers, repository_root=repository_root)
         for path in observed_authority_paths(paths, operation_root=repository_root)
     ]
-    categories = Counter(entry["category"] for entry in entries)
-    owners = Counter(owner for entry in entries for owner in entry.get("owners", []))
     return {
         "schemaVersion": "agent-ownership-report.v1",
         "packageId": manifest.get("package", {}).get("id"),
         "planRevision": manifest.get("planRevision"),
         "planStatus": manifest.get("status"),
         "base": base,
-        "summary": {
-            "total": len(entries),
-            "byCategory": dict(sorted(categories.items())),
-            "byOwner": dict(sorted(owners.items())),
-        },
+        "summary": ownership_summary(entries),
         "entries": entries,
+    }
+
+
+def ownership_summary(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    categories = Counter(entry["category"] for entry in entries)
+    owners = Counter(owner for entry in entries for owner in entry.get("owners", []))
+    return {
+        "total": len(entries),
+        "byCategory": dict(sorted(categories.items())),
+        "byOwner": dict(sorted(owners.items())),
     }
 
 
@@ -166,7 +174,7 @@ def _classify_path(path: str, classifiers: dict[str, Any], *, repository_root: P
         for root in classifiers["leadOwned"]
         if is_under_authority_path(normalized, root, operation_root=repository_root)
     ]
-    if lead:
+    if lead and not classifiers.get("managed"):
         return _entry(normalized, "lead-owned", ["controller"], matched=lead)
     forbidden = [
         root
@@ -182,8 +190,16 @@ def _classify_path(path: str, classifiers: dict[str, Any], *, repository_root: P
     ]
     if read_only:
         return _entry(normalized, "read-only", [], matched=read_only)
+    if lead:
+        return _entry(normalized, "lead-owned", ["controller"], matched=lead)
+    return _workstream_entry(normalized, classifiers["workstreams"], repository_root)
+
+
+def _workstream_entry(
+    normalized: str, workstreams: dict[str, list[str]], repository_root: Path | None
+) -> dict[str, Any]:
     owners = []
-    for owner, roots in classifiers["workstreams"].items():
+    for owner, roots in workstreams.items():
         for root in roots:
             if not is_under_authority_path(normalized, root, operation_root=repository_root):
                 continue

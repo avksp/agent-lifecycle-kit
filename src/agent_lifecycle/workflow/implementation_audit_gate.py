@@ -47,6 +47,8 @@ from agent_lifecycle.workflow.audit_evidence import (
     _validate_evidence_references as _validate_evidence_references,
 )
 from agent_lifecycle.workflow.audit_evidence import (
+    has_task_log_paths,
+    has_typed_evidence,
     validate_task_evidence_paths,
 )
 from agent_lifecycle.workflow.reviewer_gate import implementation_reviewer_decision
@@ -98,6 +100,8 @@ def validate_task_implementation_audit_artifact(
     state: dict[str, Any],
     task: dict[str, Any],
     report_path: str,
+    *,
+    verified_evidence: set[str] | None = None,
 ) -> dict[str, Any]:
     root = package_root(state_path, state)
     rel = normalize_repo_path(report_path, label="implementation audit report")
@@ -144,8 +148,10 @@ def validate_task_implementation_audit_artifact(
         report_identity=identity,
     )
     require_implementation_audit_accepted(validation, report)
-    _revalidate_task_evidence_report(state_path, state, task, report)
+    current_paths = _revalidate_task_evidence_report(state_path, state, task, report)
     _validate_security_verification_artifact(state_path, state, task, report)
+    if verified_evidence is not None:
+        verified_evidence.update(current_paths)
     return {
         **identity,
         "taskId": report.get("taskId"),
@@ -277,16 +283,15 @@ def _revalidate_task_evidence_report(
     state: dict[str, Any],
     task: dict[str, Any],
     report: dict[str, Any],
-) -> None:
+) -> set[str]:
     manifest = load_state_manifest(state_path, state)
     if manifest is None:
         raise LifecycleError("evidence-contract-invalid", "current plan manifest is unavailable")
     acceptance = manifest.get("acceptance")
     entries = acceptance.get("evidence", []) if isinstance(acceptance, dict) else []
-    if not isinstance(entries, list) or not any(
-        isinstance(item, dict) and isinstance(item.get("validation"), dict) for item in entries
-    ):
-        return
+    typed = has_typed_evidence(entries)
+    if not typed and not has_task_log_paths(entries, task.get("evidenceIds", [])):
+        return set()
     if manifest.get("status") != "FROZEN" or canonical_digest(manifest) != state.get("planDigest"):
         raise LifecycleError("evidence-contract-invalid", "frozen plan does not match current state")
     root = package_root(state_path, state)
@@ -301,7 +306,9 @@ def _revalidate_task_evidence_report(
         raise LifecycleError("evidence-subject-mismatch", "audit result identity is stale")
     from agent_lifecycle.workflow.reviews import validate_task_result
 
-    snapshot = validate_task_result(state, task, result, identity, repository_root=root, require_freshness=True)
+    snapshot = None
+    if typed:
+        snapshot = validate_task_result(state, task, result, identity, repository_root=root, require_freshness=True)
     paths = evidence_summary.get("suppliedEvidence")
     if not isinstance(paths, list) or any(
         not isinstance(item, dict) or not isinstance(item.get("path"), str) for item in paths
@@ -312,6 +319,8 @@ def _revalidate_task_evidence_report(
     )
     if current["missingEvidenceIds"] or current != evidence_summary:
         raise LifecycleError("evidence-contract-invalid", "audit evidence summary is stale or incomplete")
+    # Worker logs remain within worker write scope, even after a successful audit.
+    return {item["path"] for item in current["suppliedEvidence"]} if typed else set()
 
 
 def _accepted_final_typed_tasks(state: dict[str, Any], frozen: dict[Any, Any], typed_ids: set[str]) -> dict[Any, Any]:
