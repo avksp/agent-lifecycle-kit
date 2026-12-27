@@ -27,6 +27,7 @@ from agent_lifecycle.workflow import (
 from agent_lifecycle.workflow.state import load_state, write_state_replace
 from tests.planning.test_plan_completeness import _manifest as _complete_manifest
 
+from .helpers import _write_canonical_fixture
 from .test_final_audit_outcomes import _write_v4_state
 from .test_task_acceptance_audit_gate import (
     _write_bundle as _write_audit_bundle,
@@ -61,7 +62,7 @@ def _write_strategy_start_bundle(root: Path, *, project_profile=None):
     )
     state = json.loads(state_path.read_text(encoding="utf-8"))
     state["planDigest"] = canonical_digest(manifest)
-    state_path.write_text(json.dumps(state), encoding="utf-8")
+    _write_canonical_fixture(state_path, state)
 
     def load(path):
         return json.loads((root / path).read_text(encoding="utf-8"))

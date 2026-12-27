@@ -22,6 +22,7 @@ from agent_lifecycle.model_routing.availability import build_probe_observation
 from agent_lifecycle.model_routing.stage_bindings import validate_neutral_stage_binding
 from agent_lifecycle.workflow import start_task
 from tests.adapter_sessions.test_stage_launch import select, write_fixture
+from tests.workflow.helpers import _write_canonical_fixture
 from tests.workflow.test_task_transitions import _strategy_start_inputs, _write_strategy_start_bundle
 
 
@@ -67,7 +68,11 @@ def fixture(root: Path) -> tuple[Path, Path, dict, dict]:
     state["planDigest"] = canonical_digest(manifest)
     state["runDeadlineAt"] = "2099-01-01T00:00:00Z"
     state["budgets"]["maxToolCallsPerTask"] = 1000
-    state_path.write_text(json.dumps(state))
+    task = state["tasks"][0]
+    assert task["attempt"] == 0
+    assert "usageTotals" not in task
+    task["usageTotals"] = {"toolCalls": 0}
+    _write_canonical_fixture(state_path, state)
     return state_path, root / "work/stage-strategy.json", profile, entry
 
 
@@ -490,14 +495,14 @@ class StageBindingAdoptionTests(unittest.TestCase):
                 ):
                     with self.subTest(totals=totals):
                         state["tasks"][0]["usageTotals"] = totals
-                        f.state_path.write_text(json.dumps(state), encoding="utf-8")
+                        _write_canonical_fixture(f.state_path, state)
                         before = f.state_path.read_bytes()
                         with self.assertRaises(LifecycleError) as caught:
                             stage_launch.verify_stage_sink(context, sealed)
                         self.assertEqual(caught.exception.code, expected)
                         self.assertEqual(f.state_path.read_bytes(), before)
                 state["tasks"][0]["usageTotals"] = {"toolCalls": limit - 1}
-                f.state_path.write_text(json.dumps(state), encoding="utf-8")
+                _write_canonical_fixture(f.state_path, state)
                 stage_launch.verify_stage_sink(context, sealed)
 
     def test_adopted_managed_projection_refuses_identity_drift_without_new_attempt(self) -> None:
@@ -544,7 +549,7 @@ class StageBindingAdoptionTests(unittest.TestCase):
                         resolve_managed_execution_strategy(**{**arguments, **change})
                 wrong_annotation = copy.deepcopy(state)
                 wrong_annotation["tasks"][0]["attemptModelRoute"]["attempt"] = 2
-                f.state_path.write_text(json.dumps(wrong_annotation))
+                _write_canonical_fixture(f.state_path, wrong_annotation)
                 with self.assertRaises(LifecycleError):
                     resolve_managed_execution_strategy(**arguments)
                 f.state_path.write_bytes(before_state)

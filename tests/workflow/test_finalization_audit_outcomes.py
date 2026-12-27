@@ -16,6 +16,7 @@ from agent_lifecycle.contracts.workflow_finalization_types import (
     FinalAuditOutcomeBody,
     FinalAuditOutcomeValidation,
 )
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V7
 from agent_lifecycle.workflow.finalization import apply_final_audit_outcome, finalize_run
 from tests.contracts.test_workflow_state_schemas import _state
 from tests.workflow.helpers import _final_audit, _write_state
@@ -26,7 +27,7 @@ class ClosingFinalizationTests(unittest.TestCase):
     def test_applied_accepted_outcome_matches_typed_body_and_canonical_digest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
             audit = {**_final_audit(), "runId": "run", "packageId": "package", "sourceRevision": "source"}
             write_json_create(root / "final/audit.json", audit)
             with patch("agent_lifecycle.workflow.finalization.now_iso", return_value="2026-10-23T00:00:00Z"):
@@ -86,7 +87,7 @@ class ClosingFinalizationTests(unittest.TestCase):
         for value in values:
             with self.subTest(findings=value), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                state_path = _write_state(root, phase="FINAL_AUDIT")
+                state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
                 audit = {**_final_audit(), "runId": "run", "packageId": "package", "sourceRevision": "source"}
                 if value is None:
                     audit.pop("findings")

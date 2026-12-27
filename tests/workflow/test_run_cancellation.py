@@ -9,13 +9,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, load_json_object
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3, WORKFLOW_STATE_V7
 from agent_lifecycle.workflow import apply_budget_decision, block_run, cancel_run, migrate_workflow_state, start_task
 from agent_lifecycle.workflow.events import read_events
 from agent_lifecycle.workflow.state import load_state, require_current_authorization
 from tests.cli.helpers import _run_cli
 from tests.contracts.test_operator_signature import END, START, envelope, inventory, state
-from tests.contracts.test_workflow_state_schemas import _state as _current_state
-from tests.workflow.helpers import _pause_budget_overrun, _write_state
+from tests.workflow.helpers import _pause_budget_overrun, _write_canonical_fixture, _write_state
 from tests.workflow.test_closing_policy import _context
 from tests.workflow.test_operator_signature_gates import write
 
@@ -35,11 +35,22 @@ def _cancel_args(path: Path, revision: int, reason: str = "Operator stopped the 
     ]
 
 
+def _sign_cancel(path: Path, selected: dict, operation: str, reason: str) -> str:
+    subject = {
+        "schemaVersion": "agent-workflow-cancellation.v1",
+        "stateDigest": canonical_digest(selected),
+        "reason": reason,
+    }
+    signature = path.parent / f"{operation}.operator-signature.json"
+    write(signature, envelope(selected, "cancel", operation_id=operation, subject=subject))
+    return signature.name
+
+
 class WorkflowCancellationTests(unittest.TestCase):
     def test_cli_stops_a_blocked_run_after_authorization_expiry_and_keeps_attempts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            path = _write_state(root, phase="RUNNING")
+            path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             start_task(
                 path,
                 task_id="WS-01",
@@ -55,7 +66,8 @@ class WorkflowCancellationTests(unittest.TestCase):
             journal = root / "events.jsonl"
             prior_events = journal.read_bytes()
 
-            code, result = _run_cli(_cancel_args(path, 3))
+            signature = _sign_cancel(path, before, "cancel", "Operator stopped the run")
+            code, result = _run_cli([*_cancel_args(path, 3), "--operator-signature", signature])
 
             self.assertEqual(code, 0, result)
             self.assertEqual(result["nextAction"]["type"], "none")
@@ -177,13 +189,14 @@ class WorkflowCancellationTests(unittest.TestCase):
     def test_budget_wait_preserves_receipts_and_refuses_new_work_with_valid_grant(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            path = _write_state(root, phase="RUNNING")
+            path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             _pause_budget_overrun(root, path)
             before = load_state(path)
             prior_receipts = inventory(root / "work")
             self.assertTrue(prior_receipts)
             self.assertTrue(before["authorization"]["granted"])
-            code, result = _run_cli(_cancel_args(path, 3))
+            signature = _sign_cancel(path, before, "cancel", "Operator stopped the run")
+            code, result = _run_cli([*_cancel_args(path, 3), "--operator-signature", signature])
             self.assertEqual(code, 0, result)
             current = load_state(path)
             for field in ("tasks", "budgets", "authorization", "runStartedAt"):
@@ -206,7 +219,7 @@ class WorkflowCancellationTests(unittest.TestCase):
     def test_preexisting_budget_abort_can_migrate_without_reopening_work(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            path = _write_state(root, phase="RUNNING")
+            path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V3)
             _pause_budget_overrun(root, path)
             apply_budget_decision(
                 path,
@@ -241,7 +254,7 @@ class WorkflowCancellationTests(unittest.TestCase):
     def test_cancel_requires_current_journal_after_initial_revision(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            path = _write_state(root, phase="RUNNING")
+            path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             start_task(
                 path,
                 task_id="WS-01",
@@ -253,6 +266,7 @@ class WorkflowCancellationTests(unittest.TestCase):
             journal = root / "events.jsonl"
             prior = journal.read_bytes()
             block_run(path, operation_id="pause", expected_revision=2, blocker_code="operator-pause", reason="Wait")
+            signature = _sign_cancel(path, load_state(path), "cancel", "Stop")
             for revision, contents in ((2, prior), (None, b""), (None, None)):
                 with self.subTest(event_revision=revision, missing=contents is None):
                     if contents is None:
@@ -261,7 +275,13 @@ class WorkflowCancellationTests(unittest.TestCase):
                         journal.write_bytes(contents)
                     before = inventory(root)
                     with self.assertRaises(LifecycleError) as refused:
-                        cancel_run(path, operation_id="cancel", expected_revision=3, reason="Stop")
+                        cancel_run(
+                            path,
+                            operation_id="cancel",
+                            expected_revision=3,
+                            reason="Stop",
+                            signature_path=signature,
+                        )
                     self.assertEqual(refused.exception.code, "workflow-split-brain")
                     self.assertEqual(refused.exception.details, {"stateRevision": 3, "eventRevision": revision})
                     self.assertEqual(inventory(root), before)
@@ -269,7 +289,7 @@ class WorkflowCancellationTests(unittest.TestCase):
     def test_legacy_journal_operation_collision_refuses_before_writing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            path = _write_state(root, phase="RUNNING")
+            path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V3)
             start_task(
                 path,
                 task_id="WS-01",
@@ -294,9 +314,9 @@ class WorkflowCancellationTests(unittest.TestCase):
         ):
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                path = _write_state(root, phase=phase)
+                path = _write_state(root, phase=phase, schema_version=WORKFLOW_STATE_V7)
                 if closing:
-                    write(path, {**_current_state(), "phase": phase, "closingWindow": closing})
+                    _write_canonical_fixture(path, {**load_state(path), "closingWindow": closing})
                 before = inventory(root)
                 with patch(
                     "agent_lifecycle.workflow.run_transitions.operator_observed_at",
@@ -310,7 +330,7 @@ class WorkflowCancellationTests(unittest.TestCase):
     def test_stale_blank_and_concurrent_operations_leave_one_cancellation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            path = _write_state(root, phase="RUNNING")
+            path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             before = path.read_bytes()
             for operation, revision, reason, expected in (
                 ("cancel", 2, "Stopped", "state-revision-mismatch"),
@@ -323,9 +343,19 @@ class WorkflowCancellationTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), before)
                 self.assertFalse((root / "events.jsonl").exists())
 
+            signatures = {
+                op: _sign_cancel(path, load_json_object(before), op, "Stop") for op in ("first", "second")
+            }
+
             def cancel(operation_id: str) -> str:
                 try:
-                    cancel_run(path, operation_id=operation_id, expected_revision=1, reason="Stop")
+                    cancel_run(
+                        path,
+                        operation_id=operation_id,
+                        expected_revision=1,
+                        reason="Stop",
+                        signature_path=signatures[operation_id],
+                    )
                 except LifecycleError as exc:
                     return exc.code
                 return "cancelled"

@@ -9,12 +9,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 try:
     from .helpers import *  # noqa: F403
 except ImportError:
     from helpers import (
         LifecycleError,
+        _write_canonical_fixture,
         _write_plan_bundle,
         _write_state,
         adopt_plan,
@@ -24,6 +26,8 @@ except ImportError:
     )
 
 from agent_lifecycle.contracts import canonical_bytes, write_json_create  # noqa: E402
+from agent_lifecycle.contracts.operator_signature_schemas import operator_authority_marker  # noqa: E402
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3, WORKFLOW_STATE_V7  # noqa: E402
 from agent_lifecycle.freeze.package_integrity import build_plan_lock_v2, verify_plan_package_integrity  # noqa: E402
 from agent_lifecycle.planning.validation import validate_plan_manifest  # noqa: E402
 from agent_lifecycle.workflow import authorize_execution, run_workflow_step, status  # noqa: E402
@@ -31,6 +35,7 @@ from agent_lifecycle.workflow import plan_adoption as adoption_module  # noqa: E
 from agent_lifecycle.workflow.immutable_input import adoption_binding, policies_compatible_for_adoption  # noqa: E402
 from agent_lifecycle.workflow.initialization import initialize_workflow_state, migrate_workflow_state  # noqa: E402
 from tests.contracts import test_immutable_input_schemas as a5_fixture  # noqa: E402
+from tests.workflow.plan_helpers import _operator_policy  # noqa: E402
 from tests.workflow.test_authorization import _receipt  # noqa: E402
 
 try:
@@ -39,9 +44,28 @@ except ImportError:
     from planning.test_completeness import _manifest as _canonical_manifest
 
 
-def _write_authority_bundle(root, *, kind="legacy", global_fields=None, task_fields=None):
+def _plan_drift() -> dict:
+    return {"code": "plan-drift", "reason": "x", "scope": "plan", "recoveryRoute": "adopt-plan", "resumePhase": "RUNNING"}
+
+
+def _operator_fields():
+    policy = _operator_policy()
+    return {"operatorSignaturePolicy": policy, "operatorSignatureAuthority": operator_authority_marker(policy)}
+
+
+def _bundle_schema(kind):
+    # Required v7 operator authority needs a whole-package lock.
+    return WORKFLOW_STATE_V7 if kind.startswith("integrity") else WORKFLOW_STATE_V3
+
+
+def _current_bundle(root, *, kind="integrity", global_fields=None, **options):
+    fields = _operator_fields() if _bundle_schema(kind) == WORKFLOW_STATE_V7 else {}
+    return _write_authority_bundle(root, kind=kind, global_fields={**fields, **(global_fields or {})}, **options)
+
+
+def _write_authority_bundle(root, *, kind="legacy", global_fields=None, task_fields=None, **bundle_options):
     """Bind declarations to real locks and packet indexes before adoption."""
-    _write_plan_bundle(root)
+    _write_plan_bundle(root, **bundle_options)
     manifest_path = root / "plans/package/plan.manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     plan_root = root / manifest["package"]["planArtifactRoot"]
@@ -49,6 +73,8 @@ def _write_authority_bundle(root, *, kind="legacy", global_fields=None, task_fie
         manifest["schemaVersion"] = "agent-plan-manifest.v1"
     if kind.startswith("integrity"):
         canonical = _canonical_manifest()
+        if "completionCheck" in manifest["specification"]:
+            canonical["specification"]["completionCheck"] = manifest["specification"]["completionCheck"]
         for field in (
             "packageIntegrity",
             "specification",
@@ -75,6 +101,12 @@ def _write_authority_bundle(root, *, kind="legacy", global_fields=None, task_fie
         manifest["packageIntegrity"]["allowedUnlistedFiles"] = ["plan.lock.json"]
     manifest.update(global_fields or {})
     manifest["workstreams"][0].update(task_fields or {})
+    if "operatorSignaturePolicy" in manifest:
+        from tests.contracts.test_operator_signature import envelope
+
+        manifest["baseRevision"] = {"sha": "source-2", "ref": "synthetic"}
+        manifest["packageIntegrity"]["allowedUnlistedFiles"].append("operator-freeze-signature.json")
+        _write_canonical_fixture(plan_root / "operator-freeze-signature.json", envelope(manifest))
     manifest_path.write_bytes(canonical_bytes(manifest) + b"\n")
     digest = canonical_digest(manifest)
     lock = (
@@ -95,6 +127,7 @@ def _write_authority_bundle(root, *, kind="legacy", global_fields=None, task_fie
 
 
 def _adopt_authority_bundle(state_path, manifest_path, *, preserve=False):
+    current = json.loads(state_path.read_bytes())["schemaVersion"] == WORKFLOW_STATE_V7
     return adopt_plan(
         state_path,
         manifest_path=manifest_path,
@@ -103,8 +136,8 @@ def _adopt_authority_bundle(state_path, manifest_path, *, preserve=False):
         source_revision="source-2",
         reset_tasks=True,
         preserve_accepted_compatible=preserve,
-        start_mode="auto-after-freeze",
-        authorized_by="tester",
+        start_mode="approval-required" if current else "auto-after-freeze",
+        authorized_by=None if current else "tester",
     )
 
 
@@ -127,10 +160,11 @@ def _a5_policies():
 
 
 class A5PlanAdoptionTests(unittest.TestCase):
+    # These two starts exercise unsigned, automatic execution under a legacy lock.
     def test_same_digest_repeat_adoption_refuses_without_changing_any_runtime_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase='BLOCKED', blocker={'code':'plan-drift','reason':'x','resumePhase':'RUNNING'})
+            state_path = _write_state(root, phase='BLOCKED', blocker=_plan_drift(), schema_version=WORKFLOW_STATE_V3)
             plan, policy, registry = _a5_policies()
             manifest = _write_authority_bundle(root, global_fields={'immutableInput':plan}, task_fields={'immutableInput':policy})
             target = root / 'profiles/immutable-input-adapter-capabilities.v1.json'
@@ -158,7 +192,7 @@ class A5PlanAdoptionTests(unittest.TestCase):
     def test_public_adoption_materializes_policies_before_real_ordinary_start(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase='BLOCKED', blocker={'code': 'plan-drift', 'reason': 'x', 'resumePhase': 'RUNNING'})
+            state_path = _write_state(root, phase='BLOCKED', blocker=_plan_drift(), schema_version=WORKFLOW_STATE_V3)
             plan, policy, registry = _a5_policies()
             manifest = _write_authority_bundle(root, global_fields={'immutableInput': plan}, task_fields={'immutableInput': policy})
             target = root / 'profiles/immutable-input-adapter-capabilities.v1.json'
@@ -491,28 +525,45 @@ class WorkflowRunClockTests(unittest.TestCase):
 
 
 class WorkflowPlanAdoptionTests(unittest.TestCase):
+    def test_signed_state_rejects_an_unsigned_plan_before_packet_processing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = _write_state(root, phase="READY", schema_version=WORKFLOW_STATE_V7)
+            manifest_path = _write_authority_bundle(root, kind="integrity")
+            _assert_authority_rejection(self, root, state_path, manifest_path, "operator-signature-invalid")
+
+    def test_unsigned_whole_package_lock_preserves_legacy_auto_start(self) -> None:
+        for kind in ("integrity", "integrity-s0"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self._check_legal_authority(root, kind, WORKFLOW_STATE_V3)
+
     def test_legal_authority_adopts_with_legacy_and_integrity_locks(self) -> None:
         for kind in ("legacy", "canonical-v1", "integrity", "integrity-s0"):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                state_path = _write_state(root, phase="READY")
-                manifest_path = _write_authority_bundle(
-                    root,
-                    kind=kind,
-                    global_fields={
-                        "readOnly": ["docs"],
-                        "forbiddenWrites": [".git"],
-                        "leadOwned": [{"path": "coordination"}],
-                    },
-                    task_fields={
-                        "readOnly": ["references"],
-                        "forbiddenWrites": ["private"],
-                        "leadOwned": [{"path": "receipts"}],
-                    },
-                )
-                payload = _adopt_authority_bundle(state_path, manifest_path)
-                self.assertEqual(payload["phase"], "READY")
-                self.assertEqual(payload["planRevision"], 2)
+                self._check_legal_authority(root, kind, _bundle_schema(kind))
+
+    def _check_legal_authority(self, root: Path, kind: str, schema: str) -> None:
+        state_path = _write_state(root, phase="READY", schema_version=schema)
+        bundle = _current_bundle if schema == WORKFLOW_STATE_V7 else _write_authority_bundle
+        manifest_path = bundle(
+            root,
+            kind=kind,
+            global_fields={
+                "readOnly": ["docs"],
+                "forbiddenWrites": [".git"],
+                "leadOwned": [{"path": "coordination"}],
+            },
+            task_fields={
+                "readOnly": ["references"],
+                "forbiddenWrites": ["private"],
+                "leadOwned": [{"path": "receipts"}],
+            },
+        )
+        payload = _adopt_authority_bundle(state_path, manifest_path)
+        self.assertEqual(payload["phase"], "AWAITING_AUTHORIZATION" if schema == WORKFLOW_STATE_V7 else "READY")
+        self.assertEqual(payload["planRevision"], 2)
 
     def test_missing_case_semantics_reject_all_protected_declaration_categories(self) -> None:
         for kind in ("legacy", "canonical-v1", "integrity", "integrity-s0"):
@@ -520,13 +571,13 @@ class WorkflowPlanAdoptionTests(unittest.TestCase):
                 for field in ("readOnly", "forbiddenWrites", "leadOwned"):
                     with self.subTest(kind=kind, scope=scope, field=field), tempfile.TemporaryDirectory() as tmp:
                         root = Path(tmp)
-                        state_path = _write_state(root, phase="READY")
+                        state_path = _write_state(root, phase="READY", schema_version=_bundle_schema(kind))
                         protected = [{"path": "Protected"}] if field == "leadOwned" else ["Protected"]
                         global_fields = {field: protected} if scope == "global" else {}
                         task_fields = {"writes": ["protected/output"]}
                         if scope == "task":
                             task_fields[field] = protected
-                        manifest_path = _write_authority_bundle(
+                        manifest_path = _current_bundle(
                             root,
                             kind=kind,
                             global_fields=global_fields,
@@ -549,8 +600,8 @@ class WorkflowPlanAdoptionTests(unittest.TestCase):
                 aliases = (root / "protected").exists()
                 if not aliases:
                     (root / "protected").mkdir()
-                state_path = _write_state(root, phase="READY")
-                manifest_path = _write_authority_bundle(
+                state_path = _write_state(root, phase="READY", schema_version=_bundle_schema(kind))
+                manifest_path = _current_bundle(
                     root,
                     kind=kind,
                     global_fields={"readOnly": ["Protected"]},
@@ -566,15 +617,15 @@ class WorkflowPlanAdoptionTests(unittest.TestCase):
                     )
                     self.assertEqual(error.message, "filesystem aliases have conflicting ownership")
                 else:
-                    self.assertEqual(_adopt_authority_bundle(state_path, manifest_path)["phase"], "READY")
+                    self.assertEqual(_adopt_authority_bundle(state_path, manifest_path)["phase"], "AWAITING_AUTHORIZATION" if kind.startswith("integrity") else "READY")
 
     def test_global_legacy_write_authority_is_checked_before_preserving_acceptance(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="READY")
+            state_path = _write_state(root, phase="READY", schema_version=WORKFLOW_STATE_V3)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["tasks"][0].update({"status": "ACCEPTED", "attempt": 1})
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
             manifest_path = _write_authority_bundle(
                 root,
                 global_fields={"writes": ["protected/output"], "readOnly": ["Protected"]},
@@ -592,11 +643,11 @@ class WorkflowPlanAdoptionTests(unittest.TestCase):
         for kind in ("legacy", "integrity"):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                state_path = _write_state(root, phase="READY")
+                state_path = _write_state(root, phase="READY", schema_version=_bundle_schema(kind))
                 state = json.loads(state_path.read_text(encoding="utf-8"))
                 state["tasks"][0].update({"status": "ACCEPTED", "attempt": 1})
-                state_path.write_text(json.dumps(state), encoding="utf-8")
-                manifest_path = _write_authority_bundle(root, kind=kind, global_fields={"readOnly": ["SRC"]})
+                _write_canonical_fixture(state_path, state)
+                manifest_path = _current_bundle(root, kind=kind, global_fields={"readOnly": ["SRC"]})
                 # Deterministic alias branch complements the native filesystem test.
                 with patch("agent_lifecycle.contracts.ownership_paths._same_filesystem_name", return_value=True):
                     _assert_authority_rejection(
@@ -614,9 +665,11 @@ class WorkflowPlanAdoptionTests(unittest.TestCase):
             state_path = _write_state(
                 root,
                 phase="BLOCKED",
-                blocker={"code": "plan-drift", "reason": "x", "resumePhase": "RUNNING"},
+                blocker=_plan_drift(),
+                schema_version=WORKFLOW_STATE_V7,
             )
             manifest = _canonical_manifest()
+            manifest.update(_operator_fields())
             manifest["workstreams"][0]["acceptanceIds"] = ["AC-02"]
             manifest_path = root / "plan.manifest.json"
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -641,8 +694,8 @@ class WorkflowPlanAdoptionTests(unittest.TestCase):
                     expected_revision=1,
                     source_revision="source-2",
                     reset_tasks=True,
-                    start_mode="auto-after-freeze",
-                    authorized_by="tester",
+                    start_mode="approval-required",
+                    authorized_by=None,
                 )
 
             run_codes = {item["code"] for item in run_failure["context"]["validation"]["blockers"]}
@@ -656,7 +709,8 @@ class WorkflowPlanAdoptionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state_path = _write_state(
-                root, phase="BLOCKED", blocker={"code": "plan-drift", "reason": "x", "resumePhase": "RUNNING"}
+                root, phase="BLOCKED", blocker=_plan_drift(),
+                schema_version=WORKFLOW_STATE_V3,
             )
             _write_plan_bundle(root)
             manifest_path = root / "plans/package/plan.manifest.json"
@@ -685,7 +739,8 @@ class WorkflowPlanAdoptionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state_path = _write_state(
-                root, phase="BLOCKED", blocker={"code": "plan-drift", "reason": "x", "resumePhase": "RUNNING"}
+                root, phase="BLOCKED", blocker=_plan_drift(),
+                schema_version=WORKFLOW_STATE_V3,
             )
             _write_plan_bundle(root, include_model_route=True)
             payload = adopt_plan(
@@ -732,7 +787,8 @@ class WorkflowPlanAdoptionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state_path = _write_state(
-                root, phase="BLOCKED", blocker={"code": "plan-drift", "reason": "x", "resumePhase": "RUNNING"}
+                root, phase="BLOCKED", blocker=_plan_drift(),
+                schema_version=WORKFLOW_STATE_V3,
             )
             _write_plan_bundle(root, include_plan_review_report=False)
 
@@ -756,7 +812,8 @@ class WorkflowPlanAdoptionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state_path = _write_state(
-                root, phase="BLOCKED", blocker={"code": "plan-drift", "reason": "x", "resumePhase": "RUNNING"}
+                root, phase="BLOCKED", blocker=_plan_drift(),
+                schema_version=WORKFLOW_STATE_V3,
             )
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["tasks"][0]["status"] = "ACCEPTED"
@@ -781,7 +838,7 @@ class WorkflowPlanAdoptionTests(unittest.TestCase):
                 "verdict": "ACCEPTED",
                 "reportDigest": "5" * 64,
             }
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
             _write_plan_bundle(root)
 
             payload = adopt_plan(
@@ -825,24 +882,26 @@ class WorkflowPlanAdoptionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state_path = _write_state(
-                root, phase="BLOCKED", blocker={"code": "plan-drift", "reason": "x", "resumePhase": "RUNNING"}
+                root, phase="BLOCKED", blocker=_plan_drift(),
+                schema_version=WORKFLOW_STATE_V7,
             )
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["tasks"][0]["status"] = "ACCEPTED"
             state["tasks"][0]["attempt"] = 1
-            state_path.write_text(json.dumps(state), encoding="utf-8")
-            _write_plan_bundle(root, include_dependent=True)
+            state["tasks"][0].update(acceptanceIds=["AC-01", "AC-02"], evidenceIds=["EV-01", "EV-02"])
+            _write_canonical_fixture(state_path, state)
+            manifest_path = _current_bundle(root, include_dependent=True)
 
             payload = adopt_plan(
                 state_path,
-                manifest_path=root / "plans/package/plan.manifest.json",
+                manifest_path=manifest_path,
                 operation_id="adopt-op",
                 expected_revision=1,
                 source_revision="source-2",
                 reset_tasks=True,
                 preserve_accepted_compatible=True,
-                start_mode="auto-after-freeze",
-                authorized_by="tester",
+                start_mode="approval-required",
+                authorized_by=None,
             )
 
             task = next(item for item in payload["tasks"] if item["id"] == "WS-02")
@@ -856,7 +915,7 @@ class WorkflowPlanAdoptionTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V3)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state.update(schemaVersion="agent-workflow-state.v4", packageRoot=".", operationLedger={})
             task = state["tasks"][0]
@@ -870,7 +929,7 @@ class WorkflowPlanAdoptionTests(unittest.TestCase):
                 write_json_create(root / path, value)
                 task[field] = artifact_identity(root, path, value)
                 accepted_files[path] = (root / path).read_bytes()
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
             _write_plan_bundle(root)
             adopted = adopt_plan(
                 state_path,
@@ -949,12 +1008,12 @@ class WorkflowPlanAdoptionTests(unittest.TestCase):
         )
         for phase, mode, granted, source, code in cases:
             with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
-                state_path = _write_state(Path(tmp), phase=phase)
+                state_path = _write_state(Path(tmp), phase=phase, schema_version=WORKFLOW_STATE_V7)
                 state = json.loads(state_path.read_text(encoding="utf-8"))
                 state["tasks"][0]["status"] = "ACCEPTED"
                 state["startMode"] = mode
                 state["authorization"]["granted"] = granted
-                state_path.write_text(json.dumps(state), encoding="utf-8")
+                _write_canonical_fixture(state_path, state)
                 before = state_path.read_bytes()
                 with self.assertRaises(LifecycleError) as raised:
                     start_execution(
@@ -973,14 +1032,14 @@ class WorkflowPlanAdoptionTests(unittest.TestCase):
         )
         for task_states, expected in cases:
             with self.subTest(tasks=task_states), tempfile.TemporaryDirectory() as tmp:
-                state_path = _write_state(Path(tmp), phase="READY")
+                state_path = _write_state(Path(tmp), phase="READY", schema_version=WORKFLOW_STATE_V7)
                 state = json.loads(state_path.read_text(encoding="utf-8"))
                 template = state["tasks"][0]
                 state["tasks"] = [
                     {**template, "id": f"WS-{i}", "required": required, "status": task_status}
                     for i, (required, task_status) in enumerate(task_states)
                 ]
-                state_path.write_text(json.dumps(state), encoding="utf-8")
+                _write_canonical_fixture(state_path, state)
                 started = start_execution(
                     state_path, operation_id="select-phase", expected_revision=1,
                     source_revision="source", reason="select the next required work",
@@ -991,19 +1050,20 @@ class WorkflowPlanAdoptionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state_path = _write_state(
-                root, phase="BLOCKED", blocker={"code": "plan-drift", "reason": "x", "resumePhase": "RUNNING"}
+                root, phase="BLOCKED", blocker=_plan_drift(),
+                schema_version=WORKFLOW_STATE_V7,
             )
-            _write_plan_bundle(root, include_completion_check=True)
+            manifest_path = _current_bundle(root, include_completion_check=True)
 
             adopt_plan(
                 state_path,
-                manifest_path=root / "plans/package/plan.manifest.json",
+                manifest_path=manifest_path,
                 operation_id="adopt-op",
                 expected_revision=1,
                 source_revision="source-2",
                 reset_tasks=True,
-                start_mode="auto-after-freeze",
-                authorized_by="tester",
+                start_mode="approval-required",
+                authorized_by=None,
             )
 
             stored = json.loads(state_path.read_text(encoding="utf-8"))
@@ -1023,9 +1083,9 @@ class R1054ProtectionTests(unittest.TestCase):
         from agent_lifecycle.workflow.task_transitions import _validate_task_write_scope
         for kind in ('legacy','integrity'):
             with self.subTest(lock=kind),tempfile.TemporaryDirectory() as tmp:
-                root=Path(tmp);state_path=_write_state(root,phase='READY')
+                root=Path(tmp);state_path=_write_state(root,phase='READY', schema_version=_bundle_schema(kind))
                 fields={'readOnly':['references'],'forbiddenWrites':['controller/protected'],'leadOwned':[{'path':'receipts'}]}
-                manifest=_write_authority_bundle(root,kind=kind,global_fields={'leadOwned':[{'path':'controller'}]},task_fields=fields)
+                manifest=_current_bundle(root,kind=kind,global_fields={'leadOwned':[{'path':'controller'}]},task_fields=fields)
                 _adopt_authority_bundle(state_path,manifest);state=json.loads(state_path.read_text());task=state['tasks'][0]
                 for field,value in fields.items():self.assertEqual(task.get(field),value)
                 before=json.loads(json.dumps(state))

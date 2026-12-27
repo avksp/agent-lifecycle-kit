@@ -38,7 +38,8 @@ from agent_lifecycle.workflow.model_usage import (
     validate_task_model_usage_receipt,
     validate_attempt_model_route,
 )
-from tests.workflow.helpers import _model_route, _model_usage_receipt, _write_state
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3, WORKFLOW_STATE_V7
+from tests.workflow.helpers import _model_route, _model_usage_receipt, _write_canonical_fixture, _write_state
 from tests.workflow.limited_usage_fixture_support import install_git_seed
 
 BASE = "work/release-2-16/enforcement-decision"
@@ -75,7 +76,8 @@ def put_artifact(root, path, value):
 
 class DeclaredFixture:
     def __init__(
-        self, root, *, ordinary=False, with_full_task=False, max_attempts=1, registry_capacity=False, initial_cap=1000
+        self, root, *, ordinary=False, with_full_task=False, max_attempts=1, registry_capacity=False, initial_cap=1000,
+        schema_version=WORKFLOW_STATE_V7,
     ):
         self.root = root
         self.revision = install_git_seed(root)
@@ -147,7 +149,7 @@ class DeclaredFixture:
                 },
             )
             self.manifest["planFiles"] = sorted([*self.manifest["planFiles"], capacity_path])
-        self.state_path = _write_state(root, phase="RUNNING", max_attempts=max_attempts)
+        self.state_path = _write_state(root, phase="RUNNING", max_attempts=max_attempts, schema_version=schema_version)
         self.state = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.state.update(
             packageId=self.manifest["package"]["id"],
@@ -201,7 +203,7 @@ class DeclaredFixture:
         self.task.update(status="READY", attempt=0)
         for key in ("attemptRiskExecutionProfile", "attemptModelRoute", "modelRoute"):
             self.task.pop(key, None)
-        put(self.root, "run.state.json", self.state)
+        self.write_state()
         strategy = resolve_execution_strategy(
             manifest=self.manifest,
             lock=json.loads((self.root / "tasks/strategy/plan.lock.json").read_bytes()),
@@ -229,16 +231,22 @@ class DeclaredFixture:
         # independently recomputes and adopts it before the source work begins.
         self.task["modelRoute"] = deepcopy(strategy["modelRoute"])
 
+    def write_state(self):
+        if self.state["schemaVersion"] == WORKFLOW_STATE_V7:
+            _write_canonical_fixture(self.state_path, self.state)
+        else:
+            put(self.root, "run.state.json", self.state)
+
     def freeze(self):
         put(self.root, "tasks/strategy/plan.manifest.json", self.manifest)
         put(self.root, "tasks/strategy/plan.lock.json", build_plan_lock_v2(self.manifest, repository_root=self.root))
         self.state["planDigest"] = canonical_digest(self.manifest)
-        put(self.root, "run.state.json", self.state)
+        self.write_state()
 
     def append_window(self, number, *, bound=False, cap=1000, operation=None, repair_fields=None):
         current = read_coordinator_cost_head(self.root)
         if Path(current["head"]["sourcePath"]).name == "admission.json":
-            self.close_window()
+            self._close_window(current)
             current = read_coordinator_cost_head(self.root)
         window = BASE + "/r" + str(number) + "-fixture"
         start = datetime.now(UTC)
@@ -283,7 +291,9 @@ class DeclaredFixture:
         return ref
 
     def close_window(self, mutate=None):
-        current = read_coordinator_cost_head(self.root)
+        self._close_window(read_coordinator_cost_head(self.root), mutate)
+
+    def _close_window(self, current, mutate=None):
         value = deepcopy(current["source"])
         value.update(
             status="UNAVAILABLE_FULL_HOLD_RETAINED",
@@ -702,7 +712,8 @@ class LimitedUsageTests(unittest.TestCase):
         from tests.workflow.helpers import _fresh_result, _review, _final_audit
 
         with tempfile.TemporaryDirectory() as directory:
-            f = DeclaredFixture(Path(directory).resolve(), ordinary=True)
+            # Synthetic plan has no adopted packet authority for managed result or finalization.
+            f = DeclaredFixture(Path(directory).resolve(), ordinary=True, schema_version=WORKFLOW_STATE_V3)
             with self.subTest(case="mutated-adoption-identity"):
                 strategy = deepcopy(f.strategy)
                 strategy["lineage"]["sourceRevision"] = "different"
@@ -791,7 +802,7 @@ class LimitedUsageTests(unittest.TestCase):
                 # Legacy FINAL_AUDIT fixture exercises the ordinary finalizer;
                 # it is not a v4/native/release acceptance claim.
                 f.state["phase"] = "FINAL_AUDIT"
-                put(f.root, "run.state.json", f.state)
+                f.write_state()
                 audit = _final_audit()
                 audit["completionSignal"]["packageId"] = "release-2-16"
                 audit["planDigest"] = f.state["planDigest"]
@@ -996,7 +1007,8 @@ class LimitedUsageTests(unittest.TestCase):
         from tests.workflow.helpers import _final_audit
 
         with tempfile.TemporaryDirectory() as directory:
-            f = DeclaredFixture(Path(directory).resolve(), with_full_task=True)
+            # Synthetic plan has no adopted packet authority for managed result or finalization.
+            f = DeclaredFixture(Path(directory).resolve(), with_full_task=True, schema_version=WORKFLOW_STATE_V3)
             limited = f.validate()
             path = "work/WS-01/attempt-1/model-usage.json"
             put_artifact(f.root, path, f.receipt)
@@ -1020,7 +1032,7 @@ class LimitedUsageTests(unittest.TestCase):
             put_artifact(f.root, path, receipt)
             other["modelUsageReceipt"] = {**artifact_identity(f.root, path, receipt), "validation": validation}
             f.state["phase"] = "FINAL_AUDIT"
-            put(f.root, "run.state.json", f.state)
+            f.write_state()
             audit = _final_audit()
             audit["planDigest"] = f.state["planDigest"]
             audit["completionSignal"]["packageId"] = "release-2-16"
@@ -1045,9 +1057,10 @@ class LimitedUsageTests(unittest.TestCase):
         from tests.workflow.helpers import _review, _fresh_result
 
         with tempfile.TemporaryDirectory() as directory:
-            f = DeclaredFixture(Path(directory).resolve(), ordinary=True, max_attempts=2)
+            # Synthetic plan has no adopted packet authority for managed result or finalization.
+            f = DeclaredFixture(Path(directory).resolve(), ordinary=True, max_attempts=2, schema_version=WORKFLOW_STATE_V3)
             f.state["budgets"]["remediationMode"] = "ask"
-            put(f.root, "run.state.json", f.state)
+            f.write_state()
             result = start_and_commit_fixture(f)
             original_assurance = deepcopy(f.task["sourceUsageAssurance"])
             original_hold = read_coordinator_cost_head(f.root)["head"]["unknownHolds"]
@@ -3975,7 +3988,7 @@ class ProspectiveAdmissionProcedureTests(unittest.TestCase):
         # uniqueness is independent of eligibility, scope or later source receipt.
         original = read_coordinator_cost_head(f.root)["source"]["sourceUsageBinding"]
         f.task["attemptModelRoute"]["operationId"] = original["semanticOperationId"]
-        put(f.root, "run.state.json", f.state)
+        f.write_state()
         changed = deepcopy(admission)
         changed["sourceUsageBinding"]["semanticOperationId"] = original["semanticOperationId"]
         with self.assertRaises(LifecycleError) as caught:
@@ -4013,7 +4026,7 @@ class ProspectiveAdmissionProcedureTests(unittest.TestCase):
                 f.state["runDeadlineAt"] = deadline.isoformat()
             elif expired == "attempt":
                 f.task["attemptDeadlineAt"] = deadline.isoformat()
-            put(f.root, "run.state.json", f.state)
+            f.write_state()
             observations = iter([live, deadline])
 
             class AdvancingClock(datetime):

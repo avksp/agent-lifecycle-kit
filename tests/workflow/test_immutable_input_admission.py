@@ -48,7 +48,8 @@ def marked(requirement="NONE"):
 
 
 def accepted_marked_fixture(root):
-    state_path = helpers._write_state(root, phase="BLOCKED", blocker={"code": "plan-drift", "reason": "x", "resumePhase": "RUNNING"})
+    # Unsigned legacy adoption uses auto-after-freeze without an approval step.
+    state_path = helpers._write_state(root, phase="BLOCKED", schema_version=helpers.WORKFLOW_STATE_V3, blocker={"code": "plan-drift", "reason": "x", "resumePhase": "RUNNING"})
     plan, policy, registry = adoption._a5_policies()
     manifest = adoption._write_authority_bundle(root, global_fields={"immutableInput": plan}, task_fields={"immutableInput": policy})
     boundary = root / "profiles/immutable-input-adapter-capabilities.v1.json"
@@ -66,7 +67,8 @@ def accepted_marked_fixture(root):
 
 
 def accepted_unmarked_fixture(root, *, pre_execution_repeat=False):
-    state_path = helpers._write_state(root, phase="BLOCKED", blocker={
+    # Unsigned legacy adoption uses auto-after-freeze without an approval step.
+    state_path = helpers._write_state(root, phase="BLOCKED", schema_version=helpers.WORKFLOW_STATE_V3, blocker={
         "code": "plan-drift", "reason": "x", "resumePhase": "RUNNING"})
     manifest = adoption._write_authority_bundle(root)
     adoption._adopt_authority_bundle(state_path, manifest)
@@ -790,7 +792,7 @@ class A5TaskAdmissionTests(unittest.TestCase):
         for request in (None, {"schemaVersion": "agent-a5-invocation-request.v1", "requestedProtection": "NONE"}):
             with self.subTest(request=request), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                state_path = helpers._write_state(root, phase="RUNNING")
+                state_path = helpers._write_state(root, phase="RUNNING", schema_version=helpers.WORKFLOW_STATE_V7)
                 ordinary = start_task(state_path, task_id="WS-01", operation_id="ordinary", expected_revision=1, source_revision="source", reason="test", immutable_input_request=request)
                 self.assertEqual(ordinary["tasks"][0]["status"], "RUNNING")
                 stored = json.loads(state_path.read_text())
@@ -798,7 +800,7 @@ class A5TaskAdmissionTests(unittest.TestCase):
                 self.assertFalse((root / "plans").exists())
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = helpers._write_state(root, phase="RUNNING")
+            state_path = helpers._write_state(root, phase="RUNNING", schema_version=helpers.WORKFLOW_STATE_V7)
             before = adoption._tree_bytes(root)
             with patch("agent_lifecycle.workflow.task_start.clear_task_risk_profile") as helper, self.assertRaises(LifecycleError) as raised:
                 start_task(state_path, task_id="WS-01", operation_id="strong", expected_revision=1, source_revision="source", reason="test", immutable_input_request={"schemaVersion": "agent-a5-invocation-request.v1", "requestedProtection": "STRONG_A5"})
@@ -896,7 +898,8 @@ class A5TaskAdmissionTests(unittest.TestCase):
         for consumer, alteration in ((c, a) for c in ("result", "acceptance") for a in ("strip", "source", "operation", "revision", "package")):
             with self.subTest(consumer=consumer, alteration=alteration), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                state_path = helpers._write_state(root, phase="BLOCKED", blocker={"code": "plan-drift", "reason": "x", "resumePhase": "RUNNING"})
+                # Unsigned legacy adoption uses auto-after-freeze without an approval step.
+                state_path = helpers._write_state(root, phase="BLOCKED", schema_version=helpers.WORKFLOW_STATE_V3, blocker={"code": "plan-drift", "reason": "x", "resumePhase": "RUNNING"})
                 plan, policy, registry = adoption._a5_policies()
                 manifest = adoption._write_authority_bundle(root, global_fields={"immutableInput": plan}, task_fields={"immutableInput": policy})
                 boundary = root / "profiles/immutable-input-adapter-capabilities.v1.json"
@@ -972,7 +975,8 @@ class A5TaskAdmissionTests(unittest.TestCase):
     def test_real_public_denial_keeps_state_events_and_helpers_untouched(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = helpers._write_state(root, phase="BLOCKED", blocker={"code": "plan-drift", "reason": "x", "resumePhase": "RUNNING"})
+            # Unsigned legacy adoption uses auto-after-freeze without an approval step.
+            state_path = helpers._write_state(root, phase="BLOCKED", schema_version=helpers.WORKFLOW_STATE_V3, blocker={"code": "plan-drift", "reason": "x", "resumePhase": "RUNNING"})
             manifest = adoption._write_authority_bundle(root)
             adoption._adopt_authority_bundle(state_path, manifest)
             helpers.start_execution(state_path, operation_id="run", expected_revision=2, source_revision="source-2", reason="test")

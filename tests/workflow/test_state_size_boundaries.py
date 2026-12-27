@@ -14,11 +14,18 @@ from agent_lifecycle.contracts.canonical import (
     load_json_object,
     prepare_json_object,
 )
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3, WORKFLOW_STATE_V7
 from agent_lifecycle.workflow.checkpoint_gate import prepare_checkpoint_gate
 from agent_lifecycle.workflow.events import prepare_event
 from agent_lifecycle.workflow.operation_kernel import commit_state
 from agent_lifecycle.workflow.state import load_state, write_state_replace
 from tests.workflow.helpers import _write_state
+
+# Reference storage reports capacity before the legacy JSON writer runs.
+_CAPACITY_CASES = (
+    (WORKFLOW_STATE_V3, "json-input-too-large"),
+    (WORKFLOW_STATE_V7, "workflow-storage-capacity-exceeded"),
+)
 
 
 class StateSizeBoundaryTests(unittest.TestCase):
@@ -33,8 +40,8 @@ class StateSizeBoundaryTests(unittest.TestCase):
             prepare_json_object(value)
         self.assertEqual(caught.exception.code, "json-input-too-large")
 
-    def fixture(self, root):
-        path = _write_state(root, phase="RUNNING")
+    def fixture(self, root, *, schema_version=WORKFLOW_STATE_V7):
+        path = _write_state(root, phase="RUNNING", schema_version=schema_version)
         state = load_state(path)
         state["contextCheckpointPolicy"] = {
             "enabled": True,
@@ -74,25 +81,29 @@ class StateSizeBoundaryTests(unittest.TestCase):
             self.assert_untouched(root, path, before)
 
     def test_new_ledger_record_cannot_make_a_readable_state_unreadable(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            path, state = self.fixture(root)
-            state["operationLedger"] = {
-                f"prior-{index}": {"eventType": "historical", "stateRevision": 1, "recordedAt": "2026-01-01T00:00:00Z"}
-                for index in range(7000)
-            }
-            state["lastReason"] = ""
-            remainder = MAX_JSON_INPUT_BYTES - len(canonical_bytes(state)) - 1 - 20
-            self.assertGreater(remainder, 0)
-            state["lastReason"] = "x" * remainder
-            write_state_replace(path, state)
-            before = path.read_bytes()
-            self.assertEqual(len(before), MAX_JSON_INPUT_BYTES - 20)
-            with self.assertRaises(LifecycleError) as caught:
-                commit_state(path, state, operation_id="next-record", event_type="size-test", payload={})
-            self.assertEqual(caught.exception.code, "json-input-too-large")
-            self.assert_untouched(root, path, before)
-            self.assertEqual(len(load_state(path)["operationLedger"]), 7000)
+        for schema, expected_code in _CAPACITY_CASES:
+            with self.subTest(schema=schema), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path, state = self.fixture(root, schema_version=schema)
+                # Stay below the v7 operation count limit to isolate the byte limit.
+                entries = 2000 if schema == WORKFLOW_STATE_V7 else 7000
+                state["operationLedger"] = {
+                    f"prior-{index}": {"eventType": "historical", "stateRevision": 1, "recordedAt": "2026-01-01T00:00:00Z"}
+                    for index in range(entries)
+                }
+                state["lastReason"] = ""
+                remainder = MAX_JSON_INPUT_BYTES - len(canonical_bytes(state)) - 1 - 20
+                self.assertGreater(remainder, 0)
+                state["lastReason"] = "x" * remainder
+                write_state_replace(path, state)
+                before = path.read_bytes()
+                self.assertEqual(len(before), MAX_JSON_INPUT_BYTES - 20)
+                self.assertEqual(len(load_state(path)["operationLedger"]), entries)
+                with self.assertRaises(LifecycleError) as caught:
+                    commit_state(path, state, operation_id="next-record", event_type="size-test", payload={})
+                self.assertEqual(caught.exception.code, expected_code)
+                self.assert_untouched(root, path, before)
+                self.assertEqual(len(load_state(path)["operationLedger"]), entries)
 
     def test_deep_event_payload_refuses_before_checkpoint_or_state_write(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -134,41 +145,43 @@ class StateSizeBoundaryTests(unittest.TestCase):
         from agent_lifecycle.workflow import pause_for_budget_decision, start_task
         from tests.workflow.helpers import _budget_policy, _model_route, _model_usage_receipt, _set_task_model_route
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            path = _write_state(root, phase="RUNNING")
-            route = _model_route()
-            _set_task_model_route(path, route)
-            start_task(
-                path,
-                task_id="WS-01",
-                operation_id="start",
-                expected_revision=1,
-                source_revision="source",
-                reason="unit",
-            )
-            receipt = _model_usage_receipt(route)
-            receipt["usage"]["billableTokens"] = route["maxBillableTokens"] + 1
-            write_json_create(root / "usage.json", receipt)
-            write_json_create(root / "policy.json", _budget_policy(mode="manual"))
-            before = self.near_limit(path)
-            events = (root / "events.jsonl").read_bytes()
-            with self.assertRaises(LifecycleError) as caught:
-                pause_for_budget_decision(
+        for schema, expected_code in _CAPACITY_CASES:
+            with self.subTest(schema=schema), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path = _write_state(root, phase="RUNNING", schema_version=schema)
+                route = _model_route()
+                _set_task_model_route(path, route)
+                start_task(
                     path,
                     task_id="WS-01",
-                    operation_id="over-limit",
-                    expected_revision=2,
+                    operation_id="start",
+                    expected_revision=1,
                     source_revision="source",
-                    usage_receipt_path="usage.json",
-                    budget_policy_path="policy.json",
-                    decision_receipt_path="decision.json",
-                    reason="unit overrun",
+                    reason="unit",
                 )
-            self.assertEqual(caught.exception.code, "json-input-too-large")
-            self.assertEqual(path.read_bytes(), before)
-            self.assertEqual((root / "events.jsonl").read_bytes(), events)
-            self.assertFalse((root / "decision.json").exists())
+                receipt = _model_usage_receipt(route)
+                receipt["usage"]["billableTokens"] = route["maxBillableTokens"] + 1
+                write_json_create(root / "usage.json", receipt)
+                write_json_create(root / "policy.json", _budget_policy(mode="manual"))
+                before = self.near_limit(path)
+                self.assertEqual(load_state(path)["schemaVersion"], schema)
+                events = (root / "events.jsonl").read_bytes()
+                with self.assertRaises(LifecycleError) as caught:
+                    pause_for_budget_decision(
+                        path,
+                        task_id="WS-01",
+                        operation_id="over-limit",
+                        expected_revision=2,
+                        source_revision="source",
+                        usage_receipt_path="usage.json",
+                        budget_policy_path="policy.json",
+                        decision_receipt_path="decision.json",
+                        reason="unit overrun",
+                    )
+                self.assertEqual(caught.exception.code, expected_code)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual((root / "events.jsonl").read_bytes(), events)
+                self.assertFalse((root / "decision.json").exists())
 
     def test_oversized_finalization_does_not_create_its_proof_sidecar(self) -> None:
         from agent_lifecycle.contracts import write_json_create
@@ -177,7 +190,8 @@ class StateSizeBoundaryTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            path = _write_state(root, phase="FINAL_AUDIT")
+            # Direct finalization without a previously applied audit is a legacy path.
+            path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V3)
             state = load_state(path)
             state["tasks"][0].update(
                 status="ACCEPTED",
@@ -235,7 +249,7 @@ class StateSizeBoundaryTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            fixture = DeclaredFixture(root)
+            fixture = DeclaredFixture(root, schema_version=WORKFLOW_STATE_V3)
             fixture.task["status"] = "ACCEPTED"
             fixture.state["phase"] = "FINAL_AUDIT"
             fixture.append_window(398, cap=3000)

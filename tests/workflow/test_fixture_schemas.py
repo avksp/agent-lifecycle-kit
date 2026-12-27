@@ -14,6 +14,7 @@ from agent_lifecycle.contracts.canonical import canonical_bytes
 from agent_lifecycle.contracts.workflow_state_schemas import (
     RUN_PHASES,
     WORKFLOW_STATE_SCHEMAS,
+    WORKFLOW_STATE_V3,
     WORKFLOW_STATE_V7,
     validate_workflow_state,
 )
@@ -23,6 +24,20 @@ from tests.workflow.helpers import _fresh_result, _initialize_managed_git_state,
 
 
 class WorkflowFixtureSchemaTests(unittest.TestCase):
+    def test_write_state_defaults_to_canonical_v7_and_explicit_v3_remains_legacy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write_state(Path(tmp), phase="RUNNING")
+            raw = path.read_bytes()
+            state = json.loads(raw)
+            self.assertEqual(state["schemaVersion"], WORKFLOW_STATE_V7)
+            self.assertEqual(raw, canonical_bytes(state) + b"\n")
+            self.assertIs(validate_workflow_state(state, allow_legacy=False), state)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write_state(Path(tmp), phase="RUNNING", schema_version=WORKFLOW_STATE_V3)
+            state = json.loads(path.read_bytes())
+            self.assertEqual(state["schemaVersion"], WORKFLOW_STATE_V3)
+
     def test_write_state_v7_loads_and_validates_for_every_phase(self) -> None:
         validator = Draft202012Validator(WORKFLOW_STATE_SCHEMAS[WORKFLOW_STATE_V7])
         for phase in sorted(RUN_PHASES):

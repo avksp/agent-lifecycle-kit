@@ -19,7 +19,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def managed_fixture(root):
-    state_path = helpers._write_state(root, phase="BLOCKED", blocker={"code": "plan-drift", "reason": "x", "resumePhase": "RUNNING"})
+    # Unsigned legacy adoption uses auto-after-freeze without an approval step.
+    state_path = helpers._write_state(root, phase="BLOCKED", schema_version=helpers.WORKFLOW_STATE_V3, blocker={"code": "plan-drift", "reason": "x", "resumePhase": "RUNNING"})
     manifest_path = adoption._write_authority_bundle(root)
     adoption._adopt_authority_bundle(state_path, manifest_path)
     helpers.start_execution(state_path, operation_id="run", expected_revision=2, source_revision="source-2", reason="test")

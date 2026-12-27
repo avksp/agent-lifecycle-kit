@@ -16,6 +16,15 @@ outside project outputs and source snapshots. They remain after release and are
 never stolen on the basis of age. A surviving lock file is not a held lock.
 Lock acquisition is bounded; release happens on normal exit or process death.
 
+Writers using different home directories also coordinate through the OS.
+On POSIX the writer locks the state directory, or its nearest existing
+parent during creation. It checks ancestor locks before reading state.
+This can serialize different workflows in one directory. Windows uses a
+global named mutex keyed by the normalized state path. These locks create
+no project files. Access errors stop the mutation. Older clients only take
+the profile lock, so all writers using different profiles must be upgraded
+before sharing a workflow. This guarantee covers cooperating local writers.
+
 The kernel prepares the complete next state, operation record, event and
 checkpoint metadata before writing artifacts or checkpoints. JSON must fit
 the existing 1,048,576-byte reader and nesting limit of 128. Rejection reports

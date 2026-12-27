@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3
 from agent_lifecycle.workflow.artifact_builders import (
     build_authored_artifact,
     create_artifact,
@@ -109,7 +110,7 @@ class ArtifactBuilderTests(unittest.TestCase):
     def test_task_builder_uses_existing_lineage_worker_and_item_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state = json.loads(_write_state(root, phase="RUNNING").read_bytes())
+            state = json.loads(_write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V3).read_bytes())
             state.update(schemaVersion="agent-workflow-state.v4", operationLedger={})
             state["tasks"][0].update(status="RUNNING", attempt=1)
             value = {

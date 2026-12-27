@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import json
 import multiprocessing
+import os
 import tempfile
 import unittest
+from contextvars import copy_context
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_lifecycle.contracts import LifecycleError
-from agent_lifecycle.workflow import block_run
+from agent_lifecycle.contracts import LifecycleError, process_lock
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3, WORKFLOW_STATE_V7
+from agent_lifecycle.workflow import block_run, operation_kernel
+from agent_lifecycle.workflow.events import read_events
 from agent_lifecycle.workflow.state import load_state, write_state_replace
+from agent_lifecycle.workflow.transactions import workflow_transaction_context
 from tests.workflow.helpers import _write_state
 
 
@@ -25,11 +30,107 @@ def _contending_writer(path, barrier, results, name):
         results.put((name, error.code))
 
 
+def _isolated_writer(path, home, observed, results):
+    os.environ.update(HOME=home, USERPROFILE=home)
+    wait = process_lock.wait_for_retry
+
+    def observe(deadline):
+        observed.set()
+        wait(deadline)
+
+    try:
+        with patch.object(process_lock, "wait_for_retry", observe):
+            block_run(path, operation_id="second", expected_revision=1, blocker_code="test", reason="contention")
+        results.put("PASS")
+    except LifecycleError as error:
+        results.put(error.code)
+    finally:
+        observed.set()
+
+
 class OperationConcurrencyTests(unittest.TestCase):
     def test_two_processes_commit_once_with_one_stale_revision(self) -> None:
+        self._assert_single_commit(WORKFLOW_STATE_V3)
+
+    def test_current_state_commits_once_with_one_stale_revision(self) -> None:
+        self._assert_single_commit(WORKFLOW_STATE_V7)
+
+    def test_current_writers_with_distinct_homes_share_exclusion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
+            root = Path(tmp).resolve()
+            path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
+            context = multiprocessing.get_context("spawn")
+            observed, results = context.Event(), context.Queue()
+            child = context.Process(target=_isolated_writer, args=(path, home, observed, results))
+            append = operation_kernel.append_event
+
+            def interleave(**kwargs):
+                child.start()
+                self.assertTrue(observed.wait(timeout=15), "second writer neither contended nor completed")
+                return append(**kwargs)
+
+            try:
+                with patch.object(operation_kernel, "append_event", interleave):
+                    block_run(path, operation_id="first", expected_revision=1, blocker_code="test", reason="contention")
+                self.assertEqual(results.get(timeout=15), "state-revision-mismatch")
+                child.join(timeout=10)
+                self.assertEqual(child.exitcode, 0)
+            finally:
+                if child.is_alive():
+                    child.terminate()
+                    child.join(timeout=10)
+                results.close()
+            final = load_state(path)
+            self.assertEqual(final["stateRevision"], 2)
+            self.assertEqual(set(final["operationLedger"]), {"first"})
+            events = list(read_events(root / "events.jsonl"))
+            self.assertEqual([(e["stateRevision"], e["operationId"]) for e in events], [(2, "first")])
+
+    def test_expired_copied_context_cannot_reenter_after_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "absent.json"
+            with workflow_transaction_context(path):
+                captured = copy_context()
+                with workflow_transaction_context(path):
+                    self.assertFalse(path.exists())
+
+            def reuse():
+                with workflow_transaction_context(path):
+                    self.fail("expired ownership bypassed lock acquisition")
+
+            denied = LifecycleError("process-lock-unavailable", "probe")
+            with patch("agent_lifecycle.workflow.transactions.exclusive_process_lock", side_effect=denied):
+                with self.assertRaises(LifecycleError) as caught:
+                    captured.run(reuse)
+            self.assertIs(caught.exception, denied)
+
+    def test_nested_case_fold_collision_does_not_share_ownership(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            first = root / "Straße" / "state.json"
+            second = root / "STRASSE" / "state.json"
+            self.assertEqual(first.as_posix().casefold(), second.as_posix().casefold())
+            with workflow_transaction_context(first):
+                with self.assertRaises(LifecycleError) as caught, workflow_transaction_context(second):
+                    self.fail("distinct canonical targets reused one transaction")
+                self.assertEqual(caught.exception.code, "workflow-storage-invalid")
+
+    def test_current_state_rejects_case_alias_of_pinned_storage_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write_state(Path(tmp), phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
+            alias = path.with_name(path.name.upper())
+            if not alias.exists() or not alias.samefile(path):
+                self.skipTest("requires a case-insensitive filesystem")
+            before = path.read_bytes()
+            with self.assertRaises(LifecycleError) as caught:
+                load_state(alias)
+            self.assertEqual(caught.exception.code, "workflow-storage-invalid")
+            self.assertEqual(path.read_bytes(), before)
+
+    def _assert_single_commit(self, schema_version: str) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            path = _write_state(root, phase="RUNNING")
+            path = _write_state(root, phase="RUNNING", schema_version=schema_version)
             state = load_state(path)
             state["contextCheckpointPolicy"] = {
                 "enabled": True,
@@ -41,7 +142,7 @@ class OperationConcurrencyTests(unittest.TestCase):
             context = multiprocessing.get_context("spawn")
             barrier, results = context.Barrier(3), context.Queue()
             alias = path.with_name(path.name.upper())
-            second_path = alias if alias.exists() else path
+            second_path = alias if schema_version == WORKFLOW_STATE_V3 and alias.exists() else path
             children = [
                 context.Process(target=_contending_writer, args=(str(selected), barrier, results, name))
                 for name, selected in (("writer-a", path), ("writer-b", second_path))
@@ -74,7 +175,7 @@ class OperationConcurrencyTests(unittest.TestCase):
         for legacy in (True, False):
             with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                path = _write_state(root, phase="RUNNING")
+                path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
                 row = {"stateRevision": 1}
                 if not legacy:
                     row["schemaVersion"] = "agent-workflow-event.v1"
@@ -96,7 +197,7 @@ class OperationConcurrencyTests(unittest.TestCase):
     def test_append_then_replace_failure_releases_lock_and_refuses_replay(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            path = _write_state(root, phase="RUNNING")
+            path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             before = path.read_bytes()
             with patch("agent_lifecycle.workflow.operation_kernel.write_state_replace", side_effect=OSError("disk")):
                 with self.assertRaises(OSError):
@@ -113,7 +214,7 @@ class OperationConcurrencyTests(unittest.TestCase):
         for revision in (2, 3):
             with self.subTest(revision=revision), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                path = _write_state(root, phase="RUNNING")
+                path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
                 block_run(path, operation_id="original", expected_revision=1, blocker_code="test", reason="test")
                 event_path = root / "events.jsonl"
                 event = json.loads(event_path.read_text())
@@ -131,7 +232,7 @@ class OperationConcurrencyTests(unittest.TestCase):
         for expired in (False, True):
             with self.subTest(expired=expired), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                path = _write_state(root, phase="RUNNING")
+                path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
                 state = load_state(path)
                 if expired:
                     state["authorization"]["expiresAt"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()

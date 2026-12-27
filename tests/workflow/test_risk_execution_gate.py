@@ -6,11 +6,14 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V7
+
 try:
     from .helpers import (
         LifecycleError,
         _model_usage_receipt,
         _result,
+        _write_canonical_fixture,
         _write_state,
         canonical_digest,
         commit_task_result,
@@ -22,6 +25,7 @@ except ImportError:
         LifecycleError,
         _model_usage_receipt,
         _result,
+        _write_canonical_fixture,
         _write_state,
         canonical_digest,
         commit_task_result,
@@ -34,7 +38,7 @@ class RiskExecutionGateTests(unittest.TestCase):
     def test_task_start_persists_validated_profile_and_caps_attempt_deadline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING")
+            state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             profile = _risk_profile(operation_id="start-op")
             profile_path = "work/WS-01/risk-profile.json"
             write_json_create(root / profile_path, profile)
@@ -191,7 +195,7 @@ class RiskExecutionGateTests(unittest.TestCase):
     def test_recomputed_profile_digest_cannot_disable_usage_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING")
+            state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             profile = _risk_profile(operation_id="start-op")
             profile["usageEvidence"]["hostAttestationRequired"] = False
             profile["profileDigest"] = canonical_digest({key: value for key, value in profile.items() if key != "profileDigest"})
@@ -214,7 +218,7 @@ class RiskExecutionGateTests(unittest.TestCase):
     def test_retry_without_profile_drops_prior_risk_authority(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING", max_attempts=2)
+            state_path = _write_state(root, phase="RUNNING", max_attempts=2, schema_version=WORKFLOW_STATE_V7)
             profile = _risk_profile(operation_id="start-op")
             profile_path = "work/WS-01/risk-profile.json"
             write_json_create(root / profile_path, profile)
@@ -229,7 +233,7 @@ class RiskExecutionGateTests(unittest.TestCase):
             )
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["tasks"][0]["status"] = "REWORK"
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
 
             start_task(
                 state_path,
@@ -247,7 +251,7 @@ class RiskExecutionGateTests(unittest.TestCase):
     def test_profile_lineage_drift_is_rejected_before_state_commit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING")
+            state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             profile = _risk_profile(operation_id="other-op")
             profile_path = "work/WS-01/risk-profile.json"
             write_json_create(root / profile_path, profile)
@@ -336,7 +340,7 @@ def _risk_profile(*, operation_id: str) -> dict:
 
 
 def _started_risk_attempt(root: Path) -> tuple[Path, dict, str, str]:
-    state_path = _write_state(root, phase="RUNNING")
+    state_path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
     profile = _risk_profile(operation_id="start-op")
     profile_path = "work/WS-01/risk-profile.json"
     write_json_create(root / profile_path, profile)

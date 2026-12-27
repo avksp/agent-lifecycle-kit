@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest
 from agent_lifecycle.contracts.operator_signature_schemas import operator_authority_marker
-from agent_lifecycle.contracts.workflow_state_schemas import validate_workflow_state
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3, validate_workflow_state
 from agent_lifecycle.contracts.workflow_storage import persist_storage, prepare_storage
 from agent_lifecycle.contracts.workflow_state_authority import read_workflow_authority
 from tests.contracts.test_review_remedy_authority import authority
@@ -31,7 +31,7 @@ class OperatorSignatureCompatibilityTests(unittest.TestCase):
             start_mode = "approval-required" if case in {"missing-freeze-signature", "composed-v6"} else case
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                path = _write_state(root, phase="READY")
+                path = _write_state(root, phase="READY", schema_version=WORKFLOW_STATE_V3)
                 manifest_path = _write_authority_bundle(root, kind="integrity")
                 m = json.loads(manifest_path.read_bytes())
                 m["baseRevision"] = {"sha": "source-2", "ref": "synthetic"}

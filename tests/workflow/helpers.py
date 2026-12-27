@@ -44,9 +44,9 @@ def _write_state(
     phase: str,
     blocker: dict | None = None,
     max_attempts: int = 1,
-    schema_version: str = WORKFLOW_STATE_V3,
+    schema_version: str = WORKFLOW_STATE_V7,
 ) -> Path:
-    """Write a legacy fixture by default. Explicit v7 blockers must be typed."""
+    """Write a canonical v7 fixture by default. Explicit v7 blockers must be typed."""
 
     if schema_version not in {WORKFLOW_STATE_V3, WORKFLOW_STATE_V7}:
         raise ValueError(f"unsupported fixture schema_version: {schema_version}")
@@ -233,6 +233,36 @@ def _initialize_managed_git_state(
     else:
         state_path.write_text(json.dumps(state), encoding="utf-8")
     return revision
+
+
+def _bind_managed_git_fixture(root: Path, state: dict, manifest: dict) -> None:
+    from agent_lifecycle.compiler.task_packets import _index, _packet, _packet_record
+
+    digest = canonical_digest(manifest)
+    state["planDigest"] = digest
+    manifest_path = root / state["manifestPath"]
+    _write_canonical_fixture(manifest_path, manifest)
+    lock_path = root / manifest["package"]["planArtifactRoot"] / "plan.lock.json"
+    lock = json.loads(lock_path.read_bytes())
+    _write_canonical_fixture(lock_path, {**lock, "manifestHash": digest})
+    directory = Path(manifest["package"]["artifactRoot"]) / "workflow" / "task-packets"
+    records = []
+    for task, workstream in zip(state["tasks"], manifest["workstreams"], strict=True):
+        packet = _packet(manifest, digest, workstream, execution_strategy=None)
+        task["packet"] = record = _packet_record(directory, packet)
+        _write_canonical_fixture(root / record["path"], packet)
+        records.append(record)
+    index = _index(manifest, digest, directory, records)
+    index_path = directory / "index.json"
+    _write_canonical_fixture(root / index_path, index)
+    state["packetSet"] = {
+        "path": index_path.as_posix(),
+        "sha256": canonical_digest(index),
+        "bytes": (root / index_path).stat().st_size,
+        "manifestDigest": digest,
+        "packetSetHash": index["packetSetHash"],
+        "planLockSha256": hashlib.sha256(lock_path.read_bytes()).hexdigest(),
+    }
 
 
 def _fresh_result(root: Path, state_path: Path, *, attempt: int) -> dict:
@@ -522,6 +552,31 @@ def _review(*, attempt: int, result_hash: str, plan_digest: str = "0" * 64) -> d
         "findings": [],
         "summary": "accepted",
     }
+
+
+def _apply_accepted_audit(state_path: Path, audit: dict, *, path: str = "final/final-audit.json", operation_id: str = "finalize-op") -> dict:
+    """Bind the fixture audit to its run before testing the separate finalize operation."""
+    from agent_lifecycle.workflow import apply_final_audit_outcome
+    from tests.contracts.test_operator_signature import envelope
+
+    state = json.loads(state_path.read_bytes())
+    report = {**audit, **{key: state[key] for key in ("runId", "packageId", "sourceRevision")}}
+    write_json_create(state_path.parent / path, report)
+    apply_final_audit_outcome(
+        state_path,
+        operation_id="apply-accepted-audit",
+        expected_revision=1,
+        source_revision=state["sourceRevision"],
+        final_audit_path=path,
+        verdict="ACCEPTED",
+        reason="independent fixture review",
+    )
+    updated = json.loads(state_path.read_bytes())
+    write_json_create(
+        state_path.parent / (path + ".operator-signature.json"),
+        envelope(updated, "accept", operation_id=operation_id, subject=report),
+    )
+    return report
 
 
 def _final_audit() -> dict:

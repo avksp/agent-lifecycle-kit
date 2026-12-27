@@ -7,11 +7,14 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V7  # noqa: E402
+
 try:
-    from .helpers import *  # noqa: F401,F403,E402
+    from .helpers import _apply_accepted_audit, _final_audit, _write_canonical_fixture, _write_state
 except ImportError:
-    from helpers import *  # noqa: F401,F403,E402
+    from helpers import _apply_accepted_audit, _final_audit, _write_canonical_fixture, _write_state
 
 from agent_lifecycle.audit.proof_integrity import (  # noqa: E402
     build_finding_identity,
@@ -21,26 +24,28 @@ from agent_lifecycle.audit.proof_integrity import (  # noqa: E402
     build_receipt_hash_chain,
     build_root_cause_evidence,
 )
+from agent_lifecycle.contracts import LifecycleError, canonical_digest, write_json_create  # noqa: E402
+from agent_lifecycle.workflow import finalize_run  # noqa: E402
 
 
 class FinalProofIntegrityTests(unittest.TestCase):
     def test_finalize_run_fails_closed_when_required_receipt_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
             _accept_only_task(state_path)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["proofIntegrityRequired"] = True
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
             audit = _final_audit()
             audit["proofIntegrityRequired"] = True
-            write_json_create(root / "final/final-audit.json", audit)
+            _apply_accepted_audit(state_path, audit)
 
             with self.assertRaises(LifecycleError) as raised:
                 finalize_run(
                     state_path,
                     operation_id="finalize-op",
-                    expected_revision=1,
+                    expected_revision=2,
                     source_revision="source",
                     final_audit_path="final/final-audit.json",
                     proof_path="final/proof.json",
@@ -52,11 +57,11 @@ class FinalProofIntegrityTests(unittest.TestCase):
     def test_finalize_run_embeds_valid_proof_integrity_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
             _accept_only_task(state_path)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["proofIntegrityRequired"] = True
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
             finding, root_cause, fix_impact, receipt = _proof_integrity_receipt()
             audit = _final_audit()
             audit["proofIntegrityRequired"] = True
@@ -67,13 +72,13 @@ class FinalProofIntegrityTests(unittest.TestCase):
                 "requiredFixImpactDigests": [fix_impact["impactDigest"]],
                 "requiredEvidenceIds": ["EV-ROOT", "EV-FIX"],
             }
-            write_json_create(root / "final/final-audit.json", audit)
+            _apply_accepted_audit(state_path, audit)
             write_json_create(root / "final/proof-integrity.json", receipt)
 
             payload = finalize_run(
                 state_path,
                 operation_id="finalize-op",
-                expected_revision=1,
+                expected_revision=2,
                 source_revision="source",
                 final_audit_path="final/final-audit.json",
                 proof_path="final/proof.json",
@@ -91,25 +96,25 @@ class FinalProofIntegrityTests(unittest.TestCase):
     def test_finalize_run_rejects_missing_required_finding_identity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="FINAL_AUDIT")
+            state_path = _write_state(root, phase="FINAL_AUDIT", schema_version=WORKFLOW_STATE_V7)
             _accept_only_task(state_path)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["proofIntegrityRequired"] = True
-            state_path.write_text(json.dumps(state), encoding="utf-8")
+            _write_canonical_fixture(state_path, state)
             finding, _root_cause, _fix_impact, receipt = _proof_integrity_receipt()
             receipt["findings"] = []
             receipt["receiptDigest"] = canonical_digest({key: value for key, value in receipt.items() if key != "receiptDigest"})
             audit = _final_audit()
             audit["proofIntegrityRequired"] = True
             audit["proofIntegrityEvidence"] = {"required": True, "requiredFindingIds": [finding["findingId"]]}
-            write_json_create(root / "final/final-audit.json", audit)
+            _apply_accepted_audit(state_path, audit)
             write_json_create(root / "final/proof-integrity.json", receipt)
 
             with self.assertRaises(LifecycleError) as raised:
                 finalize_run(
                     state_path,
                     operation_id="finalize-op",
-                    expected_revision=1,
+                    expected_revision=2,
                     source_revision="source",
                     final_audit_path="final/final-audit.json",
                     proof_path="final/proof.json",
@@ -125,7 +130,7 @@ def _accept_only_task(state_path: Path) -> None:
     state["tasks"][0]["status"] = "ACCEPTED"
     state["tasks"][0]["attempt"] = 1
     state["tasks"][0]["review"] = {"path": "work/WS-01/attempt-1/task-review.json", "sha256": "3" * 64, "bytes": 10}
-    state_path.write_text(json.dumps(state), encoding="utf-8")
+    _write_canonical_fixture(state_path, state)
 
 
 def _proof_integrity_receipt() -> tuple[dict, dict, dict, dict]:
