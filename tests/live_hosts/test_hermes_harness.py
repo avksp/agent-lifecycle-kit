@@ -249,6 +249,26 @@ class HermesHarnessTests(unittest.TestCase):
                 self.assertFalse(diagnostic_dir.exists())
                 self.assertFalse(receipt.exists())
 
+    def test_provider_fallback_requires_successful_unambiguous_login(self) -> None:
+        result = hermes_harness.CommandResult
+        for code, stdout, stderr, expected in (
+            (0, "custom:pool: logged in\n  auth_type: oauth", "", True),
+            (0, "test-provider: not logged in", "", False),
+            (0, "test-provider: logged out: logged in", "", False),
+            (0, "test-provider: exhausted: logged in", "", False),
+            (1, "test-provider: logged in", "", False),
+            (0, "", "test-provider: logged in", False),
+            (0, "test-provider: logged in", "not logged in", False),
+            (0, "test-provider: logged in", "rate-limited", False),
+            (0, "test-provider: logged in\n  exhausted", "", False),
+            (0, "test-provider: logged out\ntest-provider: logged in", "", False),
+        ):
+            with self.subTest(code=code, stdout=stdout, stderr=stderr):
+                responses = [result(0, "custom:pool", "", 0), result(code, stdout, stderr, 0)]
+                with patch.object(hermes_harness, "run_command_capture", side_effect=responses):
+                    report = hermes_harness.check_hermes_auth("hermes", status_result={"returncode": 1})
+                self.assertIs(report["authenticated"], expected)
+
     def test_auth_status_parser_accepts_only_usable_pooled_credentials(self) -> None:
         self.assertTrue(hermes_harness._auth_status_logged_in("test-provider: logged in", ""))
         self.assertFalse(hermes_harness._auth_status_logged_in("test-provider: logged out", ""))

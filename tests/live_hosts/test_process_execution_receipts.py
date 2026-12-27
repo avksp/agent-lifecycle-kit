@@ -11,6 +11,19 @@ from tools.live_hosts.json_cli_harness import run_command_capture, write_invocat
 
 
 class ProcessExecutionReceiptTests(unittest.TestCase):
+    def test_launch_state_is_independent_of_exit_status(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for command, timeout, started in (
+                ([str(root / "absent")], 5, False),
+                ([sys.executable, "-c", "pass"], 0, False),
+                ([sys.executable, "-c", "raise SystemExit(17)"], 5, True),
+            ):
+                with self.subTest(command=command, timeout=timeout):
+                    result = run_command_capture(command, cwd=root, timeout_seconds=timeout)
+                    self.assertIs(result.process_started, started)
+                    self.assertNotEqual(result.returncode, 0)
+
     def test_command_capture_returns_valid_receipt_and_safe_diagnostic(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -21,6 +34,7 @@ class ProcessExecutionReceiptTests(unittest.TestCase):
             )
 
             self.assertEqual(result.returncode, 0)
+            self.assertTrue(result.process_started)
             self.assertIsInstance(result.process_receipt, dict)
             assert result.process_receipt is not None
             self.assertEqual(validate_process_execution_receipt(result.process_receipt)["status"], "PASS")

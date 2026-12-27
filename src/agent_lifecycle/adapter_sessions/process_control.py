@@ -100,12 +100,8 @@ def _build_process_result(
     adapter_id: str | None,
     retry: dict[str, Any] | None,
     cleanup_grace_seconds: float,
+    strict_utf8: bool = False,
 ) -> dict[str, Any]:
-    stdout = capture.captures["stdout"].decode("utf-8", errors="replace")
-    stderr = capture.captures["stderr"].decode("utf-8", errors="replace")
-    safe_stdout, stdout_redacted = redact_process_text(stdout)
-    safe_stderr, stderr_redacted = redact_process_text(stderr)
-    stdout_tail, stderr_tail = safe_stdout[-2000:], safe_stderr[-2000:]
     blockers = _process_blockers(
         capture.output_limit_exceeded,
         timed_out=timed_out,
@@ -115,6 +111,16 @@ def _build_process_result(
         timeout_seconds=timeout_seconds,
         output_limit=output_limit,
     )
+    errors = "strict" if strict_utf8 else "replace"
+    try:
+        stdout = capture.captures["stdout"].decode("utf-8", errors=errors)
+        stderr = capture.captures["stderr"].decode("utf-8", errors=errors)
+    except UnicodeDecodeError:
+        stdout = stderr = ""
+        blockers.append({"code": "adapter-process-invalid-utf8"})
+    safe_stdout, stdout_redacted = redact_process_text(stdout)
+    safe_stderr, stderr_redacted = redact_process_text(stderr)
+    stdout_tail, stderr_tail = safe_stdout[-2000:], safe_stderr[-2000:]
     status = "BLOCKED" if cleanup.get("status") != "PASS" else ("PASS" if not blockers else "FAIL")
     receipt = build_process_execution_receipt(
         status=status,

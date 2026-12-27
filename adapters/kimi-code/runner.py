@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import subprocess
-import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+
+from tools.live_hosts.adapter_module_loader import load_adapter_usage_normalizer
+from tools.live_hosts.common import CommandResult, run_direct_command
 
 from agent_lifecycle.contracts import LifecycleError, sha256_hex
 from agent_lifecycle.host_protocol import (
@@ -14,9 +17,6 @@ from agent_lifecycle.host_protocol import (
     build_model_usage_sidecar,
     normalize_host_operation_receipt,
 )
-from tools.live_hosts.adapter_module_loader import load_adapter_usage_normalizer
-from tools.live_hosts.common import CommandResult
-
 
 HOST = "kimi-code"
 CommandRunner = Callable[[list[str], Path | None, float], CommandResult]
@@ -37,11 +37,13 @@ def run_operation(
 
     operation = HostOperationRequest.from_json(request)
     worktree = Path(cwd) if cwd is not None else None
-    model = kimi_model or _string_from_sources("providerModel", "model", sources=(operation.model_route, operation.constraints, operation.inputs))
+    model = kimi_model or _string_from_sources(
+        "providerModel", "model", sources=(operation.model_route, operation.constraints)
+    )
     fallback_model = kimi_fallback_model or _string_from_sources(
         "fallbackModel",
         "fallback_model",
-        sources=(operation.model_route, operation.constraints, operation.inputs),
+        sources=(operation.model_route, operation.constraints),
     )
     command = _kimi_command(
         kimi_bin=kimi_bin,
@@ -62,13 +64,8 @@ def run_operation(
         result.stdout,
         wall_seconds=result.wall_seconds,
         max_bytes=_USAGE_NORMALIZER.max_artifact_bytes,
+        direct_receipt=True,
     )
-    if not usage.has_usage_attestation:
-        raise LifecycleError(
-            "adapter-usage-attestation-missing",
-            "kimi-code stream-json did not expose trustworthy usage",
-            {"host": HOST, "capability": operation.capability},
-        )
     output = {
         "kind": "kimi-code-stream-json",
         "stdoutSha256": sha256_hex(result.stdout.encode("utf-8")),
@@ -77,6 +74,9 @@ def run_operation(
         "stderrBytes": len(result.stderr.encode("utf-8")),
         "eventCount": usage.event_count,
     }
+    warnings = usage.missing_counter_warnings()
+    if warnings:
+        output["usageWarnings"] = warnings
     sidecar = _model_usage_sidecar(operation, usage, result.stdout, model, command_runner is not None)
     if sidecar is not None:
         output["modelUsageReceipt"] = sidecar
@@ -115,22 +115,7 @@ def _kimi_command(
 
 
 def _run_command(command: list[str], cwd: Path | None, timeout_seconds: float) -> CommandResult:
-    started = time.monotonic()
-    result = subprocess.run(
-        command,
-        cwd=cwd,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout_seconds,
-        check=False,
-    )
-    return CommandResult(
-        returncode=result.returncode,
-        stdout=result.stdout,
-        stderr=result.stderr,
-        wall_seconds=round(time.monotonic() - started, 3),
-    )
+    return run_direct_command(command, cwd, timeout_seconds, max_output_bytes=_USAGE_NORMALIZER.max_artifact_bytes)
 
 
 def _require_clean_git_worktree_after_invocation(worktree: Path | None, capability: str) -> None:
@@ -160,20 +145,26 @@ def _check_clean_worktree(worktree: Path) -> dict[str, Any]:
     result = subprocess.run(
         ["git", "-C", str(worktree), "status", "--short"],
         text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         check=False,
     )
     if result.returncode != 0:
         return {"clean": False, "reason": "not-a-git-worktree"}
-    return {"clean": result.stdout == "", "dirtyEntryCount": len([line for line in result.stdout.splitlines() if line.strip()])}
+    return {
+        "clean": result.stdout == "",
+        "dirtyEntryCount": len([line for line in result.stdout.splitlines() if line.strip()]),
+    }
 
 
-def _model_usage_sidecar(operation: HostOperationRequest, usage, stdout: str, model: str | None, fixture: bool) -> dict[str, Any] | None:
+def _model_usage_sidecar(
+    operation: HostOperationRequest, usage, stdout: str, model: str | None, fixture: bool
+) -> dict[str, Any] | None:
     route = operation.model_route
     if not isinstance(route, dict) or not _digest(route.get("decisionDigest")):
         return None
-    model_class = route.get("modelClass") if isinstance(route.get("modelClass"), str) and route["modelClass"] else "standard-code"
+    model_class = (
+        route.get("modelClass") if isinstance(route.get("modelClass"), str) and route["modelClass"] else "standard-code"
+    )
     return build_model_usage_sidecar(
         usage=usage,
         operation_id=operation.operation_id,
@@ -191,4 +182,8 @@ def _model_usage_sidecar(operation: HostOperationRequest, usage, stdout: str, mo
 
 
 def _digest(value: Any) -> bool:
-    return isinstance(value, str) and len(value) == 64 and all(character in "0123456789abcdef" for character in value.lower())
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value.lower())
+    )

@@ -29,7 +29,7 @@ from tools.live_hosts.common import (  # noqa: E402
     write_model_selection_receipt,
 )
 from tools.live_hosts.adapter_module_loader import live_identifier_gate, live_invocation_id, require_clean_worktree  # noqa: E402
-from tools.live_hosts.json_cli_harness import require_budget_authorization, require_model_override, require_receipt_path  # noqa: E402
+from tools.live_hosts.json_cli_harness import record_post_invocation_cleanliness, require_budget_authorization, require_model_override, require_receipt_path  # noqa: E402
 
 from agent_lifecycle.changesets.git_io import run_bounded_command  # noqa: E402
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, sha256_hex  # noqa: E402
@@ -334,6 +334,7 @@ def run_live_host_receipt(
         return _blocked_live_report(blockers, checks, budget_policy, model_selection=model_selection)
 
     _, major = _discover_cli(opencode_bin, runner, checks, blockers)
+    record_post_invocation_cleanliness(checks, blockers, worktree, clean_worktree_checker, "opencode-post-discovery", HOST)
     if major is not None:
         try:
             _model_args(opencode_model, opencode_variant, model_selection, major=major)
@@ -355,7 +356,8 @@ def run_live_host_receipt(
             break
         invocation_id = _live_invocation_id(index, operation_name)
         result = runner(_operation_command(opencode_bin, worktree, operation_name, opencode_model=opencode_model, opencode_variant=opencode_variant, model_selection=model_selection, major=major, title=invocation_id))
-        live_calls_started = True
+        live_calls_started = live_calls_started or result.process_started
+        record_post_invocation_cleanliness(checks, blockers, worktree, clean_worktree_checker, f"{HOST}-post-{invocation_id}", HOST)
         transcript = _write_invocation_diagnostic(diagnostic_dir, operation_name, invocation_id, result)
         checks.append({"name": f"opencode-live-{operation_name}", "status": "PASS" if result.returncode == 0 else "FAIL", "details": {"returncode": result.returncode, "diagnostic": _display_path(transcript)}})
         usage = _usage_or_block(result, budget_policy, blockers, operation_name)
@@ -365,6 +367,8 @@ def run_live_host_receipt(
             budget_tracker.record(usage, budget_policy)
         except HarnessError as error:
             blockers.append({"code": error.code, "message": error.message})
+            break
+        if blockers:
             break
         live_operations.append(build_live_operation_record(host=HOST, name=operation_name, invocation_id=invocation_id, usage=usage, output_identity=_file_identity(transcript)))
 
@@ -438,6 +442,7 @@ def run_live_calibration(
         return _blocked_live_report(blockers, checks, budget_policy, model_selection=model_selection)
 
     _, major = _discover_cli(opencode_bin, runner, checks, blockers)
+    record_post_invocation_cleanliness(checks, blockers, worktree, clean_worktree_checker, "opencode-post-discovery", HOST)
     if major is not None:
         try:
             _model_args(opencode_model, opencode_variant, model_selection, major=major)
@@ -462,7 +467,8 @@ def run_live_calibration(
                 invocation_id = f"opencode-{scenario.lower()}-{cohort}-{run_index:02d}-{uuid.uuid4().hex[:16]}"
                 prompt = _prompt_for_calibration(scenario, cohort, run_index)
                 result = runner(_calibration_command(opencode_bin, worktree, prompt, opencode_model=opencode_model, opencode_variant=opencode_variant, model_selection=model_selection, major=major, title=invocation_id))
-                live_calls_started = True
+                live_calls_started = live_calls_started or result.process_started
+                record_post_invocation_cleanliness(checks, blockers, worktree, clean_worktree_checker, f"{HOST}-post-{invocation_id}", HOST)
                 transcript = _write_invocation_diagnostic(diagnostic_dir, f"{scenario}-{cohort}-{run_index:02d}", invocation_id, result)
                 checks.append({"name": f"opencode-calibration-{scenario}-{cohort}-{run_index:02d}", "status": "PASS" if result.returncode == 0 else "FAIL", "details": {"returncode": result.returncode, "diagnostic": _display_path(transcript)}})
                 usage = _calibration_usage_or_block(
@@ -478,6 +484,8 @@ def run_live_calibration(
                     budget_tracker.record(usage, budget_policy)
                 except HarnessError as error:
                     blockers.append({"code": error.code, "message": error.message})
+                    break
+                if blockers:
                     break
                 runs.append({"runId": invocation_id, "scenarioId": scenario, "cohort": cohort, "usageAttested": True, "qualityStatus": "PASS", "usage": usage.to_calibration_usage()})
             if blockers:
@@ -588,13 +596,26 @@ def run_command_capture(
     command: list[str], *, cwd: Path | None = None, timeout_seconds: float = 30.0,
 ) -> CommandResult:
     started = time.monotonic()
+    process_started = False
+
+    def mark_started() -> None:
+        nonlocal process_started
+        process_started = True
+
     try:
-        result = run_bounded_command(command, cwd=cwd or Path.cwd(), timeout_seconds=timeout_seconds,
-                                     max_stdout_bytes=8388608, max_stderr_bytes=65536)
-        return CommandResult(result.returncode, result.stdout.decode("utf-8", errors="replace"),
-                             result.stderr.decode("utf-8", errors="replace"), round(time.monotonic() - started, 3))
-    except LifecycleError as error:
-        return CommandResult(-1, "", error.code, round(time.monotonic() - started, 3))
+        result = run_bounded_command(
+            command, cwd=cwd or Path.cwd(), timeout_seconds=timeout_seconds,
+            max_stdout_bytes=8388608, max_stderr_bytes=65536, on_started=mark_started,
+        )
+        stdout = result.stdout.decode("utf-8")
+        stderr = result.stderr.decode("utf-8")
+    except (LifecycleError, OSError, UnicodeDecodeError) as error:
+        code = error.code if isinstance(error, LifecycleError) else "opencode-command-io-error"
+        return CommandResult(-1, "", code, round(time.monotonic() - started, 3), process_started=process_started)
+    return CommandResult(
+        result.returncode, stdout, stderr, round(time.monotonic() - started, 3),
+        process_started=process_started,
+    )
 
 
 def _bound_runner(worktree: Path | None, policy: BudgetPolicy | None) -> Callable[[list[str]], CommandResult]:

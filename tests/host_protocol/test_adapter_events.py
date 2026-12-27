@@ -73,6 +73,47 @@ class AdapterEventStreamTests(unittest.TestCase):
         self.assertEqual(result["status"], "FAIL")
         self.assertIn("adapter-event-lineage-mismatch", {item["code"] for item in result["blockers"]})
 
+    def test_single_operation_required_before_issuing_receipt(self) -> None:
+        for kind, code in (
+            ("session.started", "adapter-event-duplicate-start"),
+            ("task.launched", "adapter-event-duplicate-start"),
+            ("operation", "adapter-event-lineage-mismatch"),
+            ("order", "adapter-event-start-order"),
+        ):
+            with self.subTest(kind=kind):
+                stream = _completed_stream()
+                if kind == "operation":
+                    stream[-1]["operationId"] = "other"
+                elif kind == "order":
+                    stream[0]["eventType"], stream[1]["eventType"] = "task.launched", "session.started"
+                else:
+                    stream.insert(2, dict(stream[1], eventType=kind, eventId="again"))
+                    for index, event in enumerate(stream, 1):
+                        event["sequence"] = index
+                result = validate_adapter_event_stream(stream)
+                self.assertIn(code, {item["code"] for item in result["blockers"]})
+                with self.assertRaises(LifecycleError) as error:
+                    build_event_stream_receipt(stream, descriptor=_descriptor(), producer_id="fixture")
+                self.assertEqual(error.exception.code, "adapter-event-validation-failed")
+
+    def test_blocked_stream_can_report_usage_before_launch(self) -> None:
+        session, launch = _base_stream()
+        stream = [
+            session,
+            _event(2, "usage.reported", "PASS", payload={"inputTokens": 1}),
+            dict(launch, sequence=3, eventId="launch"),
+            _event(4, "task.blocked", "BLOCKED", payload={"blocker": "external action required"}),
+        ]
+        receipt = build_event_stream_receipt(stream, descriptor=_descriptor(), producer_id="fixture")
+        self.assertEqual(receipt["terminalEvent"], "task.blocked")
+
+    def test_multiple_commands_are_valid_in_one_launch(self) -> None:
+        stream = _completed_stream()
+        stream.insert(3, dict(stream[2], eventId="second-command"))
+        for index, event in enumerate(stream, 1):
+            event["sequence"] = index
+        self.assertEqual(validate_adapter_event_stream(stream)["status"], "PASS")
+
     def test_stream_rejects_events_after_terminal(self) -> None:
         stream = _completed_stream()
         stream.append(_event(7, "usage.reported", "PASS"))

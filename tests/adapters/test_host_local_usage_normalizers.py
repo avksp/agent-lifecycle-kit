@@ -53,6 +53,31 @@ class HostLocalUsageNormalizerTests(unittest.TestCase):
                 normalizer = load_adapter_usage_normalizer(adapter_id, repository_root=ROOT)
                 self.assertEqual(normalizer.status, "FIXTURE_ONLY")
 
+    def test_subscription_counters_distinguish_absence_from_zero(self) -> None:
+        for host, kind in (("claude", "result"), ("codex", "turn.completed"), ("opencode", "step_finish")):
+            parser = load_adapter_usage_normalizer(host, repository_root=ROOT)
+            field = "tokens" if host == "opencode" else "usage"
+            cases = [
+                ({}, {}),
+                ({"input_tokens": 0}, {"inputTokens": 0}),
+                ({"outputTokens": 8}, {"outputTokens": 8}),
+                ({"inputTokens": False, "output_tokens": 1.5}, {}),
+                ({"inputTokens": -1, "output_tokens": None}, {}),
+                ({"inputTokens": 0, "outputTokens": 0}, {"inputTokens": 0, "outputTokens": 0, "billableTokens": 0}),
+            ]
+            if host != "claude":
+                cases.append(({"totalTokens": 7}, {"billableTokens": 7}))
+            for values, expected in cases:
+                with self.subTest(host=host, values=values):
+                    event = {"type": kind, field: values} if values else {"type": kind}
+                    usage = parser.parse_usage(json.dumps(event), wall_seconds=2, max_bytes=parser.max_artifact_bytes)
+                    self.assertEqual(usage.to_receipt_usage(), dict(expected, toolCalls=0, wallSeconds=2))
+                    self.assertEqual(usage.to_model_usage(), usage.to_receipt_usage())
+                    warning, = usage.missing_counter_warnings()
+                    self.assertEqual(warning["severity"], "warning")
+                    missing = {"inputTokens", "outputTokens", "billableTokens", "cumulativeContextBytes"}
+                    self.assertEqual(set(warning["missingCounters"]), missing - expected.keys())
+
     def test_new_host_normalizers_extract_allowlisted_counters(self) -> None:
         fixtures = {
             "codex": ('{"type":"turn.completed","thread_id":"thread-1","usage":{"input_tokens":12,"output_tokens":5,"total_tokens":17},"secret":"no"}\n', 12, 5, 17),

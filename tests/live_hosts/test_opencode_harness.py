@@ -91,6 +91,21 @@ class OpenCodeHarnessTests(unittest.TestCase):
             self.assertNotEqual(stalled.returncode, 0)
             self.assertIn("bounded-process-timeout", stalled.stderr)
             self.assertLess(stalled.wall_seconds, 2)
+            self.assertTrue(stalled.process_started)
+            self.assertTrue(result.process_started)
+
+    def test_prelaunch_failures_are_sanitized_and_do_not_count_as_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for timeout in (0, 5):
+                with self.subTest(timeout=timeout):
+                    result = opencode_harness.run_command_capture(
+                        [str(root / "absent-private-command")], cwd=root, timeout_seconds=timeout,
+                    )
+                    self.assertFalse(result.process_started)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+                    self.assertNotIn("absent-private-command", result.stderr)
 
     def test_invalid_cli_and_variant_fail_before_authoritative_writes(self) -> None:
         for version, wrong_export, conflict in (("3.0.0", False, False), ("2.0.32", True, False), ("2.0.32", False, True)):
