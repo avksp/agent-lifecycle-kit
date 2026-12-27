@@ -834,6 +834,17 @@ def validate_storage(
         )[0]
 
 
+def verified_storage_paths(root: Path, state: dict[str, Any]) -> set[str]:
+    """Return only objects reachable from the validated live graph in this operation."""
+    if not uses_reference_storage(state):
+        return set()
+
+    with storage_operation(root, state, None) as current:
+        _, graph = _inspect_storage(root, state, operation=current)
+
+    return {f"{state['storage']['root']}/{name}" for name in graph.seen}
+
+
 def validate_archived_storage(
     root: Path,
     state: dict[str, Any],

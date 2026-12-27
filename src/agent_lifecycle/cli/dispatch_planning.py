@@ -487,7 +487,13 @@ def _dispatch_task(args: argparse.Namespace) -> dict[str, Any]:
             task_id=args.task,
             repository_root=Path(args.repository_root),
         )
-        return create_artifact(Path(args.out), value)
+        try:
+            return create_artifact(Path(args.out), value)
+        except FileExistsError as exc:
+            raise LifecycleError(
+                "output-already-exists",
+                "Artifact output already exists. Choose a separate output path for this attempt.",
+            ) from exc
     if args.task_command == "artifact-inspect":
         return inspect_artifact(Path(args.input), max_display_bytes=args.max_display_bytes)
     if args.task_command == "compile":

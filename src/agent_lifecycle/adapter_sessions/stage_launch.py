@@ -30,6 +30,7 @@ from agent_lifecycle.contracts import (
 )
 from agent_lifecycle.contracts.authority_io import create_authority_bytes, read_authority_bytes
 from agent_lifecycle.contracts.quality_modes import mode_index, resolve_quality_floor
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3
 from agent_lifecycle.freeze.package_integrity import verify_plan_package_integrity
 from agent_lifecycle.model_routing.availability import project_availability
 from agent_lifecycle.model_routing.resolver import resolve_model_route
@@ -668,8 +669,24 @@ def verify_stage_sink(context: Any, selection: dict[str, Any]) -> None:
     require_binding_qualification(context.root, current)
     if not selection["explicitProbe"] and current["availability"]["status"] != "PASS":
         raise LifecycleError("stage-binding-observation-expired", "ordinary selection requires fresh availability")
-    caps, totals = state.get("budgets", {}), task.get("usageTotals", {})
-    if totals.get("toolCalls", 0) >= caps.get("maxToolCallsPerTask", 0):
+    _require_tool_capacity(state, task)
+
+
+def _require_tool_capacity(state: dict[str, Any], task: dict[str, Any]) -> None:
+    totals = task.get("usageTotals")
+    used = totals.get("toolCalls") if isinstance(totals, dict) else None
+    if (
+        "usageTotals" not in task
+        and not state.get("priorSnapshots")
+        and state.get("schemaVersion") == WORKFLOW_STATE_V3
+    ):
+        # Legacy first-plan tasks may have no counter envelope.
+        used = 0
+    budgets = state.get("budgets")
+    limit = budgets.get("maxToolCallsPerTask") if isinstance(budgets, dict) else None
+    if type(used) is not int or used < 0 or type(limit) is not int or limit < 0:
+        raise LifecycleError("stage-binding-admission-unavailable", "task tool-call capacity is unknown")
+    if used >= limit:
         raise LifecycleError("stage-binding-admission-exhausted", "original task admission is exhausted")
 
 

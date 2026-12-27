@@ -10,7 +10,13 @@ from pathlib import Path
 from typing import Any
 
 from agent_lifecycle.contracts import LifecycleError
-from agent_lifecycle.contracts.authority_io import authority_location, open_authority_read, read_authority_bytes
+from agent_lifecycle.contracts.authority_io import (
+    AuthorityAppendInput,
+    authority_location,
+    open_authority_read,
+    read_authority_bytes,
+    require_authority_append_input,
+)
 from agent_lifecycle.contracts.canonical import prepare_json_object
 from agent_lifecycle.contracts.workflow_state_authority import (
     require_storage_root,
@@ -24,7 +30,7 @@ from agent_lifecycle.contracts.workflow_storage import (
     preflight_storage,
     prepare_storage,
 )
-from agent_lifecycle.contracts.workflow_storage_context import StorageOperation
+from agent_lifecycle.contracts.workflow_storage_context import StorageOperation, require_storage_operation
 from agent_lifecycle.contracts.workflow_storage_schemas import uses_reference_storage
 from agent_lifecycle.workflow.checkpoint_gate import (
     PreparedCheckpoint,
@@ -39,6 +45,7 @@ from agent_lifecycle.workflow.state import (
     record_operation,
     require_current_authorization,
     require_expected_revision,
+    require_not_cancelled,
     require_operation_unused,
     write_state_replace,
 )
@@ -85,42 +92,53 @@ def load_for_update(
     operation_id: str,
     expected_revision: int,
     authorization_required: bool = True,
+    storage_migration: bool = False,
 ) -> dict[str, Any]:
     state = load_state(state_path)
-    _require_no_split_brain(state_path, state)
-    require_expected_revision(state, expected_revision)
-    require_operation_unused(state, operation_id)
+    _require_current_operation(state_path, state, operation_id, expected_revision)
     if authorization_required:
         require_current_authorization(state)
+    elif not storage_migration:
+        require_not_cancelled(state)
     return state
 
 
-def _require_no_split_brain(state_path: Path, state: dict[str, Any]) -> None:
-    path = event_log_path(state_path, state)
-    last_event = _last_event(path)
-    if last_event is None:
-        return
-    event_revision = last_event.get("stateRevision")
-    if not isinstance(event_revision, int):
-        raise LifecycleError("invalid-workflow-event-log", "workflow event stateRevision is invalid")
-    if event_revision > state["stateRevision"]:
+def _require_current_operation(
+    state_path: Path, state: dict[str, Any], operation_id: str, expected_revision: int, *, cancelling: bool = False
+) -> None:
+    last_event, operation_recorded = _scan_journal(event_log_path(state_path, state), operation_id)
+    # A new run starts at revision one before its first journal entry.
+    event_revision = last_event["stateRevision"] if last_event is not None else None
+    if cancelling and (event_revision if event_revision is not None else 1) < state["stateRevision"]:
+        raise LifecycleError(
+            "workflow-split-brain",
+            "workflow event log is behind state",
+            {"stateRevision": state["stateRevision"], "eventRevision": event_revision},
+        )
+    if last_event is not None and last_event["stateRevision"] > state["stateRevision"]:
         raise LifecycleError(
             "workflow-split-brain",
             "workflow event log is ahead of state",
             {
                 "stateRevision": state["stateRevision"],
-                "eventRevision": event_revision,
+                "eventRevision": last_event["stateRevision"],
                 "operationId": last_event.get("operationId"),
                 "eventType": last_event.get("eventType"),
             },
         )
+    require_expected_revision(state, expected_revision)
+    require_operation_unused(state, operation_id)
+    if operation_recorded:
+        raise LifecycleError("duplicate-operation", f"operation already recorded: {operation_id}")
 
 
-def _last_event(path: Path) -> dict[str, Any] | None:
-    last: dict[str, Any] | None = None
-    for event in read_events(path):
-        last = event
-    return last
+def _scan_journal(path: Path, operation_id: str) -> tuple[dict[str, Any] | None, bool]:
+    last_event = None
+    operation_recorded = False
+    for event in read_events(path, require_terminated=True):
+        last_event = event
+        operation_recorded = operation_recorded or event.get("operationId") == operation_id
+    return last_event, operation_recorded
 
 
 @workflow_transaction
@@ -133,11 +151,14 @@ def commit_state(
     payload: dict[str, Any],
     persist_artifacts: tuple[Callable[[], None], ...] = (),
     prepared_writes: dict[Path, bytes] | None = None,
+    expected_journal: AuthorityAppendInput | None = None,
 ) -> None:
     current = load_state(state_path)
-    _require_no_split_brain(state_path, current)
-    require_expected_revision(current, state["stateRevision"])
-    require_operation_unused(current, operation_id)
+    _require_current_operation(
+        state_path, current, operation_id, state["stateRevision"], cancelling=event_type == "run-cancelled"
+    )
+    if event_type != "workflow-state-migrated" or state["phase"] != current["phase"]:
+        require_not_cancelled(current)
     operation = StorageOperation.current()
     if operation is None:
         raise LifecycleError("workflow-storage-context-required", "Native commit requires its transaction context")
@@ -169,6 +190,7 @@ def commit_state(
             prepared_checkpoint.checkpoint, label="prospective context checkpoint"
         )
     root = workflow_package_root(state_path, prospective)
+    event_path = event_log_path(state_path, prospective)
     _preflight_outputs(root, state_path, prospective, outputs, prepared_checkpoint)
     checked = None
     if prepared_storage is not None:
@@ -177,11 +199,13 @@ def commit_state(
     record_prepared_workflow_writes(
         state_path,
         prepare_json_object(prospective, label="prospective workflow state"),
-        event_path=event_log_path(state_path, prospective),
+        event_path=event_path,
         event_bytes=prepare_json_object(success_event, label="prospective workflow event"),
         artifact_writes=outputs,
     )
     operation.check()
+    if expected_journal is not None:
+        require_authority_append_input(event_path, expected_journal, root=root)
     if prepared_storage is not None:
         persist_storage(root, prepared_storage, operation=operation, checked=checked)
     for persist in persist_artifacts:
@@ -204,7 +228,7 @@ def commit_state(
         record_prepared_workflow_writes(
             state_path,
             prepare_json_object(prospective, label="prospective workflow state"),
-            event_path=event_log_path(state_path, prospective),
+            event_path=event_path,
             event_bytes=prepare_json_object(final_event, label="prospective workflow event"),
         )
     operation.check()
@@ -215,8 +239,9 @@ def commit_state(
         event_type=event_type,
         payload=final_payload,
         prepared_event=final_event,
+        expected_journal=expected_journal,
     )
-    operation._published(event_log_path(state_path, prospective), prepare_json_object(final_event), "APPENDED")
+    operation._published(event_path, prepare_json_object(final_event), "APPENDED")
     operation.check()
     if _WRITE_OBSERVER.get() is not None:
         record_prepared_workflow_writes(
@@ -260,8 +285,7 @@ def _preflight_outputs(
     outputs: dict[Path, bytes],
     checkpoint: PreparedCheckpoint,
 ) -> None:
-    operation = StorageOperation.current()
-    assert operation is not None
+    operation = require_storage_operation(StorageOperation.current())
     event_path = event_log_path(path, state)
     root, _ = authority_location(root / ".storage-anchor", root=root)
     authority = {_canonical_authority_path(path), _canonical_authority_path(event_path)}

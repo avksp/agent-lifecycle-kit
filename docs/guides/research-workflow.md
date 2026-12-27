@@ -128,6 +128,10 @@ keep their existing behavior.
    fixtures. `freeze-prepare` converts CRLF to LF and preserves the remaining
    fixture bytes. Hash after final formatting and store the exact bytes you hash.
    The native guard checks raw bytes.
+   Each declared `.json` fixture must contain a top-level object for
+   `freeze-prepare`. For a collection of examples, use `{"cases":[{"id":1}]}`.
+   A top-level array such as `[{"id":1}]` stops preparation before the
+   candidate is written. Changing the shape also changes the bytes to hash.
 5. Prepare the candidate, obtain independent plan review, create the reviewed
    lock and adopt it through the normal lifecycle. Preparation rebases opt-in
    context references into the candidate inventory. Before start, ALK checks

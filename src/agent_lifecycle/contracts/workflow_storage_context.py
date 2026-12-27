@@ -350,6 +350,16 @@ def storage_operation(
             selected.close()
 
 
+def require_storage_operation(operation: StorageOperation | None) -> StorageOperation:
+    if operation is None:
+        raise LifecycleError(
+            "workflow-storage-context-required",
+            "Workflow storage requires its native operation context",
+            {"nextAction": "Retry the original workflow command through its public entry point."},
+        )
+    return operation
+
+
 def choose_operation(
     root: Path,
     operation: StorageOperation | None = None,

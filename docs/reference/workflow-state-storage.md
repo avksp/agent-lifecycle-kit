@@ -106,6 +106,27 @@ replica after preserving failed/post-migration evidence. The immutable v4 backup
 is evidence, not permission to rewind a live run. Live in-place rollback and
 downgrade are unsupported.
 
+## Retaining outputs across plan revisions
+
+Before freezing a replacement plan, choose separate `package.artifactRoot`
+and `package.planArtifactRoot` paths for that revision. For example, use
+`plans/r3` and `plans/r3/.agent-plan/package` for r3. Check explicit
+`artifactPaths` too. Changing only the result and review templates leaves the
+packet index at its previous address.
+
+Keep earlier artifacts at their registered paths. If every allowed attempt for
+a new task would reuse a recorded result, review or implementation audit path,
+`workflow adopt-plan` reports `plan-artifact-history-conflict` before replacing
+the state. Check the reported paths, revise the plan and repeat review and
+freeze before compiling again. A free attempt can still be selected at task
+start. Packet publication and checks for other files on disk remain separate.
+
+A task with the same ID retains its cumulative usage across revisions.
+The new attempt starts with its own iteration log. If incompatible prior
+evidence requires a plan-level hold with the `adopt-plan` recovery route,
+ALK records the outstanding obligations and keeps task execution blocked.
+It checks for available paths before adopting an executable revision.
+
 ## Separate authorization renewal
 
 `workflow authorization-renew --receipt <fresh-receipt>` is a separate, explicit

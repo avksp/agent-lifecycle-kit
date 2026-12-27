@@ -187,7 +187,12 @@ def _bounded_codex_debug_output(
             stderr=subprocess.DEVNULL,
             creationflags=0x08000000 if os.name == "nt" else 0,  # CREATE_NO_WINDOW
         )
-        assert process.stdout is not None
+        if process.stdout is None:
+            raise LifecycleError(
+                "codex-exact-catalog-unavailable",
+                "Selected binary diagnostic started without stdout",
+                {"nextAction": "Retry the bounded diagnostic through its public entry point."},
+            )
         if os.name == "nt":
             from .windows_pipe import configure_pipe
 
@@ -485,7 +490,12 @@ def _windows_private_diagnostic_output(
         if before is not None and getattr(before, "st_file_attributes", 0) & 1:
             current = path.lstat()
             if not getattr(current, "st_file_attributes", 0) & 1:
-                assert body is not None and fingerprint is not None
+                if body is None or fingerprint is None:
+                    raise LifecycleError(
+                        "codex-exact-config-unsafe",
+                        "Diagnostic snapshot lacks verified readonly restoration inputs",
+                        {"nextAction": "Recreate the diagnostic snapshot from verified inputs before retrying."},
+                    )
                 restore_private_readonly(path, before, body, fingerprint, root=root)
         _require(
             _snapshot_digest(snapshot, root=root) == before_digest

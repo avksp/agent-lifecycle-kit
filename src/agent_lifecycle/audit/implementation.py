@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Any
 from typing import cast as _validated_cast
 
-from agent_lifecycle.audit.ownership import build_ownership_report, report_has_category
+from agent_lifecycle.audit.ownership import build_ownership_report_from_manifest, ownership_summary, report_has_category
+from agent_lifecycle.changesets import capture_task_change_set
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_json_object
 from agent_lifecycle.contracts.authority_text import require_review_text
 from agent_lifecycle.contracts.paths import normalize_repo_path
@@ -28,11 +29,13 @@ from agent_lifecycle.workflow.implementation_audit_gate import (
     validate_final_task_evidence_reports,
     validate_task_evidence_paths,
 )
+from agent_lifecycle.workflow.plan_ownership import classify_controller_files
 from agent_lifecycle.workflow.review_mesh_gate import validate_review_mesh_quorum_path
 from agent_lifecycle.workflow.reviews import (
+    require_review_acceptance,
     task_result_freshness_required,
+    validate_task_outcome_review,
     validate_task_result,
-    validate_task_review,
 )
 from agent_lifecycle.workflow.sandbox_policy import validate_task_sandbox_evidence
 from agent_lifecycle.workflow.selectors import find_task
@@ -123,13 +126,16 @@ def build_implementation_audit_report(
         lambda: _validate_result_with_snapshot(state, task, result, result_identity, root, snapshot_evidence),
     )
     task_for_review = {**task, "result": result_identity}
-    _capture("review", findings, blockers, lambda: validate_task_review(state, task_for_review, review, result=result))
+    review_valid = _capture(
+        "review",
+        findings,
+        blockers,
+        lambda: validate_task_outcome_review(state, task_for_review, review, result=result),
+    )
     _check_self_certification(result, review, findings, blockers)
 
-    changed, ownership = _resolve_current_ownership(
-        manifest_path, result, snapshot_evidence, changed_paths, base, findings, blockers
-    )
-
+    # Evidence gaps block acceptance but do not invalidate independent ownership checks.
+    evidence_blockers: list[dict[str, Any]] = []
     evidence = _collect_evidence_summary(
         root,
         manifest,
@@ -139,19 +145,31 @@ def build_implementation_audit_report(
         snapshot_evidence,
         evidence_paths or [],
         findings,
-        blockers,
+        evidence_blockers,
     )
-    for missing in evidence["missingEvidenceIds"]:
-        _add_finding(
-            findings,
-            blockers,
-            code="implementation-evidence-missing",
-            severity="MEDIUM",
-            category="evidence",
-            message=f"required evidence is missing: {missing}",
-            context={"evidenceId": missing},
-        )
 
+    changed, ownership = _resolve_current_ownership(
+        manifest_path,
+        result,
+        snapshot_evidence,
+        changed_paths,
+        base,
+        findings,
+        blockers,
+        root=root,
+        state=state,
+        task=task,
+        manifest=manifest,
+        state_path=state_path,
+        review_identity=None if blockers else review_identity,
+        verified_evidence={
+            item["path"] for item in evidence["suppliedEvidence"] if item.get("validationStatus") == "PASS"
+        },
+    )
+
+    blockers.extend(evidence_blockers)
+    if review_valid:
+        _capture("review", findings, blockers, lambda: require_review_acceptance(task, review))
     sandbox, review_mesh = _implementation_external_receipts(
         root=root,
         state_path=state_path,
@@ -207,12 +225,7 @@ def build_implementation_audit_report(
             "reviewer": review.get("reviewer"),
             "verdict": review.get("verdict"),
         },
-        "ownership": {
-            "status": "PASS"
-            if not blockers_for_categories(ownership, {"forbidden", "read-only", "unowned"})
-            else "FAIL",
-            "report": ownership,
-        },
+        "ownership": _ownership_result(ownership),
         "coverage": coverage,
         "evidence": evidence,
         "sandbox": sandbox,
@@ -224,6 +237,28 @@ def build_implementation_audit_report(
     return {**body, "reportDigest": canonical_digest(body)}
 
 
+def _ownership_result(ownership: dict[str, Any]) -> dict[str, Any]:
+    violations = blockers_for_categories(ownership, {"forbidden", "read-only", "unowned"})
+    return {"status": "FAIL" if violations else "PASS", "report": ownership}
+
+
+def _scope_context(ownership: dict[str, Any]) -> dict[str, Any]:
+    violation_categories = {"forbidden", "read-only", "unowned"}
+    violations = sorted(
+        (
+            {"path": entry["path"], "category": entry["category"]}
+            for entry in ownership["entries"]
+            if entry["category"] in violation_categories
+        ),
+        key=lambda violation: (violation["path"], violation["category"]),
+    )
+
+    context = dict(ownership["summary"])
+    context["violations"] = violations[:20]
+    context["omittedViolations"] = len(violations) - len(context["violations"])
+    return context
+
+
 def _resolve_current_ownership(
     manifest_path: Path,
     result: dict[str, Any],
@@ -232,8 +267,32 @@ def _resolve_current_ownership(
     base: str | None,
     findings: list[dict[str, Any]],
     blockers: list[dict[str, Any]],
+    *,
+    root: Path,
+    state: dict[str, Any],
+    task: dict[str, Any],
+    manifest: dict[str, Any],
+    state_path: Path,
+    review_identity: dict[str, Any] | None,
+    verified_evidence: set[str],
 ) -> tuple[list[str], dict[str, Any]]:
-    changed = snapshot_evidence[0]["allChangedFiles"] if snapshot_evidence else _result_changed_files(result)
+    managed = _managed_result(state, result)
+    if snapshot_evidence:
+        changed = snapshot_evidence[0]["allChangedFiles"]
+    elif managed:
+        changed = []
+        _capture("ownership", findings, blockers, lambda: changed.extend(_observed_paths(root, state, task)))
+        _add_finding(
+            findings,
+            blockers,
+            code="ownership-verification-incomplete",
+            severity="HIGH",
+            category="freshness",
+            message="No validated snapshot for managed ownership",
+            context={},
+        )
+    else:
+        changed = _result_changed_files(result)
     supplied = sorted(set(changed_paths)) if changed_paths is not None else None
     if supplied is not None and supplied != changed:
         _add_finding(
@@ -245,7 +304,25 @@ def _resolve_current_ownership(
             message="caller-supplied changed paths do not match the current repository snapshot",
             context={"expected": changed, "actual": supplied},
         )
-    ownership = build_ownership_report(manifest_path, changed, base=base)
+    ownership = build_ownership_report_from_manifest(
+        manifest, changed, manifest_path=manifest_path, base=base, repository_root=root, managed=managed
+    )
+    if snapshot_evidence and not blockers:
+        _capture(
+            "ownership",
+            findings,
+            blockers,
+            lambda: classify_controller_files(
+                root,
+                state,
+                task,
+                ownership["entries"],
+                state_path=state_path,
+                review_identity=review_identity,
+                verified_evidence=verified_evidence,
+            ),
+        )
+        ownership["summary"] = ownership_summary(ownership["entries"])
     if report_has_category(ownership, {"forbidden", "read-only", "unowned"}):
         _add_finding(
             findings,
@@ -254,7 +331,7 @@ def _resolve_current_ownership(
             severity="HIGH",
             category="ownership",
             message="changed files include forbidden, read-only or unowned paths",
-            context=ownership["summary"],
+            context=_scope_context(ownership),
         )
     return changed, ownership
 
@@ -565,9 +642,10 @@ def _capture(
     findings: list[dict[str, Any]],
     blockers: list[dict[str, Any]],
     callback: Any,
-) -> None:
+) -> bool:
     try:
         callback()
+        return True
     except LifecycleError as exc:
         severity = "BLOCKER" if exc.code in {"state-revision-mismatch", "plan-digest-mismatch"} else "HIGH"
         _add_finding(
@@ -579,6 +657,23 @@ def _capture(
             message=exc.message,
             context=exc.details,
         )
+        return False
+
+
+def _managed_result(state: dict[str, Any], result: dict[str, Any]) -> bool:
+    change_set = result.get("changeSet")
+    return task_result_freshness_required(state) or (
+        isinstance(change_set, dict) and change_set.get("provider") == "git-worktree-v2"
+    )
+
+
+def _observed_paths(root: Path, state: dict[str, Any], task: dict[str, Any]) -> list[str]:
+    snapshot = capture_task_change_set(
+        root,
+        baseline=str(state.get("sourceRevision") or ""),
+        write_paths=[path for path in task.get("writes", []) if isinstance(path, str)],
+    )
+    return snapshot["allChangedFiles"]
 
 
 def _validate_result_with_snapshot(
@@ -589,10 +684,7 @@ def _validate_result_with_snapshot(
     root: Path,
     snapshot_evidence: list[dict[str, Any]],
 ) -> None:
-    change_set = result.get("changeSet")
-    strict = task_result_freshness_required(state) or (
-        isinstance(change_set, dict) and change_set.get("provider") == "git-worktree-v2"
-    )
+    strict = _managed_result(state, result)
     evidence = validate_task_result(
         state,
         task,
@@ -603,6 +695,13 @@ def _validate_result_with_snapshot(
     )
     if evidence is not None:
         snapshot_evidence.append(evidence)
+    committed = task.get("result")
+    if (
+        task_result_freshness_required(state)
+        and isinstance(committed, dict)
+        and any(committed.get(key) != identity[key] for key in ("path", "bytes", "sha256"))
+    ):
+        raise LifecycleError("audit-result-identity-mismatch", "Audit result differs from the committed task result")
 
 
 def _check_self_certification(
@@ -645,7 +744,7 @@ def _collect_evidence_summary(
     blockers: list[dict[str, Any]],
 ) -> dict[str, Any]:
     try:
-        return validate_task_evidence_paths(
+        evidence = validate_task_evidence_paths(
             root,
             manifest,
             state,
@@ -664,12 +763,23 @@ def _collect_evidence_summary(
             message="required typed evidence did not validate",
             context={"taskId": task.get("id")},
         )
-        return {
+        evidence = {
             "requiredEvidenceIds": task.get("evidenceIds", []),
             "suppliedEvidence": [],
             "missingEvidenceIds": task.get("evidenceIds", []),
             "validationError": exc.code,
         }
+    for missing in evidence["missingEvidenceIds"]:
+        _add_finding(
+            findings,
+            blockers,
+            code="implementation-evidence-missing",
+            severity="MEDIUM",
+            category="evidence",
+            message=f"required evidence is missing: {missing}",
+            context={"evidenceId": missing},
+        )
+    return evidence
 
 
 def _sandbox_summary(

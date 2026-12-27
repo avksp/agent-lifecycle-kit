@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from agent_lifecycle.adapter_sessions.bootstrap_r11 import (
     claim_attempt_start,
@@ -287,7 +287,7 @@ def launch_from_local_profile(
 
     if operation == "managedTask" and requested_claim == PROTECTED_OPERATOR_CLAIM:
         refusal = operator_claim_refusal(requested_claim)
-        assert refusal is not None
+        reason = refusal["reason"] if refusal is not None else "UNSUPPORTED_OPERATOR_ROUTE"
         return build_launch_receipt(
             status="BLOCKED",
             adapter_id=adapter_id or "unknown",
@@ -302,7 +302,7 @@ def launch_from_local_profile(
             blockers=_no_start_cleanup_blockers(
                 (project_root or Path.cwd()).absolute(),
                 input_request,
-                [{"code": refusal["reason"], "message": "Protected native operator route is unavailable"}],
+                [{"code": reason, "message": "Protected native operator route is unavailable"}],
             ),
         )
     try:
@@ -707,6 +707,12 @@ def _run_prepared_exact_managed(
     return result
 
 
+def _has_frozen_launch_inputs(
+    inputs: tuple[Path | None, Path | None, Path | None, str | None, str | None, str | None, dict[str, Any] | None],
+) -> TypeGuard[tuple[Path, Path, Path, str, str, str, dict[str, Any]]]:
+    return all(value is not None for value in inputs)
+
+
 def _managed_task(
     context: _LaunchContext,
     *,
@@ -736,13 +742,13 @@ def _managed_task(
         risk_profile=risk_profile,
         adapter_id=context.profile_adapter,
     )
-    if blockers:
+    frozen_inputs = (state_path, manifest_path, lock_path, task_id, operation_id, source_revision, risk_profile)
+    if blockers or not _has_frozen_launch_inputs(frozen_inputs):
+        blockers = blockers or [{"code": "local-launch-frozen-binding-missing"}]
         return _blocked_context_launch(
             context, session_id, _no_start_cleanup_blockers(context.root, input_request, blockers), risk_profile
         )
-    assert state_path is not None and manifest_path is not None and lock_path is not None
-    assert task_id is not None and operation_id is not None and source_revision is not None
-    assert risk_profile is not None
+    state_path, manifest_path, lock_path, task_id, operation_id, source_revision, risk_profile = frozen_inputs
     identity = _identity(context, strict=False)
     if identity["status"] != "PASS":
         return _blocked_context_launch(

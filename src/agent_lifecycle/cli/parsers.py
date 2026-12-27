@@ -3,82 +3,47 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast
 
 
 def build_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
     if _is_version_only(argv):
-        parser = _RootArgumentParser(prog="agent-lifecycle")
-        _measurement_options(parser)
-        parser.add_subparsers(dest="command", required=True).add_parser(
-            "version", help="print package version as compact JSON"
-        )
+        parser = _make_root_parser()
+        _add_version_parser(parser.add_subparsers(dest="command", required=True))
         return parser
-    from agent_lifecycle.cli.adapter import add_adapter_parser
-    from agent_lifecycle.cli.followup import add_followup_parser
-    from agent_lifecycle.cli.lifecycle_parsers import (
-        _add_host_launch_parser,
-        _add_project_parser,
-        _add_start_parser,
-        _add_workflow_parser,
-    )
-    from agent_lifecycle.cli.metrics_parser import add_metrics_parser
-    from agent_lifecycle.cli.observability_parsers import _add_report_parser
-    from agent_lifecycle.cli.operator_signature_parsers import add_operator_signature_parser
-    from agent_lifecycle.cli.planning_parsers import _add_plan_parser, _add_task_parser
-    from agent_lifecycle.cli.plugin_updates import add_plugin_update_parser
-    from agent_lifecycle.cli.policy import add_policy_parser
-    from agent_lifecycle.cli.research import add_research_parser
-    from agent_lifecycle.cli.worktree import add_worktree_parser
 
-    parser = _RootArgumentParser(
-        prog="agent-lifecycle",
+    parser = _make_root_parser(
         epilog=(
             "Compatibility inventory: data/profiles/compatibility/stable-surface.v1.json. "
             "Unlisted interfaces are Preview. Stable policy activation is pending."
         ),
     )
-    _measurement_options(parser)
-    subparsers = cast(Any, parser.add_subparsers(dest="command", required=True))
-    subparsers.add_parser("version", help="print package version as compact JSON")
-    _add_start_parser(subparsers)
-    _add_host_launch_parser(subparsers)
-    _add_diagnose_parser(subparsers)
-    _add_diagnostics_parser(subparsers)
-    _add_schema_parser(subparsers)
-    _add_contract_parser(subparsers)
-    subparsers.add_parser("neutrality", help="run neutrality subcommands")
-    _add_evidence_parser(subparsers)
-    add_research_parser(subparsers)
-    _add_import_parser(subparsers)
-    _add_quality_parser(subparsers)
-    _add_review_mesh_parser(subparsers)
-    _add_benchmark_parser(subparsers)
-    _add_strategy_parser(subparsers)
-    _add_report_parser(subparsers)
-    add_policy_parser(subparsers)
-    add_plugin_update_parser(subparsers)
-    add_operator_signature_parser(subparsers)
-    _add_workflow_parser(subparsers)
-    _add_audit_parser(subparsers)
-    _add_context_parser(subparsers)
-    _add_thread_parser(subparsers)
-    _add_goal_parser(subparsers)
-    add_followup_parser(subparsers)
-    add_worktree_parser(subparsers)
-    _add_model_parser(subparsers)
-    add_metrics_parser(subparsers)
-    _add_tier_parser(subparsers)
-    _add_specification_parser(subparsers)
-    _add_plan_parser(subparsers)
-    _add_task_parser(subparsers)
-    add_adapter_parser(subparsers)
-    _add_project_parser(subparsers)
-    subparsers.add_parser("conformance", help="conformance commands")
+    selected = _ROOT_PARSERS.get(argv[0]) if argv else None
+    if selected is not None:
+        # Keep the full root usage in parser errors, including the start profile check.
+        metavar = "{" + ",".join(_ROOT_PARSERS) + "}"
+        subparsers = parser.add_subparsers(dest="command", required=True, metavar=metavar)
+        selected(subparsers)
+    else:
+        subparsers = parser.add_subparsers(dest="command", required=True)
+        for register in _ROOT_PARSERS.values():
+            register(subparsers)
     if argv is None or "-h" in argv or "--help" in argv:
         _classify_command_help(parser)
     return parser
+
+
+def _add_version_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    subparsers.add_parser("version", help="print package version as compact JSON")
+
+
+def _add_neutrality_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    subparsers.add_parser("neutrality", help="run neutrality subcommands")
+
+
+def _add_conformance_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    subparsers.add_parser("conformance", help="conformance commands")
 
 
 def _classify_command_help(parser: argparse.ArgumentParser) -> None:
@@ -111,9 +76,11 @@ def _mark_preview_choice(family: argparse._SubParsersAction[argparse.ArgumentPar
         entry.help = f"[Preview] {entry.help or ''}".rstrip()
 
 
-def _measurement_options(parser: argparse.ArgumentParser) -> None:
+def _make_root_parser(*, epilog: str | None = None) -> argparse.ArgumentParser:
+    parser = _RootArgumentParser(prog="agent-lifecycle", epilog=epilog)
     parser.add_argument("--measure-request", help="opt-in bounded command measurement request")
     parser.add_argument("--measure-out", help="create-only command measurement receipt")
+    return parser
 
 
 def _is_version_only(argv: list[str] | None) -> bool:
@@ -225,12 +192,6 @@ def _add_diagnostics_parser(subparsers: argparse._SubParsersAction[argparse.Argu
     bundle.add_argument("--out")
 
 
-def _add_schema_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    from agent_lifecycle.cli.lifecycle_parsers import _add_schema_parser as add_parser
-
-    add_parser(subparsers)
-
-
 def _add_contract_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     contract = subparsers.add_parser("contract", help="public contract commands")
     contract_sub = contract.add_subparsers(dest="contract_command", required=True)
@@ -334,12 +295,6 @@ def _add_quality_parser(subparsers: argparse._SubParsersAction[argparse.Argument
     security_check.add_argument("--candidate", required=True)
     security_check.add_argument("--expected-source-revision")
     security_check.add_argument("--out")
-
-
-def _add_review_mesh_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    from agent_lifecycle.cli.lifecycle_parsers import _add_review_mesh_parser as add_parser
-
-    add_parser(subparsers)
 
 
 def _add_audit_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -553,3 +508,145 @@ def _add_specification_parser(subparsers: argparse._SubParsersAction[argparse.Ar
     completion_gate.add_argument("--input")
     completion_gate.add_argument("--verifier", default="completion-gate")
     completion_gate.add_argument("--out")
+
+
+def _add_start_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from agent_lifecycle.cli.lifecycle_parsers import _add_start_parser as add_parser
+
+    add_parser(subparsers)
+
+
+def _add_host_launch_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from agent_lifecycle.cli.lifecycle_parsers import _add_host_launch_parser as add_parser
+
+    add_parser(subparsers)
+
+
+def _add_schema_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from agent_lifecycle.cli.lifecycle_parsers import _add_schema_parser as add_parser
+
+    add_parser(subparsers)
+
+
+def _add_research_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from agent_lifecycle.cli.research import add_research_parser as add_parser
+
+    add_parser(subparsers)
+
+
+def _add_review_mesh_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from agent_lifecycle.cli.lifecycle_parsers import _add_review_mesh_parser as add_parser
+
+    add_parser(subparsers)
+
+
+def _add_report_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from agent_lifecycle.cli.observability_parsers import _add_report_parser as add_parser
+
+    add_parser(subparsers)
+
+
+def _add_policy_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from agent_lifecycle.cli.policy import add_policy_parser as add_parser
+
+    add_parser(subparsers)
+
+
+def _add_plugin_update_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from agent_lifecycle.cli.plugin_updates import add_plugin_update_parser as add_parser
+
+    add_parser(subparsers)
+
+
+def _add_operator_signature_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from agent_lifecycle.cli.operator_signature_parsers import add_operator_signature_parser as add_parser
+
+    add_parser(subparsers)
+
+
+def _add_workflow_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from agent_lifecycle.cli.lifecycle_parsers import _add_workflow_parser as add_parser
+
+    add_parser(subparsers)
+
+
+def _add_followup_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from agent_lifecycle.cli.followup import add_followup_parser as add_parser
+
+    add_parser(subparsers)
+
+
+def _add_worktree_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from agent_lifecycle.cli.worktree import add_worktree_parser as add_parser
+
+    add_parser(subparsers)
+
+
+def _add_metrics_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from agent_lifecycle.cli.metrics_parser import add_metrics_parser as add_parser
+
+    add_parser(subparsers)
+
+
+def _add_plan_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from agent_lifecycle.cli.planning_parsers import _add_plan_parser as add_parser
+
+    add_parser(subparsers)
+
+
+def _add_task_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from agent_lifecycle.cli.planning_parsers import _add_task_parser as add_parser
+
+    add_parser(subparsers)
+
+
+def _add_adapter_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from agent_lifecycle.cli.adapter import add_adapter_parser as add_parser
+
+    add_parser(subparsers)
+
+
+def _add_project_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from agent_lifecycle.cli.lifecycle_parsers import _add_project_parser as add_parser
+
+    add_parser(subparsers)
+
+
+# Registration order is exposed by root help and invalid-command diagnostics.
+_ROOT_PARSERS: dict[str, Callable[[argparse._SubParsersAction[argparse.ArgumentParser]], None]] = {
+    "version": _add_version_parser,
+    "start": _add_start_parser,
+    "host-launch": _add_host_launch_parser,
+    "diagnose": _add_diagnose_parser,
+    "diagnostics": _add_diagnostics_parser,
+    "schema": _add_schema_parser,
+    "contract": _add_contract_parser,
+    "neutrality": _add_neutrality_parser,
+    "evidence": _add_evidence_parser,
+    "research": _add_research_parser,
+    "import": _add_import_parser,
+    "quality": _add_quality_parser,
+    "review-mesh": _add_review_mesh_parser,
+    "benchmark": _add_benchmark_parser,
+    "strategy": _add_strategy_parser,
+    "report": _add_report_parser,
+    "policy": _add_policy_parser,
+    "plugin-update": _add_plugin_update_parser,
+    "operator-signature": _add_operator_signature_parser,
+    "workflow": _add_workflow_parser,
+    "audit": _add_audit_parser,
+    "context": _add_context_parser,
+    "thread": _add_thread_parser,
+    "goal": _add_goal_parser,
+    "followup": _add_followup_parser,
+    "worktree": _add_worktree_parser,
+    "model": _add_model_parser,
+    "metrics": _add_metrics_parser,
+    "tier": _add_tier_parser,
+    "specification": _add_specification_parser,
+    "plan": _add_plan_parser,
+    "task": _add_task_parser,
+    "adapter": _add_adapter_parser,
+    "project": _add_project_parser,
+    "conformance": _add_conformance_parser,
+}

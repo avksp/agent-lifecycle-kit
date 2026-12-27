@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import time
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,10 +43,11 @@ from agent_lifecycle.contracts.workflow_state_schemas import (
     WORKFLOW_STATE_V5,
     validate_workflow_state,
 )
-from agent_lifecycle.contracts.workflow_storage_context import StorageOperation
+from agent_lifecycle.contracts.workflow_storage_context import StorageOperation, require_storage_operation
 from agent_lifecycle.freeze.package_integrity import build_reviewed_plan_lock_v2
 from agent_lifecycle.planning.prerequisites import validate_prerequisite_acceptance
 from agent_lifecycle.planning.validation import validate_plan_manifest
+from agent_lifecycle.workflow.authority_ownership import storage_migration_receipt
 from agent_lifecycle.workflow.checkpoint_gate import normalize_context_checkpoint_policy
 from agent_lifecycle.workflow.operation_kernel import (
     commit_state,
@@ -114,7 +116,11 @@ def migrate_workflow_state(
     """Explicitly migrate storage without renewing execution authority or clocks."""
 
     state = load_for_update(
-        state_path, operation_id=operation_id, expected_revision=expected_revision, authorization_required=False
+        state_path,
+        operation_id=operation_id,
+        expected_revision=expected_revision,
+        authorization_required=False,
+        storage_migration=True,
     )
     if state.get("sourceRevision") != source_revision:
         raise LifecycleError("source-revision-mismatch", "source revision mismatch")
@@ -161,36 +167,19 @@ def migrate_workflow_state(
 def _migrate_storage_v5(state_path: Path, state: dict[str, Any], operation_id: str) -> dict[str, Any]:
     if state.get("schemaVersion") != WORKFLOW_STATE_V4:
         raise LifecycleError("workflow-state-migration-not-required", "V5 migration requires v4 input")
-    operation = StorageOperation.current()
-    assert operation is not None
+    operation = require_storage_operation(StorageOperation.current())
     operation.check()
     root = workflow_package_root(state_path, state)
     raw = read_authority_bytes(state_path, root=root, max_bytes=MAX_JSON_INPUT_BYTES)
     operation.check()
     if load_json_object(raw) != state:
         raise LifecycleError("authority-input-changed", "Migration source changed after loading")
-    raw_sha = hashlib.sha256(raw).hexdigest()
-    backup_path = state_path.with_name(f"{state_path.name}.v4-backup-{raw_sha}.json")
     root_name = storage_root_for_state(state_path, state)
+    receipt = storage_migration_receipt(state, raw, state_path.absolute().relative_to(root).as_posix(), operation_id)
+    backup_path = root / receipt["backupPath"]
     migrated = deepcopy(state)
     migrated["schemaVersion"] = WORKFLOW_STATE_V5
     migrated["storage"] = {"schemaVersion": "agent-workflow-storage.v1", "root": root_name}
-    body = {
-        "schemaVersion": "agent-workflow-storage-migration-receipt.v1",
-        "status": "PASS",
-        "runId": state["runId"],
-        "packageId": state["packageId"],
-        "fromSchemaVersion": WORKFLOW_STATE_V4,
-        "toSchemaVersion": WORKFLOW_STATE_V5,
-        "sourceStateSha256": raw_sha,
-        "sourceStateBytes": len(raw),
-        "sourceStateRevision": state["stateRevision"],
-        "targetStateRevision": state["stateRevision"] + 1,
-        "operationId": operation_id,
-        "storageRoot": root_name,
-        "backupPath": backup_path.absolute().relative_to(root).as_posix(),
-    }
-    receipt = {**body, "receiptDigest": canonical_digest(body)}
     migrated["storageMigration"] = receipt
 
     def persist_backup() -> None:
@@ -316,11 +305,15 @@ def initialize_compiled_workflow(
         current = _prepare_initialization_inputs(*args)
         fresh = _observe_initialization(current, run_id=run_id, package_id=package_id)
         require_execution_target_digest(projected_target_digest, fresh)
+
+        def guard_packet_publication() -> None:
+            _recheck_initialization_progress(current, initial, args, {}, run_id, package_id)
+
         compile_task_packets(
             current.manifest_path,
             repository_root=current.root,
             write=True,
-            publication_guard=lambda: _recheck_initialization_progress(current, initial, args, {}, run_id, package_id),
+            publication_guard=guard_packet_publication,
         )
         return _initialize_after_packet_commit(current, initial, args, run_id, package_id, operation_id)
 
@@ -335,6 +328,7 @@ def _initialize_after_packet_commit(
 ) -> dict[str, Any]:
     expected: dict[Path, list[bytes]] = {}
     published = {name: data for name, data in prepared.outputs.items() if data is not None}
+    packet_publications: list[dict[str, Any]] = []
     creating: Path | None = prepared.state_path
 
     def observe(values: dict[Path, bytes]) -> None:
@@ -355,7 +349,20 @@ def _initialize_after_packet_commit(
             expected.setdefault(path, []).append(data)
 
     try:
-        _recheck_initialization_progress(prepared, initial, args, published, run_id, package_id)
+        outputs = _recheck_initialization_progress(prepared, initial, args, published, run_id, package_id)
+        # The compiler can reuse exact files. Record the verified packet set before state writes.
+        observed_at = time.monotonic()
+        packet_publications = [
+            {
+                "path": output["path"],
+                "bytes": output["expectedBytes"],
+                "outcome": "COMPILER_RETAINED",
+                "sha256": output["observedSha256"],
+                "observedAtMonotonic": observed_at,
+            }
+            for output in outputs
+            if output["path"] in published
+        ]
         with observe_workflow_writes(prepared.state_path, observe):
             initialize_workflow_state(
                 prepared.state_path,
@@ -411,6 +418,8 @@ def _initialize_after_packet_commit(
                 "Changed writer data was retained during rollback",
                 {"paths": conflicts, "completePacketSetRetained": True},
             ) from exc
+        if packet_publications and isinstance(exc, LifecycleError) and exc.code == "workflow-storage-deadline-exceeded":
+            exc.details["publications"] = [*packet_publications, *exc.details.get("publications", [])]
         raise
 
 
@@ -566,15 +575,17 @@ def _recheck_initialization_progress(
     published: dict[str, bytes],
     run_id: str,
     package_id: str,
-) -> None:
+) -> list[dict[str, Any]]:
     current = _prepare_initialization_inputs(*args)
     observed = _observe_initialization(current, run_id=run_id, package_id=package_id, published=published)
     fixed = ["targetId", "sourceIdentity", "planIdentity", "sourceInventory", "statePath", "eventLog", "stage"]
     if any(observed[key] != initial[key] for key in fixed):
         raise LifecycleError("execution-target-changed", "Source, checkout, authority or selectors changed before use")
-    for output in observed["outputs"]:
+    outputs: list[dict[str, Any]] = observed["outputs"]
+    for output in outputs:
         if output["path"] in published and output["disposition"] != "EXACT_MATCH":
             raise LifecycleError("execution-target-changed", "An already published output changed before use")
+    return outputs
 
 
 __all__ = [

@@ -67,8 +67,14 @@ def _authorization_window(state: dict[str, Any], observed_at: datetime) -> tuple
     return deadline, "authorization-expired" if observed_at >= deadline else None
 
 
+def require_not_cancelled(state: dict[str, Any]) -> None:
+    if state.get("phase") == "CANCELLED":
+        raise LifecycleError("terminal-run", "Cancelled workflow cannot authorize work or transition")
+
+
 def require_current_authorization(state: dict[str, Any]) -> None:
     """Honor revocation and a consumed receipt's expiry on every mutation."""
+    require_not_cancelled(state)
     _, refusal = _authorization_window(state, datetime.now(UTC))
     if refusal is not None:
         raise LifecycleError(refusal, _AUTHORIZATION_REFUSALS[refusal])
@@ -125,7 +131,7 @@ def require_expected_revision(state: dict[str, Any], expected_revision: int) -> 
 
 
 def require_operation_unused(state: dict[str, Any], operation_id: str) -> None:
-    ledger = state.setdefault("operationLedger", {})
+    ledger = state.get("operationLedger", {})
     if not isinstance(ledger, dict):
         raise LifecycleError("invalid-workflow-state", "operationLedger must be an object")
     if operation_id in ledger:

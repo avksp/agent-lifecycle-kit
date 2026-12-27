@@ -41,6 +41,17 @@ require a genuinely new full plan review. A missing finding closure or current
 applicability conclusion blocks acceptance; supply the missing independent
 evidence when the existing coverage remains applicable.
 
+Before handing the plan to a reviewer, run `plan verify` separately. A zero
+exit code from `plan review-packet` can also mean `FULL_REQUIRED`. In that
+mode the command writes no subject file.
+
+`candidateHash` identifies the canonical manifest. `packetDigest` covers the
+returned packet excluding the digest field itself. Both can stay the same
+when a checklist changes. When the command writes a subject, compare each
+entry in its `fileDigests` map with the SHA-256 of the exact plan input bytes
+sent for review. This map excludes review outputs. The subject lists runtime
+inputs separately in `runtimeInputs`.
+
 ## Coverage and acceptance
 
 Selection derives requirement, acceptance, evidence, task, ownership, security

@@ -54,6 +54,8 @@ def dispatch_contracts(args: argparse.Namespace) -> dict[str, Any] | str | None:
 
 
 def dispatch_lifecycle(args: argparse.Namespace) -> dict[str, Any] | str | None:
+    if args.command == "workflow" and getattr(args, "workflow_command", None) in {"status", "next"}:
+        return _lazy_call("agent_lifecycle.cli.workflow_query_commands", "dispatch_workflow_query", args)
     return _lazy_call("agent_lifecycle.cli.dispatch_lifecycle", "dispatch_lifecycle", args)
 
 

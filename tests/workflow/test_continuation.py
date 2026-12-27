@@ -3,14 +3,28 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from agent_lifecycle.audit import build_implementation_audit_report
-from agent_lifecycle.contracts import canonical_bytes, canonical_digest, write_json_create
+from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest, write_json_create
 from agent_lifecycle.contracts.schemas import get_schema
 from agent_lifecycle.freeze import build_plan_lock_v2
 from agent_lifecycle.policy.execution_strategy import resolve_execution_strategy
-from agent_lifecycle.workflow import commit_task_result, continue_workflow, start_execution, start_task
+from agent_lifecycle.workflow import (
+    block_run,
+    commit_task_result,
+    continue_workflow,
+    migrate_workflow_state,
+    next_action,
+    pause_for_external_action,
+    resolve_blocker,
+    run_workflow_step,
+    start_execution,
+    start_task,
+)
+from agent_lifecycle.workflow.state import load_state, write_state_replace
 from tests.planning.test_plan_completeness import _manifest as _complete_manifest
 
 from .test_final_audit_outcomes import _write_v4_state
@@ -398,6 +412,192 @@ class WorkflowContinuationTests(unittest.TestCase):
             self.assertEqual(len(events), 3)
             self.assertEqual(events[-1]["eventType"], "task-accepted")
 
+    def test_native_review_interruption_projects_recovery_eligibility_before_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest_path, state_path, result_path, review_path = _block_pending_review(root, audit_required=True)
+            state = load_state(state_path)
+            self.assertEqual(state["tasks"][0]["status"], "VERIFYING")
+            native = next_action(state)
+            self.assertEqual(native["type"], "request-human-decision")
+            run = run_workflow_step(
+                state_path=state_path,
+                manifest_path=manifest_path,
+                operation_id="run",
+                expected_revision=5,
+                source_revision="source",
+            )
+            self.assertEqual(run["blockers"], [{"code": "implementation-audit-required", "taskId": "WS-01"}])
+
+            paths = (state_path, root / result_path, root / "events.jsonl")
+            before = [path.read_bytes() for path in paths]
+            deadline = datetime.fromisoformat(state["tasks"][0]["attemptDeadlineAt"].replace("Z", "+00:00"))
+            for expired in (False, True):
+                with (
+                    self.subTest(expired=expired),
+                    patch("agent_lifecycle.workflow.state.datetime", wraps=datetime) as state_clock,
+                    patch("agent_lifecycle.workflow.run_transitions.datetime", wraps=datetime) as recovery_clock,
+                ):
+                    observed = deadline if expired else deadline - timedelta(seconds=1)
+                    state_clock.now.return_value = recovery_clock.now.return_value = observed
+                    receipt = _continue(manifest_path, state_path, operation_id="recover", expected_revision=5)
+
+                    self.assertEqual(receipt["status"], "BLOCKED")
+                    self.assertIs(receipt["reviewRecoveryEligible"], not expired)
+                    self.assertIsNone(receipt["action"])
+                    self.assertEqual(receipt["requiredInputs"], [])
+                    self.assertFalse(receipt["stateWritten"])
+                    self.assertFalse(receipt["modelCallsStarted"])
+                    self.assertFalse(receipt["hostLaunchStarted"])
+                    self.assertEqual(
+                        receipt["deadline"],
+                        {
+                            "effectiveDeadlineAt": deadline.isoformat().replace("+00:00", "Z"),
+                            "effectiveDeadlineSource": "attempt",
+                            "authorizationRefusalCode": None,
+                            "technicalDeadlineExpired": expired,
+                        },
+                    )
+                    action = receipt["nextAction"]
+                    self.assertIsNone(action.get("argv"))
+                    self.assertEqual(action["blockers"], receipt["blockers"])
+                    self.assertEqual(receipt["blockers"][0]["code"], native["blocker"]["code"])
+                    for document, digest_field in ((receipt, "receiptDigest"), (action, "actionDigest")):
+                        self.assertEqual(
+                            document[digest_field],
+                            canonical_digest({key: value for key, value in document.items() if key != digest_field}),
+                        )
+                    if expired:
+                        with self.assertRaises(LifecycleError) as refused:
+                            resolve_blocker(state_path, operation_id="recover", expected_revision=5, reason="retry")
+                        self.assertEqual(refused.exception.code, "review-recovery-deadline-expired")
+                        self.assertEqual(receipt["blockers"][1]["code"], refused.exception.code)
+                        self.assertIsNone(action["projectedAction"])
+                    else:
+                        self.assertEqual(action["projectedAction"], native)
+                        self.assertEqual(len(receipt["blockers"]), 1)
+                    self.assertEqual([path.read_bytes() for path in paths], before)
+
+            stale = _continue(manifest_path, state_path, operation_id="stale", expected_revision=4)
+            self.assertIn("state-revision-mismatch", {blocker["code"] for blocker in stale["blockers"]})
+            self.assertNotIn("reviewRecoveryEligible", stale)
+            self.assertIsNone(stale["nextAction"]["projectedAction"])
+            self.assertEqual([path.read_bytes() for path in paths], before)
+
+            refused = _continue(
+                manifest_path, state_path, operation_id="wrong-task", expected_revision=5, inputs={"taskId": "WS-99"}
+            )
+            self.assertFalse(refused["reviewRecoveryEligible"])
+            self.assertEqual(refused["blockers"][1]["code"], "continuation-task-ineligible")
+            self.assertIsNone(refused["nextAction"]["projectedAction"])
+            self.assertEqual([path.read_bytes() for path in paths], before)
+
+            bad_lock = root / "bad.lock.json"
+            lock = json.loads(manifest_path.with_name("plan.lock.json").read_bytes())
+            write_json_create(bad_lock, {**lock, "manifestHash": "0" * 64})
+            refused = _continue(
+                manifest_path, state_path, operation_id="bad-lock", expected_revision=5, lock_path=bad_lock
+            )
+            self.assertEqual(refused["status"], "BLOCKED")
+            self.assertNotIn("reviewRecoveryEligible", refused)
+            self.assertIsNone(refused["nextAction"]["projectedAction"])
+            self.assertEqual([path.read_bytes() for path in paths], before)
+
+            changed_result = before[1] + b"\n"
+            paths[1].write_bytes(changed_result)
+            refused = _continue(manifest_path, state_path, operation_id="changed-result", expected_revision=5)
+            self.assertFalse(refused["reviewRecoveryEligible"])
+            self.assertEqual(refused["blockers"][1]["code"], "archived-artifact-changed")
+            self.assertIsNone(refused["nextAction"]["projectedAction"])
+            self.assertEqual([path.read_bytes() for path in paths], [before[0], changed_result, before[2]])
+            paths[1].write_bytes(before[1])
+
+            malformed = load_state(state_path)
+            malformed["tasks"][0]["usageIterations"] = None
+            write_state_replace(state_path, malformed)
+            malformed_before = [path.read_bytes() for path in paths]
+            refused = _continue(manifest_path, state_path, operation_id="bad-usage", expected_revision=5)
+            self.assertFalse(refused["reviewRecoveryEligible"])
+            self.assertEqual(refused["blockers"][1]["code"], "review-recovery-subject-invalid")
+            self.assertIsNone(refused["nextAction"]["projectedAction"])
+            self.assertEqual([path.read_bytes() for path in paths], malformed_before)
+            state_path.write_bytes(before[0])
+
+            malformed = load_state(state_path)
+            unrepresentable_deadline = "0001-01-01T00:00:00+01:00"
+            malformed["tasks"][0]["attemptDeadlineAt"] = unrepresentable_deadline
+            malformed["blocker"]["reviewSubject"]["attemptDeadlineAt"] = unrepresentable_deadline
+            write_state_replace(state_path, malformed)
+            malformed_before = [path.read_bytes() for path in paths]
+            refused = _continue(manifest_path, state_path, operation_id="bad-clock", expected_revision=5)
+            self.assertFalse(refused["reviewRecoveryEligible"])
+            self.assertEqual(refused["blockers"][1]["code"], "review-recovery-deadline-expired")
+            self.assertIsNone(refused.get("deadline"))
+            self.assertIsNone(refused["nextAction"]["projectedAction"])
+            self.assertEqual([path.read_bytes() for path in paths], malformed_before)
+            state_path.write_bytes(before[0])
+
+            resolve_blocker(state_path, operation_id="recover", expected_revision=5, reason="open review window")
+            acceptance = _continue(
+                manifest_path,
+                state_path,
+                operation_id="accept",
+                expected_revision=6,
+                inputs={"review": review_path},
+            )
+            self.assertEqual(acceptance["status"], "INPUT_REQUIRED")
+            self.assertIn("implementationAudit", {item["name"] for item in acceptance["requiredInputs"]})
+
+            no_audit_root = root / "no-audit"
+            no_audit_root.mkdir()
+            manifest_path, state_path, result_path, _ = _block_pending_review(
+                no_audit_root, audit_required=False, pause_external=True
+            )
+            run = run_workflow_step(
+                state_path=state_path,
+                manifest_path=manifest_path,
+                operation_id="run",
+                expected_revision=6,
+                source_revision="source",
+            )
+            self.assertEqual(run["status"], "PASS")
+            self.assertEqual(run["nextAction"]["type"], "request-human-decision")
+            paths = (state_path, no_audit_root / result_path, no_audit_root / "events.jsonl")
+            before = [path.read_bytes() for path in paths]
+            receipt = _continue(manifest_path, state_path, operation_id="paused-review", expected_revision=6)
+            self.assertTrue(receipt["reviewRecoveryEligible"])
+            self.assertEqual(
+                receipt["nextAction"]["projectedAction"]["blocker"]["resumePhase"], "WAITING_FOR_EXTERNAL_ACTION"
+            )
+            self.assertEqual([path.read_bytes() for path in paths], before)
+            reread = {**load_state(state_path), "stateRevision": 7}
+            with patch("agent_lifecycle.workflow.continuation.load_state", return_value=reread):
+                raced = _continue(manifest_path, state_path, operation_id="raced", expected_revision=6)
+            self.assertEqual(raced["blockers"][0]["code"], "continuation-state-changed")
+            self.assertIsNone(raced["nextAction"]["projectedAction"])
+            self.assertFalse(raced["nextAction"]["hostActionRequired"])
+            self.assertEqual([path.read_bytes() for path in paths], before)
+
+            for reader in ("load_state", "load_for_update"):
+                with (
+                    self.subTest(reader=reader),
+                    patch(f"agent_lifecycle.workflow.continuation.{reader}", side_effect=FileNotFoundError),
+                ):
+                    missing = _continue(manifest_path, state_path, operation_id="missing", expected_revision=6)
+                self.assertEqual(missing["blockers"][0]["code"], "continuation-state-changed")
+                self.assertIsNone(missing["nextAction"]["projectedAction"])
+                self.assertFalse(missing["nextAction"]["hostActionRequired"])
+                self.assertEqual([path.read_bytes() for path in paths], before)
+
+            bad_manifest = LifecycleError("invalid-json", "audit manifest cannot be parsed")
+            with patch("agent_lifecycle.workflow.run.implementation_audit_blockers", side_effect=bad_manifest):
+                refused = _continue(manifest_path, state_path, operation_id="audit-failure", expected_revision=6)
+            self.assertEqual(refused["blockers"][0]["code"], bad_manifest.code)
+            self.assertIsNone(refused["nextAction"]["projectedAction"])
+            self.assertFalse(refused["nextAction"]["hostActionRequired"])
+            self.assertNotIn("reviewRecoveryEligible", refused)
+            self.assertEqual([path.read_bytes() for path in paths], before)
+
     def test_concurrent_state_change_blocks_apply_without_second_write(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -516,12 +716,66 @@ class WorkflowContinuationTests(unittest.TestCase):
             self.assertEqual(state_path.read_bytes(), before)
 
 
+def _block_pending_review(
+    root: Path, *, audit_required: bool, pause_external: bool = False
+) -> tuple[Path, Path, str, str]:
+    bundle = _write_audit_bundle(root, phase="RUNNING", task_status="READY", audit_required=audit_required)
+    state_path = Path(bundle["statePath"])
+    manifest_path = Path(bundle["manifestPath"])
+    state = load_state(state_path)
+    now = datetime.now(UTC)
+    state["runDeadlineAt"] = (now + timedelta(minutes=10)).isoformat()
+    state["authorization"]["expiresAt"] = (now + timedelta(minutes=15)).isoformat()
+    state["budgets"] = {"maxTaskWallSeconds": 300}
+    write_state_replace(state_path, state)
+    migrate_workflow_state(state_path, operation_id="migrate", expected_revision=1, source_revision="source")
+    start_task(
+        state_path,
+        task_id="WS-01",
+        operation_id="start",
+        expected_revision=2,
+        source_revision="source",
+        reason="launch",
+    )
+    result_path, review_path = _write_result_review(root, bundle)
+    commit_task_result(
+        state_path,
+        task_id="WS-01",
+        operation_id="result",
+        expected_revision=3,
+        source_revision="source",
+        result_path=result_path,
+        reason="candidate ready",
+    )
+    revision = 4
+    if pause_external:
+        pause_for_external_action(
+            state_path,
+            operation_id="pause",
+            expected_revision=revision,
+            action_id="operator-input",
+            receipt_path="external/receipt.json",
+            reason="wait for operator input",
+        )
+        revision += 1
+    block_run(
+        state_path,
+        operation_id="interrupt",
+        expected_revision=revision,
+        blocker_code="review-response-missing",
+        review_task_id="WS-01",
+        reason="review response missing",
+    )
+    return manifest_path, state_path, result_path, review_path
+
+
 def _continue(
     manifest_path: Path,
     state_path: Path,
     *,
     operation_id: str,
     expected_revision: int = 1,
+    lock_path: Path | None = None,
     apply: bool = False,
     projected_state_revision: int | None = None,
     projected_action_digest: str | None = None,
@@ -534,6 +788,7 @@ def _continue(
         expected_revision=expected_revision,
         source_revision="source",
         reason="test continuation",
+        lock_path=lock_path,
         apply=apply,
         projected_state_revision=projected_state_revision,
         projected_action_digest=projected_action_digest,

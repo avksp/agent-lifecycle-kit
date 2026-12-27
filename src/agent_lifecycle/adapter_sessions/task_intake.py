@@ -143,25 +143,24 @@ def start_adapter_task(
 def _load_source(
     *, task_file: Path | None, task_text: str | None
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    if (task_file is None and task_text is None) or (task_file is not None and task_text is not None):
-        return None, [
-            {
-                "code": "adapter-task-source-invalid",
-                "message": "exactly one of --file/--task-file or --text/--task-text is required",
-            }
-        ]
-    if task_text is not None:
+    if task_text is not None and task_file is None:
         data = task_text.encode("utf-8")
         return {"kind": "TEXT", "label": "inline-task", "data": data, "text": task_text, "path": None}, []
-    assert task_file is not None
-    if not task_file.is_file():
-        return None, [{"code": "adapter-task-file-missing", "sourceLabel": task_file.name}]
-    data = task_file.read_bytes()
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        text = ""
-    return {"kind": "FILE", "label": task_file.name, "data": data, "text": text, "path": task_file.as_posix()}, []
+    if task_file is not None and task_text is None:
+        if not task_file.is_file():
+            return None, [{"code": "adapter-task-file-missing", "sourceLabel": task_file.name}]
+        data = task_file.read_bytes()
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = ""
+        return {"kind": "FILE", "label": task_file.name, "data": data, "text": text, "path": task_file.as_posix()}, []
+    return None, [
+        {
+            "code": "adapter-task-source-invalid",
+            "message": "exactly one of --file/--task-file or --text/--task-text is required",
+        }
+    ]
 
 
 def _planning_intake(

@@ -113,6 +113,27 @@ class LifecycleGateTests(unittest.TestCase):
         self.assertTrue(gate["decision"]["hostActionAllowed"])
         require_lifecycle_gate_pass(gate, gate_type="pre-action")
 
+    def test_pre_action_refuses_cancelled_state_at_current_revision(self) -> None:
+        manifest, lock, state = _bundle()
+        state.update(phase="CANCELLED", stateRevision=2)
+        gate = evaluate_pre_action_gate(
+            repository_root=Path.cwd(),
+            manifest=manifest,
+            lock=lock,
+            state=state,
+            operation="file-edit",
+            action_digest="c" * 64,
+            paths=["src/example.py"],
+            policy=_enforced_policy("file-edit"),
+            requested_level="ENFORCED",
+            next_action={"projectedAction": {"type": "launch-tasks", "taskIds": ["WS-01"]}},
+            task_id="WS-01",
+            expected_state_revision=2,
+        )
+        self.assertEqual(gate["status"], "BLOCKED")
+        self.assertFalse(gate["decision"]["hostActionAllowed"])
+        self.assertEqual(gate["blockers"], [{"code": "terminal-run"}])
+
     def test_pre_action_blocks_lock_drift_and_unsafe_path(self) -> None:
         manifest, lock, state = _bundle()
         manifest["readOnly"] = ["docs"]

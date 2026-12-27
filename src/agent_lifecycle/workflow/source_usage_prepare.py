@@ -16,7 +16,7 @@ from agent_lifecycle.accounting.declared_source_route import (
 from agent_lifecycle.accounting.generic_source_usage import advance_project_source
 from agent_lifecycle.accounting.source_usage_context import load_frozen_source_policy
 from agent_lifecycle.accounting.usage_types import UsageContext, source_reference
-from agent_lifecycle.contracts import canonical_digest
+from agent_lifecycle.contracts import LifecycleError, canonical_digest
 from agent_lifecycle.contracts.authority_io import create_authority_bytes
 from agent_lifecycle.contracts.declared_source_schemas import (
     PROJECT_POLICY,
@@ -101,8 +101,12 @@ def _current_authority(
             "original admission window expired",
         )
     selection = load_frozen_source_policy(root, state, task, adapter_id=task.get("adapterId"))
-    require_declared(selection is not None, "source opt-in absent")
-    assert selection is not None
+    if selection is None:
+        raise LifecycleError(
+            "declared-source-invalid",
+            "source opt-in absent",
+            {"nextAction": "Use a reviewed plan revision that enables the declared-source route."},
+        )
     require_declared(selection.policy["schemaVersion"] == PROJECT_POLICY, "producer requires registered generic route")
     owner, _ = project_owner(selection.inputs, task_id)
     route = task.get("attemptModelRoute") or {}

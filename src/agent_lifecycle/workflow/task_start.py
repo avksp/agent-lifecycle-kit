@@ -10,6 +10,7 @@ from agent_lifecycle.accounting.source_usage_context import load_source_usage_co
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_json_object
 from agent_lifecycle.contracts.ownership_paths import require_manifest_authority_paths
 from agent_lifecycle.contracts.paths import normalize_repo_path
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V7
 from agent_lifecycle.freeze import verify_plan_lock_envelope
 from agent_lifecycle.host_protocol.capabilities import validate_capability_manifest
 from agent_lifecycle.model_routing.stage_bindings import availability_probe_only
@@ -31,6 +32,7 @@ from agent_lifecycle.workflow.gates import record_gate_receipts, validate_contro
 from agent_lifecycle.workflow.immutable_input import evaluate_task_admission, is_unadopted_ordinary_context
 from agent_lifecycle.workflow.model_usage import validate_attempt_model_route
 from agent_lifecycle.workflow.operation_kernel import commit_state, load_for_update
+from agent_lifecycle.workflow.plan_ownership import check_protected_intake
 from agent_lifecycle.workflow.query import status
 from agent_lifecycle.workflow.risk_execution_gate import (
     apply_task_risk_profile,
@@ -147,6 +149,7 @@ def start_task(
         operation_id=operation_id,
         attempt=attempt,
     )
+    check_protected_intake(root, state, task, attempt)
     _mark_task_running(state, task, attempt, reason)
     _pin_start_git_metadata(task, root)
     if a5_decision is not None:
@@ -161,6 +164,9 @@ def start_task(
         "executionStrategy": strategy_identity,
         "reason": reason,
     }
+    clocks = ("attemptStartedAt", "attemptDeadlineAt")
+    if state["schemaVersion"] == WORKFLOW_STATE_V7 and all(isinstance(task.get(key), str) for key in clocks):
+        payload["attemptClocks"] = {key: task[key] for key in clocks}
     if research_fact is not None:
         payload["decisionResearch"] = research_fact
     commit_state(

@@ -7,9 +7,15 @@ from pathlib import Path
 from typing import Any
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_json_object
+from agent_lifecycle.contracts.authority_io import AuthorityAppendInput
+from agent_lifecycle.contracts.operator_signature import operator_observed_at, verify_operator_subject
+from agent_lifecycle.contracts.operator_signature_schemas import require_operator_authority
 from agent_lifecycle.contracts.paths import normalize_repo_path
 from agent_lifecycle.contracts.workflow_state_schemas import has_current_workflow_semantics
+from agent_lifecycle.workflow._review_journal import hold_review_journal
 from agent_lifecycle.workflow.artifacts import artifact_identity, package_root, require_artifact_identity
+from agent_lifecycle.workflow.closing_policy import require_native_closing_action
+from agent_lifecycle.workflow.events import event_log_path
 from agent_lifecycle.workflow.operation_kernel import commit_state, load_for_update
 from agent_lifecycle.workflow.query import status
 from agent_lifecycle.workflow.reviews import task_result_freshness_required, validate_task_result
@@ -18,6 +24,56 @@ from agent_lifecycle.workflow.state import EXTERNAL_ACTION_PHASES, TERMINAL_PHAS
 from agent_lifecycle.workflow.transactions import workflow_transaction
 
 REVIEW_INTERRUPTION_CODES = {"review-response-missing", "review-response-truncated"}
+
+
+@workflow_transaction
+def cancel_run(
+    state_path: Path,
+    *,
+    operation_id: str,
+    expected_revision: int,
+    reason: str,
+    signature_path: str | None = None,
+) -> dict[str, Any]:
+    """Record an operator stop while preserving execution and accounting history."""
+    if not operation_id.strip() or not reason.strip():
+        raise LifecycleError("invalid-run-cancellation", "Cancellation requires an operation ID and a reason")
+    state = load_for_update(
+        state_path, operation_id=operation_id, expected_revision=expected_revision, authorization_required=False
+    )
+    if state["phase"] in TERMINAL_PHASES:
+        raise LifecycleError("terminal-run", "Terminal workflow cannot be cancelled")
+    observed_at = operator_observed_at()
+    require_native_closing_action(state, "cancel", observed_at)
+    subject = {
+        "schemaVersion": "agent-workflow-cancellation.v1",
+        "stateDigest": canonical_digest(state),
+        "reason": reason,
+    }
+    policy = require_operator_authority(state, state=True)
+    if policy is not None and policy["mode"] == "required" and not signature_path:
+        raise LifecycleError("operator-signature-missing", "Cancellation requires a verified operator signature")
+    payload: dict[str, Any] = {
+        "previousPhase": state["phase"],
+        "previousBlocker": state.get("blocker"),
+        **subject,
+    }
+    if signature_path is not None:
+        receipt = verify_operator_subject(
+            state,
+            "cancel",
+            root=package_root(state_path, state),
+            signature_path=signature_path,
+            observed_at=observed_at,
+            operation_id=operation_id,
+            subject=subject,
+        )
+        if receipt is not None:
+            payload["operatorSignature"] = receipt
+    state["phase"] = "CANCELLED"
+    state["blocker"] = None
+    commit_state(state_path, state, operation_id=operation_id, event_type="run-cancelled", payload=payload)
+    return status(state_path)
 
 
 @workflow_transaction
@@ -72,6 +128,28 @@ def resolve_blocker(
     reason: str,
 ) -> dict[str, Any]:
     state = load_for_update(state_path, operation_id=operation_id, expected_revision=expected_revision)
+    resume_phase, expected_journal = _prepare_resolution(state_path, state)
+    previous = state["phase"]
+    state["phase"] = resume_phase
+    state["blocker"] = None
+    commit_state(
+        state_path=state_path,
+        state=state,
+        operation_id=operation_id,
+        event_type="run-resolved",
+        expected_journal=expected_journal,
+        payload={"previousPhase": previous, "resumePhase": resume_phase, "reason": reason},
+    )
+    return status(state_path)
+
+
+def require_resolvable_blocker(state_path: Path, state: dict[str, Any]) -> str:
+    """Validate the current blocker and return its resume phase without writes."""
+    phase, _ = _prepare_resolution(state_path, state)
+    return phase
+
+
+def _prepare_resolution(state_path: Path, state: dict[str, Any]) -> tuple[str, AuthorityAppendInput | None]:
     if state["phase"] != "BLOCKED":
         raise LifecycleError("invalid-phase", "only BLOCKED runs can be resolved")
     blocker = state.get("blocker")
@@ -84,22 +162,83 @@ def resolve_blocker(
                 "typed-blocker-route-required",
                 "task, plan and external blockers require their named recovery route",
             )
+    expected_journal = None
     if blocker.get("code") in REVIEW_INTERRUPTION_CODES:
         _require_review_recovery(state_path, state, blocker)
+        expected_journal = _review_journal(state_path, state, blocker)
     resume_phase = blocker.get("resumePhase")
     if not isinstance(resume_phase, str) or resume_phase in TERMINAL_PHASES:
         raise LifecycleError("invalid-workflow-state", "blocker resumePhase is invalid")
-    previous = state["phase"]
-    state["phase"] = resume_phase
-    state["blocker"] = None
-    commit_state(
-        state_path=state_path,
-        state=state,
-        operation_id=operation_id,
-        event_type="run-resolved",
-        payload={"previousPhase": previous, "resumePhase": resume_phase, "reason": reason},
-    )
-    return status(state_path)
+    return resume_phase, expected_journal
+
+
+def _review_journal(state_path: Path, state: dict[str, Any], blocker: dict[str, Any]) -> AuthorityAppendInput:
+    """Bind technical recovery to the recorded interruption and the journal verified for append."""
+    root = package_root(state_path, state)
+    path = event_log_path(state_path, state)
+    with hold_review_journal(root, path, state) as (events, expected):
+        interruption = None
+        for revision, event in enumerate(events.values(), start=2):
+            if event["stateRevision"] != revision:
+                raise LifecycleError("review-recovery-history-mismatch", "Review history is incomplete")
+            if event["eventType"] == "run-blocked":
+                interruption = event
+            elif event["eventType"] == "run-resolved":
+                interruption = None
+        if (
+            interruption is None
+            or interruption["payload"].get("previousPhase") != blocker.get("resumePhase")
+            or canonical_digest(interruption["payload"].get("blocker")) != canonical_digest(blocker)
+        ):
+            raise LifecycleError("review-recovery-history-mismatch", "Review interruption differs from the journal")
+        task = find_task(state, blocker["reviewSubject"]["taskId"])
+        _require_review_lineage(events, state, task, interruption["stateRevision"])
+        return expected
+
+
+def _require_review_lineage(
+    events: dict[str, dict[str, Any]], state: dict[str, Any], task: dict[str, Any], interruption: int
+) -> None:
+    """Check the current plan's attempt within the same held journal, without reopening it."""
+    run = start = result = None
+    for event in events.values():
+        kind, payload = event["eventType"], event["payload"]
+        if kind == "plan-adopted":
+            run = start = result = None
+        elif kind == "execution-started":
+            run = event
+        elif payload.get("taskId") == task["id"]:
+            if kind == "task-started":
+                start, result = event, None
+            elif kind == "task-result-committed":
+                result = event
+    if (
+        start is None
+        or result is None
+        or not start["stateRevision"] < result["stateRevision"] < interruption
+        or (run is not None and run["stateRevision"] >= start["stateRevision"])
+        or start["payload"].get("planDigest") != state["planDigest"]
+        or start["payload"].get("sourceRevision") != state["sourceRevision"]
+        or any(
+            type(e["payload"].get("attempt")) is not int or e["payload"]["attempt"] != task["attempt"]
+            for e in (start, result)
+        )
+        or canonical_digest(result["payload"].get("result")) != canonical_digest(task["result"])
+    ):
+        raise LifecycleError("review-recovery-history-mismatch", "Review differs from the recorded attempt or result")
+    if run is not None:
+        _check_start_clocks(run["payload"], "run", state)
+    _check_start_clocks(start["payload"], "attempt", task)
+
+
+def _check_start_clocks(payload: dict[str, Any], scope: str, owner: dict[str, Any]) -> None:
+    # Earlier journal entries have no clock observation. They establish no additional authority.
+    key = scope + "Clocks"
+    if key not in payload:
+        return
+    pair = {scope + suffix: owner.get(scope + suffix) for suffix in ("StartedAt", "DeadlineAt")}
+    if not all(isinstance(value, str) for value in pair.values()) or payload[key] != pair:
+        raise LifecycleError("review-recovery-history-mismatch", "Review clocks differ from the recorded start")
 
 
 def _technical_review_subject(state_path: Path, state: dict[str, Any], task_id: str) -> dict[str, Any]:

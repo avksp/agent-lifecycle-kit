@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from functools import cache
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, NamedTuple
 
 from agent_lifecycle.contracts.errors import LifecycleError
 
@@ -263,6 +263,7 @@ def _parent(
     private_existing: bool = True,
     writable: bool = False,
     held_directories: dict[Path, _Directory] | None = None,
+    expected_authority_identity: tuple[int, int] | None = None,
 ) -> Iterator[tuple[_Directory, str]]:
     _require_primitives()
     authority_depth = len(root.parts) - 1
@@ -280,8 +281,8 @@ def _parent(
         bindings: list[tuple[_Directory, str, os.stat_result]] = []
         security_bindings: list[tuple[int, str]] = []
         root_info = root.stat(follow_symlinks=False)
-        if current.fd is not None:
-            _same_identity(root_info, os.fstat(current.fd))
+        _confirm_posix_root(current, root_info)
+        _require_authority_root_identity(current, root_info, 0, authority_depth, expected_authority_identity)
         private_started = False
         for index, part in enumerate(parts[:-1]):
             made = False
@@ -289,6 +290,14 @@ def _parent(
                 before = current.stat_child(part)
             except FileNotFoundError:
                 if not create:
+                    _report_missing_descendant(
+                        root,
+                        root_info,
+                        bindings,
+                        index,
+                        authority_depth,
+                        expected_authority_identity,
+                    )
                     raise
                 try:
                     current.mkdir_child(part, 0o700 if private else 0o755)
@@ -313,13 +322,8 @@ def _parent(
             private_started |= index >= authority_depth - 1 and (
                 part == ".alk" or made or (private_existing and index == len(parts) - 2)
             )
-            if private and private_started and child.fd is not None:
-                os.fchmod(child.fd, 0o700)
-                before = os.fstat(child.fd)
-            elif private and private_started and child.handle is not None:
-                from .windows_security import private_handle_fingerprint
-
-                security_bindings.append((child.handle, private_handle_fingerprint(child.handle)))
+            before = _apply_authority_directory_privacy(child, before, private and private_started, security_bindings)
+            _require_authority_root_identity(child, before, index + 1, authority_depth, expected_authority_identity)
             bindings.append((current, part, before))
             current = child
         _check_bindings(root, root_info, bindings)
@@ -331,6 +335,59 @@ def _parent(
             for handle, fingerprint in security_bindings:
                 if private_handle_fingerprint(handle) != fingerprint:
                     raise LifecycleError("authority-input-changed", "Private directory access policy changed")
+
+
+def _apply_authority_directory_privacy(
+    child: _Directory,
+    before: os.stat_result,
+    private: bool,
+    security_bindings: list[tuple[int, str]],
+) -> os.stat_result:
+    if private and child.fd is not None:
+        os.fchmod(child.fd, 0o700)
+        before = os.fstat(child.fd)
+    elif private and child.handle is not None:
+        from .windows_security import private_handle_fingerprint
+
+        security_bindings.append((child.handle, private_handle_fingerprint(child.handle)))
+    return before
+
+
+def _confirm_posix_root(directory: _Directory, info: os.stat_result) -> None:
+    if directory.fd is not None:
+        _same_identity(info, os.fstat(directory.fd))
+
+
+class AuthorityDescendantMissing(FileNotFoundError):
+    """A first observation found no descendant below the verified authority root."""
+
+
+def _report_missing_descendant(
+    root: Path,
+    root_info: os.stat_result,
+    bindings: list[tuple[_Directory, str, os.stat_result]],
+    parent_depth: int,
+    authority_depth: int,
+    expected: tuple[int, int] | None,
+) -> None:
+    if expected is not None and parent_depth >= authority_depth:
+        _check_bindings(root, root_info, bindings)
+        raise AuthorityDescendantMissing(errno.ENOENT, "Authority descendant does not exist") from None
+
+
+def _require_authority_root_identity(
+    directory: _Directory,
+    info: os.stat_result,
+    depth: int,
+    authority_depth: int,
+    expected: tuple[int, int] | None,
+) -> None:
+    if expected is None or depth != authority_depth:
+        return
+    actual = os.fstat(directory.fd) if directory.fd is not None else directory.identity
+    if actual is None or (actual.st_dev, actual.st_ino) != expected:
+        raise LifecycleError("authority-input-changed", "Authority directory differs from the verified root")
+    _same_identity(info, actual)
 
 
 def _check_bindings(root: Path, info: os.stat_result, bindings: list[tuple[_Directory, str, os.stat_result]]) -> None:
@@ -361,6 +418,17 @@ def sync_authority_directory(path: Path) -> None:
 
 
 @contextmanager
+def hold_authority_parent(
+    path: Path, *, root: Path, expected_authority_identity: tuple[int, int]
+) -> Iterator[tuple[_Directory, str]]:
+    """Inspect an entry under the same verified authority root."""
+
+    anchor, name = authority_location(path, root=root)
+    with _parent(anchor, name, expected_authority_identity=expected_authority_identity) as (parent, leaf):
+        yield parent, leaf
+
+
+@contextmanager
 def open_authority_read(path: Path, *, root: Path | None = None, runtime_aliases: bool = True) -> Iterator[BinaryIO]:
     """Hold a guarded stream; trust results only after successful context exit."""
 
@@ -370,21 +438,27 @@ def open_authority_read(path: Path, *, root: Path | None = None, runtime_aliases
         with _parent(root, name) as (parent, leaf):
             before_path = parent.stat_child(leaf)
             found = True
-            _require_regular(before_path)
-            fd = parent.open_child(leaf)
-            with os.fdopen(fd, "rb", buffering=0) as handle:
-                before = os.fstat(handle.fileno())
-                _require_regular(before)
-                _same_identity(before_path, before, content=True)
+            with _open_authority_leaf(parent, leaf, before_path) as handle:
                 yield handle
-                _same_identity(before, os.fstat(handle.fileno()), content=True)
-                _same_identity(before, parent.stat_child(leaf), content=True)
     except FileNotFoundError:
         if found:
             raise LifecycleError("authority-input-changed", "authority input changed during I/O") from None
         raise FileNotFoundError(errno.ENOENT, "authority input is unavailable") from None
     except OSError:
         raise LifecycleError("authority-input-unavailable", "authority input cannot be safely read") from None
+
+
+@contextmanager
+def _open_authority_leaf(parent: _Directory, leaf: str, before_path: os.stat_result) -> Iterator[BinaryIO]:
+    _require_regular(before_path)
+    fd = parent.open_child(leaf)
+    with os.fdopen(fd, "rb", buffering=0) as handle:
+        before = os.fstat(handle.fileno())
+        _require_regular(before)
+        _same_identity(before_path, before, content=True)
+        yield handle
+        _same_identity(before, os.fstat(handle.fileno()), content=True)
+        _same_identity(before, parent.stat_child(leaf), content=True)
 
 
 @contextmanager
@@ -591,18 +665,87 @@ def replace_authority_bytes(path: Path, data: bytes, *, root: Path | None = None
     return data
 
 
-def append_authority_bytes(path: Path, data: bytes, *, root: Path | None = None) -> None:
+class AuthorityAppendInput(NamedTuple):
+    """The journal stat from a guarded read, or its verified absence."""
+
+    identity: os.stat_result | None
+
+
+def _require_append_input(
+    expected: AuthorityAppendInput | None,
+    observed: os.stat_result | None,
+) -> None:
+    if expected is None:
+        return
+    before = expected.identity
+    if before is None or observed is None:
+        if before is not observed:
+            raise LifecycleError("authority-input-changed", "Authority journal presence changed")
+    else:
+        _same_identity(before, observed, content=True)
+
+
+def require_authority_append_input(path: Path, expected: AuthorityAppendInput, *, root: Path) -> None:
+    """Verify the prepared journal before any controller output is persisted."""
+
+    root, name = authority_location(path, root=root)
+    try:
+        root_info = root.stat(follow_symlinks=False)
+        expected_root = (root_info.st_dev, root_info.st_ino)
+        with hold_authority_parent(
+            root / name,
+            root=root,
+            expected_authority_identity=expected_root,
+        ) as (parent, leaf):
+            observed = _append_input_identity(parent, leaf)
+    except AuthorityDescendantMissing:
+        observed = None
+    except FileNotFoundError:
+        raise LifecycleError(
+            "authority-input-changed", "Authority journal directory changed during preflight"
+        ) from None
+    except OSError:
+        raise LifecycleError("authority-input-unavailable", "Authority journal cannot be safely read") from None
+    _require_append_input(expected, observed)
+
+
+def _append_input_identity(parent: _Directory, leaf: str) -> os.stat_result | None:
+    try:
+        before = parent.stat_child(leaf)
+    except FileNotFoundError:
+        return None
+    with _open_authority_leaf(parent, leaf, before) as handle:
+        return os.fstat(handle.fileno())
+
+
+def append_authority_bytes(
+    path: Path,
+    data: bytes,
+    *,
+    root: Path | None = None,
+    expected: AuthorityAppendInput | None = None,
+) -> None:
     """Append to a regular file without following a final or parent alias."""
 
     root, name = authority_location(path, root=root)
     try:
-        with _parent(root, name, create=True, private=True, private_existing=False, writable=True) as (parent, leaf):
+        create = expected is None or expected.identity is None
+        with _parent(root, name, create=create, private=True, private_existing=False, writable=True) as (parent, leaf):
             try:
                 before = parent.stat_child(leaf)
             except FileNotFoundError:
-                fd = parent.write_child(leaf, append=False, mode=0o600)
+                _require_append_input(expected, None)
+                try:
+                    fd = parent.write_child(leaf, append=False, mode=0o600)
+                except FileExistsError:
+                    if expected is not None:
+                        raise LifecycleError(
+                            "authority-input-changed", "Authority journal appeared before append"
+                        ) from None
+                    raise
             else:
                 _require_regular(before)
+                _require_append_input(expected, before)
                 fd = parent.write_child(leaf, append=True, mode=0o600)
                 try:
                     _same_identity(before, os.fstat(fd), content=True)
@@ -611,6 +754,12 @@ def append_authority_bytes(path: Path, data: bytes, *, root: Path | None = None)
                     raise
             _write_fd(fd, data, mode=0o600)
             parent.sync()
+    except FileNotFoundError:
+        if expected is not None:
+            raise LifecycleError(
+                "authority-input-changed", "Authority journal became unavailable before append"
+            ) from None
+        raise LifecycleError("authority-output-unavailable", "authority journal cannot be safely appended") from None
     except OSError:
         raise LifecycleError("authority-output-unavailable", "authority journal cannot be safely appended") from None
 

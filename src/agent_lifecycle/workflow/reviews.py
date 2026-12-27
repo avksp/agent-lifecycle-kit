@@ -185,6 +185,8 @@ def _unfinished_item_ids(state: dict[str, Any], task: dict[str, Any], root: Path
         for previous in snapshot["tasks"]:
             if not isinstance(previous, dict) or previous.get("id") != task.get("id"):
                 continue
+            if root is not None and "unappliedRework" in previous:
+                require_artifact_identity(root, previous["unappliedRework"], label="prior rework")
             _add_unfinished_items(state, task, previous.get("attemptHistory", []), root, unfinished)
             if previous.get("result") is not None:
                 _add_unfinished_items(state, task, [{"result": previous["result"]}], root, unfinished)
@@ -384,7 +386,9 @@ def validate_task_review(
     if result is not None:
         _require_review_id(review)
     admission = _validate_review_lineage(state, task, review, result)
-    _require_task_acceptance(review, result)
+    if result is not None:
+        _require_reviewer_separate_from_worker(review, result)
+    require_review_acceptance(task, review)
     return admission
 
 
@@ -399,12 +403,12 @@ def validate_archived_task_review(
     """Recompute previously admitted task review semantics in a read-only audit."""
     _require_review_id(review)
     _validate_review_lineage(state, task, review, result, archived=archived)
-    _require_task_acceptance(review, result)
+    _require_reviewer_separate_from_worker(review, result)
+    require_review_acceptance(task, review)
 
 
-def _require_task_acceptance(review: dict[str, Any], result: dict[str, Any] | None) -> None:
-    if result is not None:
-        _require_reviewer_separate_from_worker(review, result)
+def require_review_acceptance(task: dict[str, Any], review: dict[str, Any]) -> None:
+    """Check the decision after the review identity and independence have been verified."""
     if review.get("verdict") != "ACCEPTED":
         raise LifecycleError("task-review-not-accepted", "task review verdict is not ACCEPTED")
     findings = review.get("findings")
@@ -424,6 +428,7 @@ def _require_task_acceptance(review: dict[str, Any], result: dict[str, Any] | No
             "task review has unresolved MEDIUM+ findings",
             {"findings": open_medium_plus},
         )
+    _require_prior_rework_closure(task, review)
 
 
 def validate_task_rework_review(
@@ -551,4 +556,29 @@ def _require_reviewer_separate_from_worker(review: dict[str, Any], result: dict[
         raise LifecycleError(
             "task-review-self-certification",
             "task result author cannot independently review the same attempt",
+        )
+
+
+def _require_prior_rework_closure(task: dict[str, Any], review: dict[str, Any]) -> None:
+    pending = task.get("priorReworkFindingIds", [])
+    if not isinstance(pending, list) or not all(isinstance(item, str) and item.strip() for item in pending):
+        raise LifecycleError("prior-rework-unresolved", "Invalid prior rework IDs")
+    if not pending:
+        return
+    counts = dict.fromkeys(pending, 0)
+    closed: set[str] = set()
+    for finding in review["findings"]:
+        if not isinstance(finding, dict):
+            continue
+        name = finding.get("id")
+        if not isinstance(name, str) or name not in counts:
+            continue
+        counts[name] += 1
+        message = finding.get("message")
+        if finding.get("status") == "closed" and isinstance(message, str) and message.strip():
+            closed.add(name)
+    missing = sorted(name for name, count in counts.items() if count != 1 or name not in closed)
+    if missing or len(counts) != len(pending):
+        raise LifecycleError(
+            "prior-rework-unresolved", "Prior rework findings require explicit closure", {"findingIds": missing}
         )

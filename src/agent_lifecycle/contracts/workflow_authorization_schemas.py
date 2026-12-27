@@ -12,6 +12,8 @@ from agent_lifecycle.contracts.schema_builders import open_object_schema
 
 WORKFLOW_AUTHORIZATION_RECEIPT = "agent-workflow-authorization-receipt.v1"
 WORKFLOW_AUTHORIZATION_RENEWAL_RECEIPT = "agent-workflow-authorization-renewal-receipt.v1"
+WORKFLOW_RETAINED_RESULT_AUTHORIZATION = "agent-workflow-retained-result-authorization.v1"
+RECEIPTED_AUTHORIZATION_STATES = frozenset(f"agent-workflow-state.v{version}" for version in (4, 5, 6, 7))
 
 _DIGEST = {"type": "string", "minLength": 64, "maxLength": 64}
 _IDENTITY = {"type": "string", "minLength": 1, "maxLength": 256}
@@ -84,6 +86,29 @@ WORKFLOW_AUTHORIZATION_SCHEMAS[WORKFLOW_AUTHORIZATION_RENEWAL_RECEIPT] = {
         WORKFLOW_AUTHORIZATION_RENEWAL_RECEIPT,
         required=list(_RENEWAL_PROPERTIES),
         properties=_RENEWAL_PROPERTIES,
+    ),
+    "additionalProperties": False,
+}
+_ARTIFACT_IDENTITY = _RENEWAL_PROPERTIES["previousAuthorizationReceipt"]
+_REGISTRATION_PROPERTIES = {
+    **_RENEWAL_PROPERTIES,
+    "schemaVersion": {"const": WORKFLOW_RETAINED_RESULT_AUTHORIZATION},
+    "purpose": {"const": "REGISTER_RETAINED_RESULT"},
+    "operationId": _IDENTITY,
+    "taskId": _IDENTITY,
+    "attempt": {"type": "integer", "minimum": 1},
+    "targetStateRevision": {"type": "integer", "minimum": 2},
+    "previousAuthorizationId": _IDENTITY,
+    "result": _ARTIFACT_IDENTITY,
+    "registrationStateDigest": {**_DIGEST, "pattern": "^[0-9a-f]{64}$"},
+    "changeSetDigest": {**_DIGEST, "pattern": "^[0-9a-f]{64}$"},
+    "evidenceDigest": {**_DIGEST, "pattern": "^[0-9a-f]{64}$"},
+}
+WORKFLOW_AUTHORIZATION_SCHEMAS[WORKFLOW_RETAINED_RESULT_AUTHORIZATION] = {
+    **open_object_schema(
+        WORKFLOW_RETAINED_RESULT_AUTHORIZATION,
+        required=list(_REGISTRATION_PROPERTIES),
+        properties=_REGISTRATION_PROPERTIES,
     ),
     "additionalProperties": False,
 }
@@ -169,12 +194,7 @@ def _validate_renewal_shape(receipt: dict[str, Any]) -> None:
 
 
 def _require_renewable_phase(state: dict[str, Any]) -> None:
-    if state.get("schemaVersion") not in {
-        "agent-workflow-state.v4",
-        "agent-workflow-state.v5",
-        "agent-workflow-state.v6",
-        "agent-workflow-state.v7",
-    }:
+    if state.get("schemaVersion") not in RECEIPTED_AUTHORIZATION_STATES:
         raise _renewal_error("Renewal requires supported v4/v5/v6/v7 state")
     if state.get("startMode") == "plan-only":
         raise LifecycleError("plan-only-not-executable", "Plan-only workflows cannot renew execution authority")
@@ -193,15 +213,16 @@ def _require_renewable_phase(state: dict[str, Any]) -> None:
         raise LifecycleError("invalid-phase", "Renewal requires RUNNING/VERIFYING or FINAL_AUDIT")
 
 
-def _require_renewable_state(state: dict[str, Any]) -> dict[str, Any]:
-    _require_renewable_phase(state)
+def require_consumed_execution_grant(
+    state: dict[str, Any], *, failure_code: str = "invalid-authorization-renewal"
+) -> dict[str, Any]:
     grant = state.get("authorization")
     if not isinstance(grant, dict) or grant.get("granted") is not True or grant.get("required") is not False:
-        raise _renewal_error("Renewal requires an explicitly consumed grant")
+        raise LifecycleError(failure_code, "An explicitly consumed execution grant is required")
     if grant.get("revoked") or grant.get("revokedAt") is not None:
-        raise _renewal_error("A revoked grant cannot be renewed")
+        raise LifecycleError(failure_code, "The consumed execution grant is revoked")
     if not isinstance(grant.get("expiresAt"), str) or not isinstance(grant.get("authorizationReceipt"), dict):
-        raise _renewal_error("Legacy unreceipted or unbounded grants cannot be renewed")
+        raise LifecycleError(failure_code, "The consumed execution grant must have a receipt and expiry")
     return grant
 
 
@@ -251,7 +272,8 @@ def validate_workflow_authorization_renewal_receipt(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Validate a fresh exact user grant without changing scope, clocks or budgets."""
-    grant = _require_renewable_state(state)
+    _require_renewable_phase(state)
+    grant = require_consumed_execution_grant(state)
     _validate_renewal_shape(receipt)
     _validate_historical_grant(previous_receipt, state, grant)
     for name, value in authorization_renewal_bindings(state).items():
@@ -268,6 +290,93 @@ def validate_workflow_authorization_renewal_receipt(
     if expires <= max(issued, current, old_expiry):
         raise LifecycleError("authorization-expired", "Renewal must advance expiry beyond the current time")
     return {"authorizedBy": receipt["authorizedBy"], "expiresAt": receipt["expiresAt"]}
+
+
+def require_open_retained_result_deadlines(state: dict[str, Any], task: dict[str, Any], *, now: datetime) -> None:
+    for scope, subject in (("run", state), ("attempt", task)):
+        start, deadline = subject.get(scope + "StartedAt"), subject.get(scope + "DeadlineAt")
+        try:
+            if not isinstance(start, str) or not isinstance(deadline, str):
+                raise ValueError
+            starts_at = _parse_timestamp(start, scope + "StartedAt")
+            ends_at = _parse_timestamp(deadline, scope + "DeadlineAt")
+            if starts_at > now or starts_at >= ends_at:
+                raise ValueError
+        except (ValueError, LifecycleError):
+            raise LifecycleError(
+                "retained-result-deadline-unavailable", f"Registration requires coherent original {scope} clocks"
+            ) from None
+        if now >= ends_at:
+            raise LifecycleError(
+                "retained-result-deadline-expired",
+                f"Registration requires the original {scope} deadline to remain open",
+            )
+
+
+def _validate_bound_receipt_shape(receipt: dict[str, Any], properties: dict[str, Any], *, failure_code: str) -> None:
+    if set(receipt) != set(properties):
+        raise LifecycleError(failure_code, "Receipt requires exactly its declared fields")
+    for name, spec in properties.items():
+        value = receipt[name]
+        if spec is _ARTIFACT_IDENTITY:
+            try:
+                _validate_previous_identity(value)
+            except LifecycleError as exc:
+                raise LifecycleError(failure_code, f"Receipt {name} identity is invalid") from exc
+        elif not _valid_receipt_field(value, spec, digest=name.endswith("Digest")):
+            raise LifecycleError(failure_code, f"Receipt {name} is invalid")
+    if canonical_digest({k: v for k, v in receipt.items() if k != "receiptDigest"}) != receipt["receiptDigest"]:
+        raise LifecycleError("authorization-receipt-digest-mismatch", "Authorization receipt digest mismatch")
+
+
+def _valid_receipt_field(value: Any, spec: dict[str, Any], *, digest: bool = False) -> bool:
+    if "const" in spec:
+        return value == spec["const"]
+    if spec["type"] == "integer":
+        return type(value) is int and value >= spec["minimum"] and ("maximum" not in spec or value <= spec["maximum"])
+    if not isinstance(value, str) or not spec["minLength"] <= len(value) <= spec["maxLength"]:
+        return False
+    pattern = r"[0-9a-f]{64}" if digest else spec.get("pattern")
+    return pattern is None or re.fullmatch(pattern, value) is not None
+
+
+def validate_retained_result_authorization(
+    receipt: dict[str, Any],
+    *,
+    state: dict[str, Any],
+    previous_receipt: dict[str, Any],
+    bindings: dict[str, Any],
+    used_authorization_ids: set[str],
+) -> dict[str, Any]:
+    failure_code = "invalid-retained-result-authorization"
+    grant = require_consumed_execution_grant(state, failure_code=failure_code)
+    _validate_bound_receipt_shape(receipt, _REGISTRATION_PROPERTIES, failure_code=failure_code)
+    _validate_historical_grant(previous_receipt, state, grant)
+    if receipt["authorizationId"] in used_authorization_ids | {previous_receipt["authorizationId"]}:
+        raise LifecycleError("authorization-receipt-replayed", "Authorization identity was already consumed")
+    expected = {
+        **authorization_renewal_bindings(state),
+        **bindings,
+        "previousAuthorizationId": previous_receipt["authorizationId"],
+        "registrationStateDigest": canonical_digest(state),
+        "targetStateRevision": state["stateRevision"] + 1,
+    }
+    for name, value in expected.items():
+        if receipt[name] != value:
+            raise LifecycleError("authorization-lineage-mismatch", f"Retained result authorization {name} mismatch")
+    return expected
+
+
+def require_retained_result_authorization_window(receipt: dict[str, Any], *, now: datetime) -> None:
+    old_expiry = _parse_timestamp(receipt["previousExpiresAt"], "previousExpiresAt")
+    issued = _parse_timestamp(receipt["issuedAt"], "issuedAt")
+    expires = _parse_timestamp(receipt["expiresAt"], "expiresAt")
+    if now < old_expiry:
+        raise LifecycleError("retained-result-authorization-not-expired", "The execution grant is still current")
+    if issued > now:
+        raise LifecycleError("invalid-retained-result-authorization", "Registration issuance cannot be in the future")
+    if expires <= max(issued, now):
+        raise LifecycleError("authorization-expired", "Retained result authorization has expired")
 
 
 def validate_workflow_authorization_receipt(
@@ -328,6 +437,7 @@ __all__ = [
     "WORKFLOW_AUTHORIZATION_RECEIPT",
     "WORKFLOW_AUTHORIZATION_RENEWAL_RECEIPT",
     "WORKFLOW_AUTHORIZATION_SCHEMAS",
+    "WORKFLOW_RETAINED_RESULT_AUTHORIZATION",
     "authorization_renewal_bindings",
     "validate_workflow_authorization_receipt",
     "validate_workflow_authorization_renewal_receipt",

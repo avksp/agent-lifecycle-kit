@@ -11,10 +11,8 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Any, NoReturn
 
+from agent_lifecycle.contracts.closing_resource_schemas import ORDINARY_OPERATOR_CLAIM, PROTECTED_OPERATOR_CLAIM
 from agent_lifecycle.contracts.errors import LifecycleError
-
-ORDINARY_OPERATOR_CLAIM = "ORDINARY_LIMITED"
-PROTECTED_OPERATOR_CLAIM = "PROTECTED_ADOPTION_OR_CLOSING"
 
 
 def operator_claim_refusal(requested_claim: str | None) -> dict[str, str] | None:

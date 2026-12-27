@@ -26,6 +26,18 @@ MAX_TOTAL_BYTES = 512 * 1024 * 1024
 MAX_GIT_OBJECT_BYTES = MAX_FILE_BYTES
 
 
+def task_changed_paths(root: Path, *, baseline: str) -> list[str]:
+    """Bound the shared Git inventory before matching task ownership."""
+    all_changed = changed_files(root, base=baseline)
+    if len(all_changed) > MAX_CHANGED_FILES:
+        raise LifecycleError(
+            "task-snapshot-file-limit",
+            "changed file count exceeds the task snapshot limit",
+            {"count": len(all_changed), "maxFiles": MAX_CHANGED_FILES},
+        )
+    return all_changed
+
+
 def capture_task_change_set(
     repository_root: Path,
     *,
@@ -37,13 +49,7 @@ def capture_task_change_set(
     root = repository_root.resolve()
     baseline_sha = resolve_revision(root, baseline, label="task result baseline")
     authority = [normalize_authority_path(path, label="task write path") for path in write_paths]
-    all_changed = changed_files(root, base=baseline_sha)
-    if len(all_changed) > MAX_CHANGED_FILES:
-        raise LifecycleError(
-            "task-snapshot-file-limit",
-            "changed file count exceeds the task snapshot limit",
-            {"count": len(all_changed), "maxFiles": MAX_CHANGED_FILES},
-        )
+    all_changed = task_changed_paths(root, baseline=baseline_sha)
     all_changed = observed_authority_paths(all_changed, operation_root=root)
     scoped = [
         path

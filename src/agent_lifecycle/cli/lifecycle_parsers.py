@@ -4,16 +4,7 @@ from __future__ import annotations
 
 import argparse
 
-from agent_lifecycle.adapter_sessions import START_MODES
-from agent_lifecycle.cli.progress_hooks import add_progress_hook_args
-from agent_lifecycle.cli.project import add_project_parser
-from agent_lifecycle.cli.workflow_task_parsers import add_strategy_adoption_args, add_workflow_task_parsers
-from agent_lifecycle.contracts.review_mesh_schemas import REVIEW_MESH_MODE_IDS
 from agent_lifecycle.resources import builtin_profile_path
-from agent_lifecycle.review_mesh.operator_templates import REVIEW_MESH_OPERATOR_TEMPLATE_IDS
-from agent_lifecycle.workflow.closing_window import ORDINARY_OPERATOR_CLAIM, PROTECTED_OPERATOR_CLAIM
-
-_add_project_parser = add_project_parser
 
 _BASELINE_PROFILE = builtin_profile_path("lifecycle-baselines.v1.json")
 _MODEL_ROUTING_PROFILE = builtin_profile_path("model-routing-profile.v1.json")
@@ -22,6 +13,8 @@ _SMALL_CONTEXT_PROFILE = builtin_profile_path("small-context-profile.v1.json")
 
 
 def _add_operator_claim_argument(parser: argparse.ArgumentParser) -> None:
+    from agent_lifecycle.contracts.closing_resource_schemas import ORDINARY_OPERATOR_CLAIM, PROTECTED_OPERATOR_CLAIM
+
     parser.add_argument(
         "--requested-claim",
         choices=[ORDINARY_OPERATOR_CLAIM, PROTECTED_OPERATOR_CLAIM],
@@ -30,6 +23,8 @@ def _add_operator_claim_argument(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_start_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from agent_lifecycle.adapter_sessions import START_MODES
+
     start = subparsers.add_parser("start", help="start or resume an ALK lifecycle action")
     start.add_argument("--adapter")
     start.add_argument(
@@ -112,6 +107,9 @@ def _add_schema_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentP
 
 
 def _add_review_mesh_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from agent_lifecycle.contracts.review_mesh_schemas import REVIEW_MESH_MODE_IDS
+    from agent_lifecycle.review_mesh.operator_templates import REVIEW_MESH_OPERATOR_TEMPLATE_IDS
+
     review_mesh = subparsers.add_parser("review-mesh", help="optional Review Mesh commands")
     review_mesh_sub = review_mesh.add_subparsers(dest="review_mesh_command", required=True)
     template_list = review_mesh_sub.add_parser("template-list")
@@ -199,6 +197,8 @@ def _add_review_mesh_parser(subparsers: argparse._SubParsersAction[argparse.Argu
 def _add_workflow_continue_parser(
     workflow_sub: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
+    from agent_lifecycle.cli.workflow_task_parsers import add_strategy_adoption_args
+
     workflow_continue = workflow_sub.add_parser(
         "continue",
         help="project or explicitly apply existing authoritative workflow transitions",
@@ -249,6 +249,8 @@ def _add_workflow_continue_parser(
 def _add_workflow_state_parsers(
     workflow_sub: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
+    from agent_lifecycle.cli.progress_hooks import add_progress_hook_args
+
     maintenance = workflow_sub.add_parser("maintenance", help="collect eligible closed-run raw details")
     maintenance.add_argument("--authority", required=True)
     maintenance.add_argument("--authority-sha", required=True)
@@ -368,11 +370,27 @@ def _add_workflow_control_parsers(
     workflow_resolve.add_argument("--operation-id", required=True)
     workflow_resolve.add_argument("--expected-revision", required=True, type=int)
     workflow_resolve.add_argument("--reason", required=True)
+    workflow_cancel = workflow_sub.add_parser(
+        "cancel",
+        help="Record a terminal workflow stop and preserve attempt history",
+        epilog=(
+            "For required operator policies, request a cancel signature for a JSON subject with "
+            "schemaVersion agent-workflow-cancellation.v1, stateDigest from workflow status, "
+            "and the exact reason. Use the same operation ID when requesting and applying the signature."
+        ),
+    )
+    workflow_cancel.add_argument("--state", required=True)
+    workflow_cancel.add_argument("--operation-id", required=True)
+    workflow_cancel.add_argument("--expected-revision", required=True, type=int)
+    workflow_cancel.add_argument("--reason", required=True)
+    workflow_cancel.add_argument("--operator-signature", help="Detached signature path relative to the package root")
 
 
 def _add_workflow_review_parsers(
     workflow_sub: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
+    from agent_lifecycle.cli.progress_hooks import add_progress_hook_args
+
     workflow_accept = workflow_sub.add_parser("task-accept")
     workflow_accept.add_argument("--state", required=True)
     workflow_accept.add_argument("--task", required=True)
@@ -439,9 +457,17 @@ def _add_workflow_review_parsers(
 
 
 def _add_workflow_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from agent_lifecycle.cli.workflow_task_parsers import add_workflow_task_parsers
+
     workflow = subparsers.add_parser("workflow", help="workflow commands")
     workflow_sub = workflow.add_subparsers(dest="workflow_command", required=True)
     _add_workflow_state_parsers(workflow_sub)
     _add_workflow_control_parsers(workflow_sub)
     add_workflow_task_parsers(workflow_sub)
     _add_workflow_review_parsers(workflow_sub)
+
+
+def _add_project_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from agent_lifecycle.cli.project import add_project_parser
+
+    add_project_parser(subparsers)

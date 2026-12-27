@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, TypedDict, TypeGuard
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_json_object
 from agent_lifecycle.contracts.paths import normalize_repo_path
+from agent_lifecycle.contracts.workflow_state_authority import validate_recovery_state
+from agent_lifecycle.contracts.workflow_state_schemas import has_current_workflow_semantics, validate_workflow_state
 from agent_lifecycle.policy.execution_strategy import execution_strategy_summary, validate_execution_strategy
 from agent_lifecycle.workflow.artifacts import package_root
 from agent_lifecycle.workflow.authorization import authorize_execution
@@ -19,10 +21,12 @@ from agent_lifecycle.workflow.implementation_audit_gate import (
 )
 from agent_lifecycle.workflow.model_usage import model_usage_receipt_required
 from agent_lifecycle.workflow.next_action import build_local_next_action, build_managed_next_action
+from agent_lifecycle.workflow.operation_kernel import load_for_update
 from agent_lifecycle.workflow.plan_adoption import start_execution
 from agent_lifecycle.workflow.review_mesh_gate import review_mesh_required
-from agent_lifecycle.workflow.run import run_workflow_step
-from agent_lifecycle.workflow.state import effective_deadline, load_state, state_identity
+from agent_lifecycle.workflow.run import _blocked_next_action, run_workflow_step
+from agent_lifecycle.workflow.run_transitions import REVIEW_INTERRUPTION_CODES, require_resolvable_blocker
+from agent_lifecycle.workflow.state import effective_deadline, load_state, require_current_authorization, state_identity
 from agent_lifecycle.workflow.task_outcomes import apply_task_review_outcome
 from agent_lifecycle.workflow.task_transitions import commit_task_result, start_task
 from agent_lifecycle.workflow.transition_contract import ACTION_TYPES
@@ -109,19 +113,42 @@ def continue_workflow(
         source_revision=source_revision,
         reason=reason,
     )
+    if not apply:
+        try:
+            interruption = _project_review_interruption(
+                state_path, preflight, operation_id, selected_task_id=normalized_inputs.get("taskId")
+            )
+        except (LifecycleError, FileNotFoundError) as exc:
+            if isinstance(exc, FileNotFoundError):
+                exc = LifecycleError("continuation-state-changed", "workflow state disappeared during projection")
+            return _blocked_from_preflight(
+                preflight, operation_id, apply=False, exc=exc, include_preflight_action=False
+            )
+        if interruption is not None:
+            return interruption
     try:
         preflight = _recover_audit_input_preflight(preflight, state_path)
     except LifecycleError as exc:
         return _blocked_from_preflight(preflight, operation_id, apply=apply, exc=exc)
     if preflight["status"] != "PASS":
+        blockers = list(preflight.get("blockers", []))
+        next_action = preflight.get("nextAction")
+        projected = next_action.get("projectedAction") if next_action else None
+        if (
+            not apply
+            and isinstance(projected, dict)
+            and projected.get("type") == "request-human-decision"
+            and _is_native_review_interruption(projected.get("blocker"))
+        ):
+            next_action = _blocked_next_action(blockers)
         return _receipt(
             status="BLOCKED",
             operation_id=operation_id,
             apply=apply,
             state_before=preflight.get("state"),
             plan=preflight.get("plan"),
-            next_action=preflight.get("nextAction"),
-            blockers=list(preflight.get("blockers", [])),
+            next_action=next_action,
+            blockers=blockers,
         )
     try:
         state = _load_preflight_state(state_path, preflight)
@@ -131,18 +158,29 @@ def continue_workflow(
     except LifecycleError as exc:
         return _blocked_from_preflight(preflight, operation_id, apply=apply, exc=exc)
     if not apply:
-        receipt = _projection_receipt(preflight, operation_id, route, action, required)
-        receipt["deadline"] = effective_deadline(state, task=_task(state, route["taskId"]))
-        receipt["nextAction"] = build_local_next_action(
-            preflight["nextAction"],
-            action,
-            state_path=state_path,
-            manifest_path=manifest_path,
-            lock_path=lock_path,
-            reason=reason,
-            required_inputs=required,
-            status=receipt["status"],
-        )
+        deadline = effective_deadline(state, task=_task(state, route["taskId"]))
+        if route["name"] == "task-result" and deadline["authorizationRefusalCode"] == "authorization-expired":
+            receipt = _receipt(
+                status="BLOCKED",
+                operation_id=operation_id,
+                apply=False,
+                state_before=preflight["state"],
+                plan=preflight["plan"],
+                blockers=[{"code": "authorization-expired", "message": "workflow execution authorization has expired"}],
+            )
+        else:
+            receipt = _projection_receipt(preflight, operation_id, route, action, required)
+            receipt["nextAction"] = build_local_next_action(
+                preflight["nextAction"],
+                action,
+                state_path=state_path,
+                manifest_path=manifest_path,
+                lock_path=lock_path,
+                reason=reason,
+                required_inputs=required,
+                status=receipt["status"],
+            )
+        receipt["deadline"] = deadline
         body = {key: value for key, value in receipt.items() if key != "receiptDigest"}
         return {**body, "receiptDigest": canonical_digest(body)}
     return _apply_projected_route(
@@ -240,15 +278,104 @@ def _run_preflight(
     )
 
 
+def _is_native_review_interruption(blocker: Any) -> TypeGuard[dict[str, Any]]:
+    if not isinstance(blocker, dict):
+        return False
+    code = blocker.get("code")
+    return (
+        isinstance(code, str)
+        and code in REVIEW_INTERRUPTION_CODES
+        and blocker.get("scope") == "run"
+        and blocker.get("recoveryRoute") == "resolve-run"
+    )
+
+
+def _project_review_interruption(
+    state_path: Path, preflight: dict[str, Any], operation_id: str, *, selected_task_id: str | None
+) -> dict[str, Any] | None:
+    """Report a native interruption of the pending implementation review."""
+
+    identity = preflight.get("state")
+    if not identity or identity["phase"] != "BLOCKED":
+        return None
+    if preflight["status"] != "PASS" and not _deferred_audit_blockers(preflight):
+        return None
+    state = _load_preflight_state(state_path, preflight)
+    if canonical_digest(state) != identity["sha256"]:
+        raise LifecycleError(
+            "continuation-state-changed", "workflow state changed while continuation was being projected"
+        )
+    blocker = state.get("blocker")
+    if not has_current_workflow_semantics(state) or not _is_native_review_interruption(blocker):
+        return None
+    next_action = build_managed_next_action(state)
+    blockers = next_action["blockers"]
+    subject = blocker.get("reviewSubject")
+    task = _task(state, subject.get("taskId")) if isinstance(subject, dict) else None
+    try:
+        deadline = effective_deadline(state, task=task)
+    except OverflowError:
+        deadline = None
+    eligible = True
+    try:
+        _select_task([task["id"]] if task is not None else [], selected_task_id)
+        current = load_for_update(
+            state_path,
+            operation_id=operation_id,
+            expected_revision=identity["stateRevision"],
+            authorization_required=False,
+        )
+        if canonical_digest(current) != identity["sha256"]:
+            raise LifecycleError(
+                "continuation-state-changed", "workflow state changed while continuation was being projected"
+            )
+        require_current_authorization(current)
+        try:
+            resume_phase = require_resolvable_blocker(state_path, current)
+            resumed_state = {**current, "phase": resume_phase, "blocker": None}
+            validate_workflow_state(resumed_state)
+            validate_recovery_state(resumed_state)
+        except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
+            # Older typed states can load with malformed nested recovery evidence.
+            raise LifecycleError(
+                "review-recovery-subject-invalid", "technical recovery state has malformed review evidence"
+            ) from None
+        if deadline is None:
+            raise LifecycleError(
+                "review-recovery-deadline-unavailable", "technical recovery deadline cannot be represented in UTC"
+            )
+    except LifecycleError as exc:
+        eligible = False
+        blockers = [*blockers, _blocker(exc)]
+        next_action = _blocked_next_action(blockers)
+        if deadline is not None:
+            deadline = effective_deadline(state, task=task)
+    return _receipt(
+        status="BLOCKED",
+        operation_id=operation_id,
+        apply=False,
+        state_before=identity,
+        plan=preflight["plan"],
+        next_action=next_action,
+        blockers=blockers,
+        deadline=deadline,
+        review_recovery_eligible=eligible,
+    )
+
+
+def _deferred_audit_blockers(preflight: dict[str, Any]) -> list[dict[str, Any]]:
+    blockers = preflight.get("blockers")
+    if not isinstance(blockers, list) or not blockers:
+        return []
+    if any(not isinstance(item, dict) or item.get("code") not in _DEFERRED_AUDIT_BLOCKER_CODES for item in blockers):
+        return []
+    return blockers
+
+
 def _recover_audit_input_preflight(preflight: dict[str, Any], state_path: Path) -> dict[str, Any]:
     """Expose an audit-required accept route without weakening its transition gate."""
 
-    if preflight.get("status") == "PASS":
-        return preflight
-    blockers = preflight.get("blockers")
-    if not isinstance(blockers, list) or not blockers:
-        return preflight
-    if any(not isinstance(item, dict) or item.get("code") not in _DEFERRED_AUDIT_BLOCKER_CODES for item in blockers):
+    if preflight.get("status") == "PASS" or not (blockers := _deferred_audit_blockers(preflight)):
         return preflight
     state = _load_preflight_state(state_path, preflight)
     next_action = build_managed_next_action(state)
@@ -746,7 +873,9 @@ def _blocked_from_preflight(
     apply: bool,
     exc: LifecycleError,
     action: dict[str, Any] | None = None,
+    include_preflight_action: bool = True,
 ) -> dict[str, Any]:
+    blockers = [_blocker(exc)]
     return _receipt(
         status="BLOCKED",
         operation_id=operation_id,
@@ -754,8 +883,8 @@ def _blocked_from_preflight(
         state_before=preflight.get("state"),
         plan=preflight.get("plan"),
         action=action,
-        next_action=preflight.get("nextAction"),
-        blockers=[_blocker(exc)],
+        next_action=preflight.get("nextAction") if include_preflight_action else _blocked_next_action(blockers),
+        blockers=blockers,
     )
 
 
@@ -780,6 +909,8 @@ def _receipt(
     applied_event: dict[str, Any] | None = None,
     blockers: list[dict[str, Any]] | None = None,
     state_written: bool = False,
+    deadline: dict[str, Any] | None = None,
+    review_recovery_eligible: bool | None = None,
 ) -> dict[str, Any]:
     body = {
         "schemaVersion": "agent-workflow-continuation-receipt.v1",
@@ -799,6 +930,10 @@ def _receipt(
         "hostLaunchStarted": False,
         "productionPromotionClaimed": False,
     }
+    if deadline is not None:
+        body["deadline"] = deadline
+    if review_recovery_eligible is not None:
+        body["reviewRecoveryEligible"] = review_recovery_eligible
     return {**body, "receiptDigest": canonical_digest(body)}
 
 

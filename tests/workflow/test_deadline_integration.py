@@ -232,20 +232,34 @@ class IncompleteAttemptRecoveryTests(unittest.TestCase):
         attempt = "2030-01-01T08:00:00Z"
         run = "2030-01-02T00:00:00Z"
         earlier_attempt = "2030-01-01T02:00:00Z"
+        after_run = datetime(2030, 1, 2, 1, tzinfo=UTC)
+        later_grant = "2030-01-02T03:00:00Z"
         cases = (
-            ("early-grant", midnight, True, grant, attempt, "authorization", grant, None),
-            ("early-attempt", midnight, True, grant, earlier_attempt, "attempt", earlier_attempt, None),
-            ("exact-expiry", datetime.fromisoformat(grant), True, grant, attempt, "authorization", grant,
-             "authorization-expired"),
-            ("missing-grant", midnight, False, None, attempt, "attempt", attempt, "authorization-required"),
-            ("legacy-grant", midnight, True, None, None, "run", run, None),
+            ("early-grant", midnight, True, grant, attempt, "authorization", grant, None, False),
+            ("early-attempt", midnight, True, grant, earlier_attempt, "attempt", earlier_attempt, None, False),
+            (
+                "exact-expiry",
+                datetime.fromisoformat(grant),
+                True,
+                grant,
+                attempt,
+                "authorization",
+                grant,
+                "authorization-expired",
+                False,
+            ),
+            ("all-expired", after_run, True, grant, attempt, "authorization", grant, "authorization-expired", True),
+            ("technical-expiry", after_run, True, later_grant, attempt, "attempt", attempt, None, True),
+            ("missing-grant", midnight, False, None, attempt, "attempt", attempt, "authorization-required", False),
+            ("legacy-grant", midnight, True, None, None, "run", run, None, False),
         )
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             path, revision, _ = self.prepare(root)
             initial = json.loads(path.read_bytes())
             events = root / initial["eventLog"]
-            for name, now, granted, expiry, attempt_expiry, source, deadline, refusal in cases:
+            events.write_bytes(b'{"operationId":"existing-fixture-operation"}\n')
+            for name, now, granted, expiry, attempt_expiry, source, deadline, refusal, technical_expired in cases:
                 with self.subTest(case=name):
                     state = deepcopy(initial)
                     state["runStartedAt"] = "2030-01-01T00:00:00Z"
@@ -261,7 +275,7 @@ class IncompleteAttemptRecoveryTests(unittest.TestCase):
                         task["attemptDeadlineAt"] = attempt_expiry
                     path.write_text(json.dumps(state))
                     before = path.read_bytes()
-                    journal = events.read_bytes() if events.exists() else None
+                    journal = events.read_bytes()
                     with (
                         patch("agent_lifecycle.workflow.state.datetime", wraps=datetime) as guard_clock,
                         patch("agent_lifecycle.workflow.query.datetime", wraps=datetime) as query_clock,
@@ -283,6 +297,22 @@ class IncompleteAttemptRecoveryTests(unittest.TestCase):
                         self.assertEqual(task_deadline["effectiveDeadlineAt"], deadline)
                         self.assertEqual(task_deadline["effectiveDeadlineSource"], source)
                         self.assertEqual(task_deadline["authorizationRefusalCode"], refusal)
+                        self.assertIs(task_deadline["technicalDeadlineExpired"], technical_expired)
+                        self.assertEqual(continuation["mode"], "PROJECT")
+                        self.assertFalse(continuation["stateWritten"])
+                        body = {key: value for key, value in continuation.items() if key != "receiptDigest"}
+                        self.assertEqual(continuation["receiptDigest"], canonical_digest(body))
+                        if refusal == "authorization-expired":
+                            self.assertEqual(continuation["status"], "BLOCKED")
+                            self.assertEqual([blocker["code"] for blocker in continuation["blockers"]], [refusal])
+                            self.assertIsNone(continuation["action"])
+                            self.assertIsNone(continuation["nextAction"])
+                            self.assertEqual(continuation["requiredInputs"], [])
+                        else:
+                            self.assertEqual(continuation["status"], "WAITING")
+                            self.assertEqual(continuation["blockers"], [])
+                            self.assertEqual(continuation["action"]["route"], "task-result")
+                            self.assertEqual(continuation["nextAction"]["type"], "wait-for-active-tasks")
                         if refusal is None:
                             require_current_authorization(state)
                         else:
@@ -290,7 +320,7 @@ class IncompleteAttemptRecoveryTests(unittest.TestCase):
                                 require_current_authorization(state)
                             self.assertEqual(rejected.exception.code, refusal)
                     after = path.read_bytes()
-                    journal_after = events.read_bytes() if events.exists() else None
+                    journal_after = events.read_bytes()
                     self.assertEqual(after, before)
                     self.assertEqual(journal_after, journal)
                     print("R5406_CASE=" + json.dumps({
@@ -300,11 +330,11 @@ class IncompleteAttemptRecoveryTests(unittest.TestCase):
                         "nativeGuard": refusal or "ALLOW",
                         "before": {
                             "state": hashlib.sha256(before).hexdigest(),
-                            "events": None if journal is None else hashlib.sha256(journal).hexdigest(),
+                            "events": hashlib.sha256(journal).hexdigest(),
                         },
                         "after": {
                             "state": hashlib.sha256(after).hexdigest(),
-                            "events": None if journal_after is None else hashlib.sha256(journal_after).hexdigest(),
+                            "events": hashlib.sha256(journal_after).hexdigest(),
                         },
                     }, sort_keys=True))
 
