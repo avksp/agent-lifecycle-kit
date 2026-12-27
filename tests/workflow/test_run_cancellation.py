@@ -254,7 +254,7 @@ class WorkflowCancellationTests(unittest.TestCase):
     def test_cancel_requires_current_journal_after_initial_revision(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            path = _write_state(root, phase="RUNNING")
+            path = _write_state(root, phase="RUNNING", schema_version=WORKFLOW_STATE_V7)
             start_task(
                 path,
                 task_id="WS-01",
@@ -266,6 +266,7 @@ class WorkflowCancellationTests(unittest.TestCase):
             journal = root / "events.jsonl"
             prior = journal.read_bytes()
             block_run(path, operation_id="pause", expected_revision=2, blocker_code="operator-pause", reason="Wait")
+            signature = _sign_cancel(path, load_state(path), "cancel", "Stop")
             for revision, contents in ((2, prior), (None, b""), (None, None)):
                 with self.subTest(event_revision=revision, missing=contents is None):
                     if contents is None:
@@ -274,7 +275,13 @@ class WorkflowCancellationTests(unittest.TestCase):
                         journal.write_bytes(contents)
                     before = inventory(root)
                     with self.assertRaises(LifecycleError) as refused:
-                        cancel_run(path, operation_id="cancel", expected_revision=3, reason="Stop")
+                        cancel_run(
+                            path,
+                            operation_id="cancel",
+                            expected_revision=3,
+                            reason="Stop",
+                            signature_path=signature,
+                        )
                     self.assertEqual(refused.exception.code, "workflow-split-brain")
                     self.assertEqual(refused.exception.details, {"stateRevision": 3, "eventRevision": revision})
                     self.assertEqual(inventory(root), before)
