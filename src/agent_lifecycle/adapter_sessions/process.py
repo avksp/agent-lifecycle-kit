@@ -33,6 +33,7 @@ from agent_lifecycle.adapter_sessions.process_groups import (
 )
 from agent_lifecycle.adapter_sessions.process_telemetry import ProcessTelemetry
 from agent_lifecycle.contracts import canonical_digest
+from agent_lifecycle.contracts.errors import LifecycleError
 
 _Failure = TypeVar("_Failure", bound=BaseException)
 
@@ -102,10 +103,14 @@ class _ObserverLease:
 
 
 def _observe_process_before_deadline(
-    callback: Callable[[dict[str, Any]], None], event: dict[str, Any], deadline: float, observer_lease
+    callback: Callable[[dict[str, Any]], None],
+    event: dict[str, Any],
+    deadline: float,
+    observer_lease: _ObserverLease | None,
 ) -> tuple[bool, BaseException | None]:
     """Bound an observation without letting it hold child cleanup."""
-    assert observer_lease is not None
+    if observer_lease is None:
+        return False, LifecycleError("adapter-process-observer-lease-missing", "Process observer has no lease")
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return (True, None)
@@ -194,6 +199,7 @@ def _finish_started_process(
     readers,
     retry,
     start_observation,
+    strict_utf8,
     telemetry,
     timeout_seconds,
 ):
@@ -229,6 +235,7 @@ def _finish_started_process(
         process,
         capture=capture,
         telemetry_values=telemetry_values,
+        strict_utf8=strict_utf8,
         cleanup=cleanup,
         timed_out=timed_out,
         cancelled=cancelled,
@@ -274,6 +281,7 @@ class _OwnedProcessInputs:
     output_limit: int
     retry: dict[str, Any] | None
     started_ns: int
+    strict_utf8: bool
     timeout_seconds: float
 
 
@@ -322,6 +330,7 @@ def _owned_observed_failure(
         start_observation,
         input_observation,
         state.readers,
+        strict_utf8=inputs.strict_utf8,
         timed_out=timed_out,
     )
 
@@ -549,6 +558,7 @@ def _write_and_finish_owned_process(inputs: _OwnedProcessInputs, state: _OwnedPr
         readers=readers,
         retry=retry,
         start_observation=start_observation,
+        strict_utf8=inputs.strict_utf8,
         telemetry=telemetry,
         timeout_seconds=timeout_seconds,
     )
@@ -609,6 +619,7 @@ def _run_process_owned(
     output_limit,
     retry,
     started_ns,
+    strict_utf8,
     timeout_seconds,
 ):
     inputs = _OwnedProcessInputs(
@@ -631,6 +642,7 @@ def _run_process_owned(
         output_limit=output_limit,
         retry=retry,
         started_ns=started_ns,
+        strict_utf8=strict_utf8,
         timeout_seconds=timeout_seconds,
     )
     state = _OwnedProcessState()
@@ -679,6 +691,7 @@ def run_process(
     stdin_text: str | None = None,
     max_input_bytes: int | None = None,
     max_output_bytes: int | None = None,
+    strict_utf8: bool = False,
     operation_id: str | None = None,
     attempt_id: str | None = None,
     adapter_id: str | None = None,
@@ -792,6 +805,7 @@ def run_process(
         output_limit=output_limit,
         retry=retry,
         started_ns=started_ns,
+        strict_utf8=strict_utf8,
         timeout_seconds=timeout_seconds,
     )
 
@@ -1102,6 +1116,7 @@ def _observed_failure(
     input_observation: dict[str, Any] | None,
     readers: list[threading.Thread] | None = None,
     *,
+    strict_utf8: bool = False,
     timed_out: bool = False,
 ) -> dict[str, Any]:
     if readers is None:
@@ -1119,6 +1134,7 @@ def _observed_failure(
         process,
         capture=capture,
         telemetry_values=telemetry.finish(),
+        strict_utf8=strict_utf8,
         cleanup=cleanup,
         timed_out=timed_out or (input_observation or {}).get("errorType") == "timeout",
         cancelled=(input_observation or {}).get("errorType") == "cancelled",
