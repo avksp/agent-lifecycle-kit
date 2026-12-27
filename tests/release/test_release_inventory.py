@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -23,6 +24,10 @@ class ReleaseInventoryTests(unittest.TestCase):
             inventory_payload = json.loads(inventory.read_text(encoding="utf-8"))
             payload = json.loads(verification.read_text(encoding="utf-8"))
             paths = {item["path"] for item in inventory_payload["files"]}
+            pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+            data_files = pyproject["tool"]["setuptools"]["data-files"]
+            declared_data_sources = {source for sources in data_files.values() for source in sources}
+            self.assertEqual(set(), declared_data_sources - paths)
             self.assertEqual(
                 {
                     "tools/ci/build-requirements.txt",
@@ -81,6 +86,14 @@ class ReleaseInventoryTests(unittest.TestCase):
             self.assertIn("tests/quality/test_failure_classification.py", paths)
             self.assertEqual(payload["status"], "PASS")
             self.assertFalse(payload["productionPromotionClaimed"])
+
+    def test_release_payload_omits_unrelated_benchmarks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sibling = root / "benchmarks/local-results.json"
+            sibling.parent.mkdir()
+            sibling.write_text("{}", encoding="utf-8")
+            self.assertNotIn(sibling.relative_to(root), iter_payload_files(root))
 
     def test_release_payload_excludes_build_egg_info(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

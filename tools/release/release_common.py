@@ -32,6 +32,7 @@ PAYLOAD_ROOTS = (
     ".codex-plugin",
     ".cursor-plugin",
     "adapters",
+    "benchmarks/reference-tasks",
     "conformance",
     "evals",
     "fixtures",
