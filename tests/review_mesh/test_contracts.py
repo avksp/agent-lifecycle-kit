@@ -43,6 +43,37 @@ def session_review_inputs(max_invocations: int = 2) -> tuple[dict, dict, dict]:
 
 
 class ReviewerSessionBudgetTests(unittest.TestCase):
+    def test_partial_session_does_not_discard_an_earlier_measurement(self) -> None:
+        profile, assignment, context = session_review_inputs()
+        first = context["receipt"]
+        context["previous"] = first
+
+        def build(budget):
+            return build_review_mesh_result(
+                profile=profile, assignment=assignment, status="PASS", budget_usage=budget, session_usage_context=context
+            )
+
+        for sequence, tokens in ((2, None), (3, 149), (3, 151)):
+            usage = dict(first["usage"], inputTokens=tokens, totalTokens=None, nonCachedInputTokens=None)
+            body = {k: v for k, v in first.items() if k != "receiptDigest"}
+            body.update(usage=usage, sequence=sequence)
+            receipt = {**body, "receiptDigest": canonical_digest(body)}
+            context["receipt"] = receipt
+            context["qualification"]["receiptDigest"] = receipt["receiptDigest"]
+            budget = {key: usage[key] for key in ("invocations", "inputTokens", "outputTokens", "wallSeconds")}
+
+            if tokens == 149:
+                with self.assertRaises(LifecycleError):
+                    build(budget)
+                continue
+            result = build(budget)
+            check = validate_review_mesh_result(result, profile=profile, assignment=assignment, session_usage_context=context)
+            self.assertEqual(check["status"], "PASS", check)
+            self.assertEqual(result["sessionUsage"], receipt)
+            if sequence == 2:
+                self.assertTrue(check["warnings"])
+                context["previous"] = [first, receipt]
+
     def test_subscription_session_warns_and_keeps_review_bound_to_observed_usage(self) -> None:
         profile, assignment, context = session_review_inputs()
         receipt = context["receipt"]

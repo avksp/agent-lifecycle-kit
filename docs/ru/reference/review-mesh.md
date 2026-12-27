@@ -328,6 +328,12 @@ review-mesh quorum --profile profile.json --synthesis synthesis.json --min-revie
 квитанций. Измеренный ноль остаётся нулём. Недоступность телеметрии
 не даёт разрешения на новые вызовы.
 
+При пропусках измерений передавайте в `sessionUsageContext.previous` историю
+проверенных квитанций по порядку, включая последнее измерение каждого счётчика.
+При непрерывном учёте достаточно одной предыдущей квитанции. Валидатор возвращает
+известные минимумы в `knownUsageFloor` отдельно от текущих измерений.
+Снижение измеренного значения по-прежнему отклоняется.
+
 Raw import остаётся неквалифицированным кандидатом. Отдельная закрытая обёртка `agent-review-remedy-participation.v1` связывает `assignmentDigest`, `rawOutputDigest`, существующие `participation`, `independentEvidence`, `sessionUsageContext` и `qualificationDigest`. Существующие валидаторы требуют реальную успешную terminal job, review verdict, независимого producer и привязанную к сессии квитанцию провайдера. Одних ID, самодекларации или хеш-обёртки недостаточно. Квалифицированный результат сохраняет исходный кандидат. Fixtures имеют границу UNIT_ONLY и не доказывают живые вызовы.
 
 Индекс `agent-review-remedy-evidence.v1` содержит `artifacts` с уникальными отсортированными `{kind,path,sha256,digest}` и `bundleDigest`. Разрешены assignment, result, decision, participation, disposition, recheck, delta, dependency, validation-selection, finding-binding, finding-evidence, manifest, lock, state. Пути относительны корню репозитория; symlink, stale bytes, неверный kind, дубликаты, превышение лимитов и подмена digest отклоняются. Индекс не включает себя и окружающие synthesis/quorum. Пределы: 256 находок/решений, 32 результата/роли, 3 предложения, 512 ссылок, 8 MiB на артефакт и 64 MiB суммарно; меньшие действующие лимиты сохраняются. Усечения нет.

@@ -174,10 +174,39 @@ class CumulativeSessionUsageTests(unittest.TestCase):
         for candidate in (receipt, {"usage": {"reportedTokens": 0}}):
             self.assertEqual(validate_cumulative_session_usage(candidate, binding=binding)["status"], "FAIL")
 
-    def test_reset_decrease_wrong_session_and_unavailable_fields_refuse(self) -> None:
+    def test_missing_cumulative_measurement_warns_without_resetting_known_floor(self) -> None:
+        first, binding, proof = session_fixture()
+
+        def sample(seq, usage, previous, limits=None):
+            body = {k: v for k, v in first.items() if k != "receiptDigest"}
+            body.update(sequence=seq, usage=usage)
+            receipt = {**body, "receiptDigest": canonical_digest(body)}
+            check = validate_cumulative_session_usage(
+                receipt, binding=binding, qualification=dict(proof, receiptDigest=receipt["receiptDigest"]),
+                previous=previous, limits=limits,
+            )
+            return receipt, check
+
+        for usage in ({}, {"inputTokens": None}, {"outputTokens": None}):
+            gap, result = sample(2, usage, first)
+            self.assertEqual(result["status"], "PASS", result)
+            self.assertFalse(result["authorityClaimed"])
+            self.assertEqual(result["knownUsageFloor"], first["usage"])
+            self.assertIsNone(result["usage"]["outputTokens"])
+            self.assertEqual(result["warnings"][0]["code"], "session-usage-unavailable")
+            self.assertEqual(gap["usage"], usage)
+            for value, status in ((149, "FAIL"), (150, "PASS"), (151, "PASS")):
+                _, restored = sample(3, {"inputTokens": value}, [first, gap])
+                self.assertEqual(restored["status"], status, restored)
+            _, capped = sample(3, {}, [first, gap], {"totalTokens": 174})
+            self.assertEqual(capped["status"], "FAIL")
+            _, stale = sample(2, {}, [first, gap])
+            self.assertEqual(stale["status"], "FAIL")
+
+    def test_reset_decrease_wrong_session_and_invalid_fields_refuse(self) -> None:
         from copy import deepcopy
 
-        for change in ("reset", "decrease", "wrong-session", "cache", "missing", "bool"):
+        for change in ("reset", "decrease", "wrong-session", "cache", "bool"):
             receipt, binding, proof = session_fixture()
             previous = deepcopy(receipt)
             receipt["sequence"] = 2
@@ -189,8 +218,6 @@ class CumulativeSessionUsageTests(unittest.TestCase):
                 receipt["sessionDigest"] = "f" * 64
             elif change == "cache":
                 receipt["usage"]["cachedInputTokens"] = 151
-            elif change == "missing":
-                receipt["usage"]["outputTokens"] = None
             else:
                 receipt["usage"]["invocations"] = True
             receipt["receiptDigest"] = canonical_digest({k: v for k, v in receipt.items() if k != "receiptDigest"})
