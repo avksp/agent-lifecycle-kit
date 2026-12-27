@@ -36,6 +36,30 @@ class WorkflowRunTests(unittest.TestCase):
             self.assertEqual(receipt["nextAction"]["type"], "blocked")
             self.assertFalse(receipt["stateWritten"])
 
+    def test_invalid_policy_has_no_suggested_action(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest_path, state_path = _write_bundle(root, phase="RUNNING", task_status="READY")
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["schemaVersion"] = "agent-plan-manifest.v1"
+            manifest["orchestration"] = {"remediationMode": "ask", "maxTaskAttempts": 1}
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            receipt = run_workflow_step(
+                state_path=state_path,
+                manifest_path=manifest_path,
+                operation_id="managed-invalid-op",
+                expected_revision=1,
+                source_revision="source",
+            )
+
+            self.assertEqual(receipt["status"], "FAIL")
+            summary = receipt["plan"]["remediationPolicy"]
+            self.assertEqual(summary["status"], "INVALID")
+            self.assertNotIn("onRework", summary)
+            self.assertEqual(receipt["nextAction"]["type"], "blocked")
+            self.assertFalse(receipt["stateWritten"])
+
     def test_legacy_off_runner_guards_state_root_before_action(self) -> None:
         for policy in ("alias", "unknown", "distinct"):
             with self.subTest(policy=policy), tempfile.TemporaryDirectory() as tmp:
@@ -85,6 +109,7 @@ class WorkflowRunTests(unittest.TestCase):
 
             self.assertEqual(receipt["schemaVersion"], "agent-workflow-run-receipt.v1")
             self.assertEqual(receipt["status"], "PASS")
+            self.assertEqual(receipt["plan"]["remediationPolicy"]["remediationModeSource"], "default")
             self.assertEqual(receipt["nextAction"]["type"], "launch-tasks")
             self.assertEqual(receipt["nextAction"]["taskIds"], ["WS-01"])
             self.assertTrue(receipt["nextAction"]["hostActionRequired"])

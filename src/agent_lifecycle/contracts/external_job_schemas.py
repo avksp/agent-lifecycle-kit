@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import MappingProxyType
 from typing import Any
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest
@@ -58,11 +59,16 @@ _LIMITS = {
         key: {"type": "integer", "minimum": low, "maximum": high} for key, (low, high) in _LIMIT_RANGES.items()
     },
 }
-_USAGE_FIELDS = ("wallMilliseconds", "outputBytes", "artifactBytes", "costMicros", "reportedTokens")
+EXTERNAL_USAGE_DEFAULTS: MappingProxyType[str, int | None] = MappingProxyType(
+    {"wallMilliseconds": 0, "outputBytes": 0, "artifactBytes": 0, "costMicros": None, "reportedTokens": None}
+)
 _USAGE = {
     "type": "object",
-    "required": list(_USAGE_FIELDS),
-    "properties": {key: {"type": "integer", "minimum": 0} for key in _USAGE_FIELDS},
+    "required": list(EXTERNAL_USAGE_DEFAULTS),
+    "properties": {
+        key: {"type": ["integer", "null"] if EXTERNAL_USAGE_DEFAULTS[key] is None else "integer", "minimum": 0}
+        for key in EXTERNAL_USAGE_DEFAULTS
+    },
 }
 _CHILD_REF = {
     "type": "object",
@@ -419,7 +425,7 @@ def build_external_job_status(
     state: str,
     sequence: int,
     observed_at: str,
-    usage: dict[str, int] | None = None,
+    usage: dict[str, int | None] | None = None,
     started_at: str | None = None,
     ended_at: str | None = None,
     children: list[dict[str, Any]] | None = None,
@@ -440,7 +446,7 @@ def build_external_job_status(
         "startedAt": _optional_text(started_at, "startedAt"),
         "endedAt": _optional_text(ended_at, "endedAt"),
         "children": _children(children or []),
-        "usage": _usage(usage or {}, fill_defaults=True),
+        "usage": _usage({} if usage is None else usage, fill_defaults=True),
         "cancelRequested": _boolean(cancel_requested, "cancelRequested"),
         "processCleanupStatus": _enum(process_cleanup_status, CLEANUP_STATUSES, "processCleanupStatus"),
         "postTerminalWriteDetected": _boolean(post_terminal_write_detected, "postTerminalWriteDetected"),
@@ -670,14 +676,17 @@ def _limits(value: dict[str, int]) -> dict[str, int]:
     return {key: _bounded_int(value[key], low, high, key) for key, (low, high) in _LIMIT_RANGES.items()}
 
 
-def _usage(value: Any, *, fill_defaults: bool = False) -> dict[str, int]:
-    defaults = dict.fromkeys(_USAGE_FIELDS, 0)
+def _usage(value: Any, *, fill_defaults: bool = False) -> dict[str, int | None]:
+    defaults = EXTERNAL_USAGE_DEFAULTS
     if not isinstance(value, dict) or not set(value).issubset(defaults):
         raise LifecycleError("external-job-usage-invalid", "usage fields are invalid")
     if not fill_defaults and set(value) != set(defaults):
         raise LifecycleError("external-job-usage-invalid", "all usage fields are required")
     merged = {**defaults, **value}
-    return {key: _bounded_int(item, 0, 10**15, key) for key, item in merged.items()}
+    return {
+        key: None if item is None and EXTERNAL_USAGE_DEFAULTS[key] is None else _bounded_int(item, 0, 10**15, key)
+        for key, item in merged.items()
+    }
 
 
 def _children(value: list[dict[str, Any]]) -> list[dict[str, Any]]:

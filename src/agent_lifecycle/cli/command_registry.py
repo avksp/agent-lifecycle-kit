@@ -13,7 +13,7 @@ COMMAND_DISPATCH = {
     "diagnostics": ("agent_lifecycle.cli.dispatch_adapters", "dispatch_adapters", False),
     "adapter": ("agent_lifecycle.cli.dispatch_adapters", "dispatch_adapters", False),
     "research": ("agent_lifecycle.cli.dispatch_research", "dispatch_research", False),
-    "version": ("agent_lifecycle.cli.dispatch_contracts", "dispatch_contracts", False),
+    "version": ("agent_lifecycle.cli.dispatch", "dispatch_version", False),
     "schema": ("agent_lifecycle.cli.dispatch_contracts", "dispatch_contracts", False),
     "contract": ("agent_lifecycle.cli.dispatch_contracts", "dispatch_contracts", False),
     "evidence": ("agent_lifecycle.cli.dispatch_contracts", "dispatch_contracts", False),

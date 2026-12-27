@@ -18,6 +18,7 @@ from agent_lifecycle.host_protocol.lifecycle_gate import (
     lifecycle_control_selection,
 )
 from agent_lifecycle.planning.completeness import require_plan_completeness_pass, validate_plan_completeness
+from agent_lifecycle.planning.manifest_contract import remediation_policy_summary
 from agent_lifecycle.planning.validation import validate_plan_manifest
 from agent_lifecycle.workflow.artifacts import package_root
 from agent_lifecycle.workflow.implementation_audit_gate import implementation_audit_blockers
@@ -311,6 +312,7 @@ def _plan_summary(manifest: dict[str, Any] | None, manifest_path: Path) -> dict[
     package = manifest.get("package", {}) if isinstance(manifest.get("package"), dict) else {}
     return {
         "path": manifest_path.as_posix(),
+        "remediationPolicy": remediation_policy_summary(manifest),
         "packageId": package.get("id"),
         "planRevision": manifest.get("planRevision"),
         "planDigest": canonical_digest(manifest),

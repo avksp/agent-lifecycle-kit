@@ -1,0 +1,225 @@
+"""A recorded negative review must pause work without authorizing another attempt."""
+
+import contextlib
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from agent_lifecycle.compiler.task_packets import compile_task_packets
+from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest
+from agent_lifecycle.freeze import build_plan_lock_v2
+from agent_lifecycle.workflow import adopt_plan
+from agent_lifecycle.workflow.adoption_paths import registered_outputs
+from agent_lifecycle.workflow.state import load_state
+from agent_lifecycle.workflow.task_transitions import _require_no_active_sibling, _rework_disposition
+from tests.cli.helpers import _run_cli
+from tests.workflow import helpers, test_task_execution
+from tests.workflow.test_plan_ownership import _audit_inputs
+
+
+def _replacement(root, manifest):
+    old = root / "plans/package"
+    new = root / "plans/successor"
+    shutil.copytree(old / ".agent-plan", new / ".agent-plan")
+    target = new / manifest.relative_to(old)
+    data = json.loads(target.read_text(encoding="utf-8").replace("plans/package", "plans/successor"))
+    data["planRevision"] += 1
+    paths = data["workstreams"][0]["artifactPaths"]
+    for key, value in paths.items():
+        paths[key] = value.replace("work/", "work/revised/")
+    target.write_bytes(canonical_bytes(data) + b"\n")
+    lock = build_plan_lock_v2(data, repository_root=root)
+    (target.parent / "plan.lock.json").write_bytes(canonical_bytes(lock) + b"\n")
+    compile_task_packets(target, repository_root=root, write=True)
+    return target
+
+
+class RecordedReworkTests(unittest.TestCase):
+    def test_verified_reports_survive_reopen_and_replacement(self):
+        for version in (4, 5):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+                self._record_and_replace(Path.cwd(), version)
+
+    def test_audit_only_rework_is_retained_without_starting_an_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            self._record_and_replace(Path.cwd(), 4, audit_only=True)
+
+    def _record_and_replace(self, root, version, *, audit_only=False):
+        state, manifest, command, opts, name, audit, revision = _audit_inputs(
+            self, root, False, typed=True, visible_state=version
+        )
+        original = load_state(state)
+        path = root / name
+        journal = root / "events.jsonl"
+        request = [
+            "workflow",
+            "task-review-apply",
+            *opts,
+            "--review",
+            name,
+            "--record-rework-only",
+            "--expected-revision",
+            str(original["stateRevision"]),
+            "--operation-id",
+            "record",
+            "--source-revision",
+            revision,
+            "--reason",
+            "plan decision needed",
+        ]
+
+        def refuse(args, expected=None):
+            before = state.read_bytes(), journal.read_bytes()
+            rc, response = _run_cli(args)
+            self.assertNotEqual(rc, 0, response)
+            if expected:
+                self.assertEqual(response["code"], expected)
+            self.assertEqual((state.read_bytes(), journal.read_bytes()), before)
+
+        refuse(request, "task-rework-verdict-required")
+        if audit_only:
+            # Submit a complete review but omit a required receipt from the audit.
+            index = command.index("--evidence")
+            (root / command[index + 1]).unlink()
+            del command[index : index + 2]
+        else:
+            review = json.loads(path.read_bytes())
+            review.update(
+                verdict="REWORK", findings=[{"id": "F1", "status": "open", "severity": "HIGH", "message": "fix"}]
+            )
+            path.write_bytes(canonical_bytes(review) + b"\n")
+        rc, info = _run_cli(command)
+        self.assertEqual(rc, 0, info)
+        self.assertEqual(info["verdict"], "REWORK")
+        audit_path = root / audit
+        report = json.loads(audit_path.read_bytes())
+        if version == 5:
+            # A blocked audit may have additional open findings even when
+            # it does not itself request remediation.
+            report["verdict"] = "BLOCKED"
+            report.pop("reportDigest")
+            report["reportDigest"] = canonical_digest(report)
+            audit_path.write_bytes(canonical_bytes(report) + b"\n")
+        ids = sorted({f["id"] for f in report["findings"] if f["status"] == "open"} | (set() if audit_only else {"F1"}))
+        self.assertGreater(len(ids), 0 if audit_only else 1)
+        with patch("agent_lifecycle.workflow.task_transitions.task_implementation_audit_required", return_value=True):
+            refuse(request, "task-rework-verdict-required" if audit_only else "implementation-audit-required")
+        request += ["--implementation-audit", audit]
+        refuse([*request, "--finding-id", "F1"], "task-rework-finding-mismatch")
+        rc, payload = _run_cli(request)
+        self.assertEqual(rc, 0, payload)
+        held = load_state(state)
+        self.assertEqual(held["phase"], "BLOCKED")
+        self.assertEqual(held["stateRevision"], original["stateRevision"] + 1)
+        self.assertEqual(held["authorization"], original["authorization"])
+        blocker = held["blocker"]
+        self.assertEqual(blocker["findingIds"], ids)
+        self.assertEqual(blocker["implementationAuditReport"]["verdict"], report["verdict"])
+        self.assertEqual(blocker["cause"], "task-remediation-disabled")
+        self.assertEqual(held["tasks"][0], {**original["tasks"][0], "blocker": blocker})
+        self.assertTrue({name, audit} <= registered_outputs(held, root))
+        rc, step = _run_cli(["workflow", "next", "--state", str(state)])
+        self.assertEqual((rc, step["type"]), (0, "adopt-plan"))
+        self.assertEqual(step["blocker"], blocker)
+        refuse(request)
+        refuse(
+            [
+                "workflow",
+                "resolve",
+                "--state",
+                str(state),
+                "--operation-id",
+                "resume",
+                "--expected-revision",
+                str(held["stateRevision"]),
+                "--reason",
+                "resume",
+            ],
+            "typed-blocker-route-required",
+        )
+        replacement = _replacement(root, manifest)
+
+        def adopt():
+            adopt_plan(
+                state,
+                manifest_path=replacement,
+                operation_id="adopt-next",
+                expected_revision=held["stateRevision"],
+                source_revision=revision,
+                reset_tasks=True,
+                start_mode="approval-required",
+                authorized_by=None,
+            )
+
+        for artifact in (path, audit_path):
+            original_bytes = artifact.read_bytes()
+            before = state.read_bytes(), journal.read_bytes()
+            artifact.write_bytes(original_bytes + b" ")
+            with self.assertRaises(LifecycleError) as raised:
+                adopt()
+            self.assertEqual(raised.exception.code, "archived-artifact-changed")
+            self.assertEqual((state.read_bytes(), journal.read_bytes()), before)
+            artifact.write_bytes(original_bytes)
+        adopt()
+        updated = load_state(state)
+        self.assertEqual(updated["phase"], "AWAITING_AUTHORIZATION")
+        self.assertEqual(updated["tasks"][0]["priorReworkFindingIds"], ids)
+        self.assertEqual(updated["tasks"][0]["attempt"], 0)
+        self.assertTrue({name, audit} <= registered_outputs(updated, root))
+
+    def test_exhausted_last_slot_records_without_restarting(self):
+        def current_fixture(root, **kwargs):
+            path = helpers._write_state(root, **kwargs)
+            state = json.loads(path.read_bytes())
+            state.update(schemaVersion="agent-workflow-state.v4", operationLedger={})
+            path.write_bytes(canonical_bytes(state) + b"\n")
+            return path
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            with patch.object(test_task_execution, "_write_state", current_fixture):
+                state, name = test_task_execution._prepare_rework_review(Path.cwd(), occupy_first=True)
+            before = load_state(state)
+            rc, reply = _run_cli(
+                [
+                    "workflow",
+                    "task-review-apply",
+                    "--state",
+                    str(state),
+                    "--task",
+                    "WS-01",
+                    "--review",
+                    name,
+                    "--expected-revision",
+                    str(before["stateRevision"]),
+                    "--operation-id",
+                    "record",
+                    "--source-revision",
+                    "source",
+                    "--reason",
+                    "plan decision",
+                    "--record-rework-only",
+                ]
+            )
+            self.assertEqual(rc, 0, reply)
+            held = load_state(state)
+            self.assertEqual(held["blocker"]["cause"], "task-attempt-budget-exhausted")
+            self.assertEqual(held["blocker"]["attempt"], 2)
+            self.assertIsNone(held["blocker"]["implementationAuditReport"])
+            self.assertEqual(held["tasks"][0], {**before["tasks"][0], "blocker": held["blocker"]})
+
+    def test_exhaustion_requires_a_plan_and_available_retry_is_unchanged(self):
+        state = {
+            "schemaVersion": "agent-workflow-state.v4",
+            "budgets": {"maxTaskAttempts": 2, "remediationMode": "ask"},
+        }
+        self.assertEqual(_rework_disposition(state, {"attempt": 2}, True), "task-attempt-budget-exhausted")
+        self.assertIsNone(_rework_disposition(state, {"attempt": 1}, False))
+        with self.assertRaises(LifecycleError) as raised:
+            _rework_disposition(state, {"attempt": 1}, True)
+        self.assertEqual(raised.exception.code, "task-remediation-available")
+        with self.assertRaises(LifecycleError) as raised:
+            _require_no_active_sibling({"tasks": [{"id": "other", "status": "RUNNING"}]}, "WS-01")
+        self.assertEqual(raised.exception.code, "task-rework-active-sibling")

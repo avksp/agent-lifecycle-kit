@@ -6,9 +6,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from agent_lifecycle.contracts import LifecycleError, read_json_object
+from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_json_object
 from agent_lifecycle.contracts.paths import normalize_repo_path
-from agent_lifecycle.workflow.artifacts import artifact_identity, package_root
+from agent_lifecycle.workflow.artifacts import artifact_identity, package_root, require_artifact_identity
 
 
 def validate_controller_gates(
@@ -35,13 +35,15 @@ def validate_controller_gates(
         receipt = read_json_object(root / receipt_path, label="controller gate receipt")
         _validate_receipt(state, task, gate, receipt, phase=phase, operation_id=operation_id, attempt=attempt)
         identity = artifact_identity(root, receipt_path, receipt)
-        receipts.append({
-            **identity,
-            "gateId": gate["id"],
-            "phase": phase,
-            "operationId": operation_id,
-            "attempt": attempt,
-        })
+        receipts.append(
+            {
+                **identity,
+                "gateId": gate["id"],
+                "phase": phase,
+                "operationId": operation_id,
+                "attempt": attempt,
+            }
+        )
         satisfied_gate_ids.add(str(gate["id"]))
     return receipts
 
@@ -51,6 +53,69 @@ def record_gate_receipts(task: dict[str, Any], receipts: list[dict[str, Any]]) -
         return
     existing = list(task.get("controllerGateReceipts", []))
     task["controllerGateReceipts"] = existing + receipts
+
+
+def _task_gates(gates: list[Any], task_id: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": gate.get("id"),
+            "phases": gate.get("phases", []),
+            "receiptPath": gate.get("receiptPath"),
+            "maxAgeSeconds": gate.get("maxAgeSeconds"),
+            "attestationRequired": gate.get("attestationRequired", False),
+            "dependsOnGateIds": gate.get("dependsOnGateIds", []),
+        }
+        for gate in gates
+        if isinstance(gate, dict) and task_id in gate.get("appliesTo", [])
+    ]
+
+
+def require_committed_gate_receipts(
+    root: Path,
+    state: dict[str, Any],
+    task: dict[str, Any],
+    manifest: dict[str, Any],
+    phases: list[tuple[str, str]],
+    current_task: dict[str, Any],
+) -> None:
+    """Recheck archived evidence against the frozen gates and committed operations."""
+    gates = _task_gates(manifest.get("controllerGates", {}).get("gates", []), task["id"])
+    recorded = task.get("controllerGateReceipts", [])
+    mismatch = "controller-gate-binding-mismatch"
+    if not isinstance(recorded, list):
+        raise LifecycleError(mismatch, "Committed controller gate receipts must be a list")
+    copied = current_task.get("controllerGateReceipts", [])
+    if not isinstance(copied, list) or (
+        current_task is not task and canonical_digest(copied[: len(recorded)]) != canonical_digest(recorded)
+    ):
+        raise LifecycleError(mismatch, "Preserved controller gate receipts differ from the original attempt")
+    identities = iter(recorded)
+    attempt = task["attempt"]
+    for phase, operation in phases:
+        for gate in _phase_gates({"controllerGates": gates}, phase):
+            identity = next(identities, None)
+            path = _receipt_path(state, task, gate, phase=phase, operation_id=operation, attempt=attempt)
+            if (
+                not isinstance(identity, dict)
+                or type(identity.get("attempt")) is not int
+                or type(identity.get("bytes")) is not int
+                or identity.get("path") != path
+                or identity.get("gateId") != gate["id"]
+                or identity.get("phase") != phase
+                or identity.get("operationId") != operation
+                or identity.get("attempt") != attempt
+            ):
+                raise LifecycleError(mismatch, "Missing or mismatched committed controller gate receipt")
+            receipt = require_artifact_identity(root, identity, label="committed controller gate receipt")
+            _validate_receipt(
+                state, task, gate, receipt, phase=phase, operation_id=operation, attempt=attempt, enforce_expiry=False
+            )
+    # Finalization appends its own receipts after acceptance and validates them separately.
+    if any(
+        task["status"] != "ACCEPTED" or not isinstance(item, dict) or item.get("phase") != "finalization"
+        for item in (*identities, *copied[len(recorded) :])
+    ):
+        raise LifecycleError(mismatch, "Unexpected committed controller gate receipt")
 
 
 def _phase_gates(task: dict[str, Any], phase: str) -> list[dict[str, Any]]:
@@ -80,7 +145,9 @@ def _require_gate_dependencies(gate: dict[str, Any], satisfied_gate_ids: set[str
         return
     missing = sorted(required.difference(satisfied_gate_ids))
     if missing:
-        raise LifecycleError("controller-gate-dependency-missing", "controller gate dependencies are missing", {"missing": missing})
+        raise LifecycleError(
+            "controller-gate-dependency-missing", "controller gate dependencies are missing", {"missing": missing}
+        )
 
 
 def _receipt_path(
@@ -126,6 +193,7 @@ def _validate_receipt(
     phase: str,
     operation_id: str,
     attempt: int,
+    enforce_expiry: bool = True,
 ) -> None:
     expected = {
         "schemaVersion": "agent-controller-gate-receipt.v1",
@@ -140,15 +208,17 @@ def _validate_receipt(
         "sourceRevision": state.get("sourceRevision"),
         "verdict": "PASS",
     }
+    if type(receipt.get("attempt")) is not int:
+        raise LifecycleError("controller-gate-binding-mismatch", "controller gate receipt attempt mismatch")
     for key, value in expected.items():
         if receipt.get(key) != value:
             raise LifecycleError("controller-gate-binding-mismatch", f"controller gate receipt {key} mismatch")
-    _validate_freshness(gate, receipt)
+    _validate_freshness(gate, receipt, enforce_expiry=enforce_expiry)
     if gate.get("attestationRequired") is True:
         _validate_attestation(receipt)
 
 
-def _validate_freshness(gate: dict[str, Any], receipt: dict[str, Any]) -> None:
+def _validate_freshness(gate: dict[str, Any], receipt: dict[str, Any], *, enforce_expiry: bool = True) -> None:
     generated_at = receipt.get("generatedAt")
     if not isinstance(generated_at, str) or not generated_at:
         raise LifecycleError("controller-gate-stale", "controller gate receipt generatedAt is missing")
@@ -158,6 +228,8 @@ def _validate_freshness(gate: dict[str, Any], receipt: dict[str, Any]) -> None:
     if not isinstance(max_age, int) or max_age < 0:
         raise LifecycleError("invalid-controller-gate", "controller gate maxAgeSeconds must be a non-negative integer")
     timestamp = _parse_timestamp(generated_at)
+    if not enforce_expiry:
+        return
     age = (datetime.now(UTC) - timestamp).total_seconds()
     if age > max_age:
         raise LifecycleError("controller-gate-stale", "controller gate receipt is stale", {"ageSeconds": int(age)})
@@ -168,11 +240,15 @@ def _validate_attestation(receipt: dict[str, Any]) -> None:
     if not isinstance(attestation, dict):
         raise LifecycleError("controller-gate-attestation-missing", "controller gate attestation is missing")
     if attestation.get("schemaVersion") != "agent-controller-gate-attestation.v1":
-        raise LifecycleError("controller-gate-attestation-invalid", "controller gate attestation schemaVersion is invalid")
+        raise LifecycleError(
+            "controller-gate-attestation-invalid", "controller gate attestation schemaVersion is invalid"
+        )
     required = ("claimsDigest", "subjectDigest", "scopeDigest", "authorityDigest", "signature")
     missing = [key for key in required if not isinstance(attestation.get(key), str) or not attestation[key]]
     if missing:
-        raise LifecycleError("controller-gate-attestation-invalid", "controller gate attestation is incomplete", {"missing": missing})
+        raise LifecycleError(
+            "controller-gate-attestation-invalid", "controller gate attestation is incomplete", {"missing": missing}
+        )
 
 
 def _parse_timestamp(value: str) -> datetime:

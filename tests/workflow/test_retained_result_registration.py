@@ -44,7 +44,7 @@ from tests.workflow.helpers import (
 )
 from tests.workflow.test_authorization import _receipt
 from tests.workflow.test_authorization_renewal import build_fixture, renew, renewal, seal
-from tests.workflow.test_git_meta_pins import _ready_state
+from tests.workflow.test_git_meta_pins import _git, _ready_state
 from tests.workflow.test_operator_signature_gates import write
 
 TASK = "WS-01"
@@ -115,7 +115,7 @@ class RetainedResultRegistrationTests(unittest.TestCase):
             self.enterContext(patch(f"agent_lifecycle.{module}.datetime", FixtureClock))
         self.enterContext(patch(OPERATOR_CLOCK, lambda: stamp(FixtureClock.instant)))
 
-    def start_fixture(self, root, *, mode="required", evidence=False, prior_plan=False, drift=None):
+    def start_fixture(self, root, *, mode="required", evidence=False, prior_plan=False, drift=None, worker=None):
         FixtureClock.instant = START
         path = _ready_state(root)
         state = load_state(path)
@@ -151,6 +151,10 @@ class RetainedResultRegistrationTests(unittest.TestCase):
             "sha": "different" if drift == "base" else state["sourceRevision"],
             "ref": "fixture",
         }
+        if worker is not None:
+            manifest.update(state["writePolicy"])
+            manifest["workstreams"].append({key: sibling[key] for key in ("id", "owner", "writes", "dependsOn")})
+            _git(root, "worktree", "add", "-q", "--detach", str(worker), state["sourceRevision"])
         if drift == "package":
             manifest["package"]["id"] = "different"
         for field in ("operatorSignaturePolicy", "operatorSignatureAuthority"):
@@ -207,9 +211,10 @@ class RetainedResultRegistrationTests(unittest.TestCase):
             )
         authorize_execution(path, receipt_path=PRIOR, **operation(path, "authorize"))
         start_execution(path, **operation(path, "run-start"))
-        start_task(path, task_id=TASK, **operation(path, "task-start"))
-        (root / "src/example.py").write_text("value = 2\n", encoding="utf-8")
-        write(root / RESULT, _fresh_result(root, path, attempt=1))
+        start_task(path, task_id=TASK, source_worktree=worker, **operation(path, "task-start"))
+        product = worker or root
+        (product / "src/example.py").write_text("value = 2\n", encoding="utf-8")
+        write(root / RESULT, _fresh_result(product, path, attempt=1))
         FixtureClock.instant = EXPIRED
         return path
 
@@ -616,17 +621,33 @@ class RetainedResultRegistrationTests(unittest.TestCase):
                 self.assertEqual(protected_bytes(path), {**original, target: target.read_bytes()})
 
     def test_concurrent_duplicate_commits_once(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = self.start_fixture(Path(tmp))
-            grant = self.grant(path)
+        for linked in (False, True):
+            with self.subTest(linked=linked), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                worker = root / "worker" if linked else None
+                path = self.start_fixture(root / "controller", worker=worker)
+                before = load_state(path)
+                grant = self.grant(path)
 
-            def submit(_):
-                try:
-                    self.register(path, expected_revision=grant["stateRevision"])
-                except LifecycleError as exc:
-                    return exc.code
-                return "committed"
+                def submit(_, path=path, grant=grant):
+                    try:
+                        self.register(path, expected_revision=grant["stateRevision"])
+                    except LifecycleError as exc:
+                        return exc.code
+                    return "committed"
 
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                self.assertCountEqual(pool.map(submit, range(2)), ["committed", "state-revision-mismatch"])
-            self.assertEqual(load_state(path)["stateRevision"], grant["targetStateRevision"])
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    self.assertCountEqual(pool.map(submit, range(2)), ["committed", "state-revision-mismatch"])
+                self.assertEqual(load_state(path)["stateRevision"], grant["targetStateRevision"])
+                current = load_state(path)
+                task = current["tasks"][0]
+                self.assertEqual(task["status"], "VERIFYING")
+                self.assertEqual(task["result"], grant["result"])
+                self.assertEqual(current["authorization"], before["authorization"])
+                entries = (path.parent / "events.jsonl").read_bytes().splitlines()
+                self.assertEqual(sum(json.loads(line)["eventType"] == "task-result-committed" for line in entries), 1)
+                if worker:
+                    self.assertEqual(task["sourceWorktreeBinding"], before["tasks"][0]["sourceWorktreeBinding"])
+                    self.assertNotEqual(
+                        (worker / "src/example.py").read_bytes(), (path.parent / "src/example.py").read_bytes()
+                    )

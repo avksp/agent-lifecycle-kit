@@ -47,6 +47,7 @@ from agent_lifecycle.workflow.artifacts import (
 )
 from agent_lifecycle.workflow.checkpoint_gate import normalize_context_checkpoint_policy
 from agent_lifecycle.workflow.events import event_log_path, read_events
+from agent_lifecycle.workflow.gates import _task_gates
 from agent_lifecycle.workflow.immutable_input import adoption_binding, policies_compatible_for_adoption
 from agent_lifecycle.workflow.operation_kernel import commit_state, load_for_update
 from agent_lifecycle.workflow.prior_rework import retain_unapplied_rework
@@ -729,21 +730,6 @@ def _copy_accepted_runtime(
     for key in preserved_keys:
         if key in source:
             target[key] = source[key]
-
-
-def _task_gates(gates: list[Any], task_id: str) -> list[dict[str, Any]]:
-    return [
-        {
-            "id": gate.get("id"),
-            "phases": gate.get("phases", []),
-            "receiptPath": gate.get("receiptPath"),
-            "maxAgeSeconds": gate.get("maxAgeSeconds"),
-            "attestationRequired": gate.get("attestationRequired", False),
-            "dependsOnGateIds": gate.get("dependsOnGateIds", []),
-        }
-        for gate in gates
-        if isinstance(gate, dict) and task_id in gate.get("appliesTo", [])
-    ]
 
 
 def _default_artifacts(manifest: dict[str, Any], task_id: str) -> dict[str, str]:

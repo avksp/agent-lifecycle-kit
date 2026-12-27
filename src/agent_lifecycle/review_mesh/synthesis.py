@@ -46,6 +46,8 @@ def synthesize_review_mesh_results(
             raise remedy_error("v2 synthesis requires exact decisions/evidence and validated dispositions")
         section = remedy_synthesis_section(profile, results, remedy_decisions, remedy_evidence)
         rejected_digests = rejected_finding_digests(remedy_decisions, remedy_evidence)
+        # Native replay reads the evidence index in digest order.
+        results = sorted(results, key=lambda result: result["resultDigest"])
     else:
         for result in results:
             require_review_mesh_result_pass(validate_review_mesh_result(result, profile=profile))

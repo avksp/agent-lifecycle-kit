@@ -421,6 +421,11 @@ def _add_workflow_review_parsers(
     workflow_outcome.add_argument("--implementation-audit")
     workflow_outcome.add_argument("--finding-id", action="append", default=[])
     workflow_outcome.add_argument("--reason", required=True)
+    workflow_outcome.add_argument(
+        "--record-rework-only",
+        action="store_true",
+        help="retain REWORK evidence and pause for a replacement plan when retry is disabled or exhausted",
+    )
     add_progress_hook_args(workflow_outcome)
     workflow_final_outcome = workflow_sub.add_parser("final-audit-outcome")
     workflow_final_outcome.add_argument("--state", required=True)

@@ -247,6 +247,7 @@ _FACADE_CALLS = {
     "write_json_create_private": {_BACKEND + "create_authority_bytes"},
     "write_json_replace_private": {_BACKEND + "replace_authority_bytes"},
 }
+_BOUNDED_READ = {"_require_authority_read_cap", "_read_authority_stream", "_require_authority_read_size"}
 _BACKEND_CALLS = {
     "open_authority_read": {"_parent", "parent.stat_child", "_open_authority_leaf"},
     "_open_authority_leaf": {
@@ -256,7 +257,9 @@ _BACKEND_CALLS = {
         "os.fstat",
         "parent.open_child",
     },
-    "read_authority_bytes": {"open_authority_read", "handle.read", "os.fstat"},
+    "read_authority_bytes": {"open_authority_read", *_BOUNDED_READ},
+    "read_held_authority_bytes": {"_open_authority_leaf", *_BOUNDED_READ},
+    "_read_authority_stream": {"handle.read", "os.fstat"},
     "_parent": {"_require_primitives", "_relative_parts", "_same_identity", "_check_bindings", "os.open"},
     "_require_regular": {"stat.S_ISREG", "agent_lifecycle.contracts.errors.LifecycleError"},
     "_same_identity": {"any", "getattr", "agent_lifecycle.contracts.errors.LifecycleError"},

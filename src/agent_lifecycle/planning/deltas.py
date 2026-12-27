@@ -4,16 +4,45 @@ from __future__ import annotations
 
 from typing import Any
 
-from agent_lifecycle.contracts import LifecycleError, canonical_digest
+from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest
+from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES
+from agent_lifecycle.contracts.compact_plan_schemas import ORCHESTRATION_FIELDS
 from agent_lifecycle.contracts.domain_language import build_domain_language_delta
 from agent_lifecycle.contracts.plan_delta_schemas import (
     PLAN_DELTA_SCHEMA,
     PLAN_DELTA_VALIDATION_SCHEMA,
 )
+from agent_lifecycle.contracts.plan_manifest_schemas import MANIFEST_SCHEMA
 from agent_lifecycle.review.validation import derive_delta_selection
 
 _AUTHORITY_CATEGORIES = ("requirements", "writes", "acceptance", "evidence", "budgets", "risks", "gates", "terms")
 _CATEGORIES = (*_AUTHORITY_CATEGORIES, "workstreams", "documentation")
+_OBLIGATION_FIELDS = {"acceptance": "acceptanceIds", "evidence": "evidenceIds"}
+_EVIDENCE_DECLARATION_FIELDS = ("artifactPath", "required", "validation", "source")
+_BUDGET_DOCUMENTATION_FIELDS = {"description", "notes", "title"}
+_CHECKPOINT_POLICY_FIELDS = {
+    "enabled",
+    "required",
+    "milestoneEvents",
+    "events",
+    "maxCheckpointsPerRun",
+    "retentionPolicy",
+    "checkpointRoot",
+    "targetContinuationTokens",
+}
+# Legacy S2 completeness accepts these additional budget and context declarations.
+_LEGACY_BUDGET_SECTIONS = ("budgetTargets", "resourceBudgets", "contextBudget", "smallContext")
+_LEGACY_VALIDATION_BUDGET_SECTIONS = ("budgetPolicy", "budgetTargets", "contextLimits")
+_BUDGET_SECTIONS = ("budgets", "contextLimits")
+_LEGACY_BUDGET_IDS = (
+    "budgetPolicy",
+    *_BUDGET_SECTIONS,
+    *_LEGACY_BUDGET_SECTIONS,
+    *(f"validation.{field}" for field in _LEGACY_VALIDATION_BUDGET_SECTIONS),
+)
+_BUDGET_ID_PREFIXES = tuple(
+    f"{section}." for section in (*_LEGACY_BUDGET_IDS, "orchestration", "contextCheckpointPolicy")
+)
 
 
 def select_plan_review_impact(
@@ -44,23 +73,7 @@ def build_plan_delta(
         before = before if isinstance(before, dict) else {}
         after = after if isinstance(after, dict) else {}
 
-    before_id = _package_id(before)
-    after_id = _package_id(after)
-    if before_id is None or after_id is None:
-        blockers.append({"code": "plan-delta-package-id-required"})
-    elif before_id != after_id:
-        blockers.append({"code": "plan-delta-package-mismatch", "before": before_id, "after": after_id})
-
-    before_revision = before.get("planRevision")
-    after_revision = after.get("planRevision")
-    if (
-        not isinstance(before_revision, int)
-        or isinstance(before_revision, bool)
-        or not isinstance(after_revision, int)
-        or isinstance(after_revision, bool)
-        or after_revision <= before_revision
-    ):
-        blockers.append({"code": "plan-delta-revision-not-increasing"})
+    after_id, before_revision, after_revision = _check_plan_pair(before, after, blockers)
 
     before_digest = canonical_digest(before)
     after_digest = canonical_digest(after)
@@ -70,17 +83,14 @@ def build_plan_delta(
     _check_lock(after_lock, after_digest, "after", blockers)
     if principles is not None and not isinstance(principles, dict):
         blockers.append({"code": "plan-delta-principles-invalid"})
-    if (language_before is None) != (language_after is None):
-        blockers.append({"code": "plan-delta-language-pair-required"})
-    term_changes = None
-    if isinstance(language_before, dict) and isinstance(language_after, dict):
-        term_changes = build_domain_language_delta(language_before, language_after)
-        if term_changes.get("status") != "PASS":
-            blockers.append({"code": "plan-delta-language-invalid", "details": term_changes.get("blockers", [])})
+    term_changes = _compare_domain_languages(language_before, language_after, blockers)
 
-    projections = _projections(before, after, language_before=language_before, language_after=language_after)
+    projections = _projections(before, after, blockers, language_before=language_before, language_after=language_after)
     changes = {
-        category: _compare(before_value, after_value) for category, (before_value, after_value) in projections.items()
+        category: _compare(
+            before_value, after_value, canonical_values=category in {"budgets", "acceptance", "evidence"}
+        )
+        for category, (before_value, after_value) in projections.items()
     }
     changed_categories = [category for category in _CATEGORIES if _has_changes(changes[category])]
     authority_categories = [category for category in _AUTHORITY_CATEGORIES if _has_changes(changes[category])]
@@ -124,7 +134,109 @@ def build_plan_delta(
     # Keep the report useful without exposing plan prose: categories and
     # digests are sufficient for a reviewer to locate the changed authority.
     lineage["changedCategories"] = changed_categories
-    return {**body, "deltaDigest": canonical_digest(body)}
+    return _bound_plan_delta_report(body)
+
+
+def _bound_plan_delta_report(body: dict[str, Any]) -> dict[str, Any]:
+    report = {**body, "deltaDigest": canonical_digest(body)}
+    if len(canonical_bytes(report)) + 1 <= MAX_JSON_INPUT_BYTES:
+        return report
+
+    # Keep both lock observations and every budget row even at the boundary.
+    lineage = body["lineage"]
+    for key in (
+        "beforeSnapshotDigest",
+        "afterSnapshotDigest",
+        "principlesDigest",
+        "domainLanguageBeforeDigest",
+        "domainLanguageAfterDigest",
+    ):
+        if lineage.get(key) is None:
+            lineage.pop(key, None)
+    report = {**body, "deltaDigest": canonical_digest(body)}
+    if len(canonical_bytes(report)) + 1 <= MAX_JSON_INPUT_BYTES:
+        return report
+
+    obligations = [category for category in _OBLIGATION_FIELDS if category in body["authorityImpact"]["categories"]]
+    blockers = body["blockers"]
+    if obligations or any(
+        blocker["code"].startswith(("plan-delta-acceptance-", "plan-delta-evidence-", "plan-delta-typed-evidence-"))
+        for blocker in blockers
+    ):
+        report = _compact_plan_delta_obligations(body, obligations)
+        if len(canonical_bytes(report)) + 1 <= MAX_JSON_INPUT_BYTES:
+            return report
+
+    raise LifecycleError(
+        "plan-delta-report-too-large",
+        "Required plan delta observations exceed the report size limit",
+        {"maxBytes": MAX_JSON_INPUT_BYTES},
+    )
+
+
+def _compact_plan_delta_obligations(body: dict[str, Any], obligations: list[str]) -> dict[str, Any]:
+    # Keep delta-check able to read a refusal when per-ID obligation changes
+    # would exceed its input limit. Preserve every budget entry. Keep other
+    # details whenever they fit, starting with the companion workstream rows.
+    changes = body["changes"]
+    omitted: dict[str, dict[str, int]] = {}
+    body["blockers"].append({"code": "plan-delta-obligation-changes-too-large", "omitted": omitted})
+    body["status"] = "BLOCKED"
+    remaining = [category for category in _CATEGORIES if category not in {*obligations, "workstreams", "budgets"}]
+    for categories in (obligations, ["workstreams"], remaining):
+        for category in categories:
+            change = changes[category]
+            if _has_changes(change):
+                omitted[category] = {
+                    "addedCount": len(change["added"]),
+                    "removedCount": len(change["removed"]),
+                    "changedCount": change["changedCount"],
+                }
+                changes[category] = _compare({}, {})
+        report = {**body, "deltaDigest": canonical_digest(body)}
+        if len(canonical_bytes(report)) + 1 <= MAX_JSON_INPUT_BYTES:
+            break
+    return report
+
+
+def _check_plan_pair(
+    before: dict[str, Any],
+    after: dict[str, Any],
+    blockers: list[dict[str, Any]],
+) -> tuple[str | None, Any, Any]:
+    before_id = _package_id(before)
+    after_id = _package_id(after)
+    if before_id is None or after_id is None:
+        blockers.append({"code": "plan-delta-package-id-required"})
+    elif before_id != after_id:
+        blockers.append({"code": "plan-delta-package-mismatch", "before": before_id, "after": after_id})
+
+    before_revision = before.get("planRevision")
+    after_revision = after.get("planRevision")
+    if (
+        not isinstance(before_revision, int)
+        or isinstance(before_revision, bool)
+        or not isinstance(after_revision, int)
+        or isinstance(after_revision, bool)
+        or after_revision <= before_revision
+    ):
+        blockers.append({"code": "plan-delta-revision-not-increasing"})
+    return after_id, before_revision, after_revision
+
+
+def _compare_domain_languages(
+    before: dict[str, Any] | None,
+    after: dict[str, Any] | None,
+    blockers: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    if (before is None) != (after is None):
+        blockers.append({"code": "plan-delta-language-pair-required"})
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return None
+    changes = build_domain_language_delta(before, after)
+    if changes.get("status") != "PASS":
+        blockers.append({"code": "plan-delta-language-invalid", "details": changes.get("blockers", [])})
+    return changes
 
 
 def validate_plan_delta(delta: dict[str, Any]) -> dict[str, Any]:
@@ -217,22 +329,22 @@ def finding_check_plan_lineage(delta: dict[str, Any]) -> dict[str, Any]:
 def _projections(
     before: dict[str, Any],
     after: dict[str, Any],
+    blockers: list[dict[str, Any]],
     *,
     language_before: dict[str, Any] | None = None,
     language_after: dict[str, Any] | None = None,
 ) -> dict[str, tuple[Any, Any]]:
+    before_acceptance, before_evidence = _obligations(before, "before", blockers)
+    after_acceptance, after_evidence = _obligations(after, "after", blockers)
     return {
         "requirements": (
             _indexed(_object(before.get("specification")).get("requirements"), "id"),
             _indexed(_object(after.get("specification")).get("requirements"), "id"),
         ),
         "writes": (_writes(before), _writes(after)),
-        "acceptance": (
-            _indexed(before.get("acceptance", {}).get("criteria"), "id"),
-            _indexed(after.get("acceptance", {}).get("criteria"), "id"),
-        ),
-        "evidence": (_evidence(before), _evidence(after)),
-        "budgets": (_bounded_object(before.get("budgetPolicy")), _bounded_object(after.get("budgetPolicy"))),
+        "acceptance": (before_acceptance, after_acceptance),
+        "evidence": (before_evidence, after_evidence),
+        "budgets": (_budgets(before), _budgets(after)),
         "risks": (_risk_projection(before), _risk_projection(after)),
         "gates": (_gate_projection(before), _gate_projection(after)),
         "workstreams": (_indexed(before.get("workstreams"), "id"), _indexed(after.get("workstreams"), "id")),
@@ -241,16 +353,19 @@ def _projections(
     }
 
 
-def _compare(before: Any, after: Any) -> dict[str, Any]:
+def _compare(before: Any, after: Any, *, canonical_values: bool = False) -> dict[str, Any]:
     before_map = before if isinstance(before, dict) else {}
     after_map = after if isinstance(after, dict) else {}
     added = sorted(set(after_map) - set(before_map))
     removed = sorted(set(before_map) - set(after_map))
-    changed = [
-        {"id": key, "beforeDigest": canonical_digest(before_map[key]), "afterDigest": canonical_digest(after_map[key])}
-        for key in sorted(set(before_map) & set(after_map))
-        if before_map[key] != after_map[key]
-    ]
+    changed = []
+    for key in sorted(set(before_map) & set(after_map)):
+        if not canonical_values and before_map[key] == after_map[key]:
+            continue
+        before_digest = canonical_digest(before_map[key])
+        after_digest = canonical_digest(after_map[key])
+        if not canonical_values or before_digest != after_digest:
+            changed.append({"id": key, "beforeDigest": before_digest, "afterDigest": after_digest})
     return {"added": added, "removed": removed, "changed": changed, "changedCount": len(changed)}
 
 
@@ -272,15 +387,246 @@ def _writes(manifest: dict[str, Any]) -> dict[str, Any]:
     return {path: {"path": path} for path in sorted(paths)}
 
 
-def _evidence(manifest: dict[str, Any]) -> dict[str, Any]:
-    ids: set[str] = set()
-    for workstream in manifest.get("workstreams", []) if isinstance(manifest.get("workstreams"), list) else []:
-        if isinstance(workstream, dict):
-            ids.update(item for item in workstream.get("evidenceIds", []) if isinstance(item, str))
-    validation = manifest.get("validation")
-    if isinstance(validation, dict):
-        ids.update(item for item in validation.get("extraEvidence", []) if isinstance(item, str))
-    return {item: {"id": item} for item in sorted(ids)}
+def _obligations(
+    manifest: dict[str, Any], side: str, blockers: list[dict[str, Any]]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    acceptance = manifest.get("acceptance")
+    entries = _list(_object(acceptance).get("evidence"))
+    typed = any(isinstance(_object(entry).get("validation"), dict) for entry in entries)
+    invalid: set[str] = set()
+    routes = _obligation_routes(manifest, typed, invalid)
+    criteria = routes["acceptance"]
+    _project_criteria(manifest, criteria, invalid)
+
+    evidence = routes["evidence"]
+    declared: set[str] = set()
+    for entry in entries:
+        item = _object(entry)
+        fields = {key: item[key] for key in _EVIDENCE_DECLARATION_FIELDS if key in item}
+        if not fields and not typed:
+            continue
+        identifier = item.get("id")
+        if not isinstance(identifier, str) or (typed and identifier in declared):
+            invalid.add("typed-evidence-id" if typed else "evidence-id")
+            continue
+        if isinstance(fields.get("validation"), dict) and not _typed_evidence_id(identifier):
+            invalid.add("typed-evidence-id")
+            continue
+        declared.add(identifier)
+        if fields:
+            evidence.setdefault(identifier, {}).setdefault("declarations", []).append(fields)
+    # Completeness consumes extraEvidence as a set of nonempty string IDs.
+    for identifier in _list(_object(manifest.get("validation")).get("extraEvidence")):
+        if isinstance(identifier, str) and identifier:
+            evidence.setdefault(identifier, {})["extraEvidence"] = True
+    blockers.extend({"code": f"plan-delta-{reason}-invalid", "side": side} for reason in sorted(invalid))
+    return criteria, evidence
+
+
+def _project_criteria(manifest: dict[str, Any], criteria: dict[str, Any], invalid: set[str]) -> None:
+    acceptance = manifest.get("acceptance")
+    legacy = manifest.get("acceptanceCriteria")
+    validated = acceptance.get("criteria") if isinstance(acceptance, dict) else legacy
+    # The task packet compiler gives a supplied legacy list precedence over
+    # nested criteria. Completeness and traceability prefer the nested list.
+    compiled = validated if isinstance(acceptance, dict) else acceptance
+    if legacy is not None:
+        compiled = legacy
+
+    owners = {key: value["workstreams"] for key, value in criteria.items() if "workstreams" in value}
+    for criterion in _list(validated):
+        if not isinstance(criterion, dict):
+            continue
+        identifier = criterion.get("id")
+        if not isinstance(identifier, str):
+            invalid.add("acceptance-id")
+            continue
+        criteria.setdefault(identifier, {}).setdefault("criteria", []).append(criterion)
+
+    # Handoff and implementation packets resolve assignments against nested
+    # criteria, falling back to an ID-only record. A legacy task-packet
+    # override does not participate in this lookup.
+    if isinstance(acceptance, dict):
+        for identifier in owners:
+            entries = criteria[identifier].get("criteria")
+            if entries and len(entries[-1]) > 1:
+                criteria[identifier]["phaseCriterion"] = entries[-1]
+
+    # A traceable criterion has one owner. Track packet order within that
+    # owner's selection. A shared ID uses the ordered compiler inventory so
+    # projection cost stays linear even for repeated criteria and owners.
+    shared = any(len(value) > 1 for value in owners.values())
+    has_tasks = bool(_list(manifest.get("workstreams")))
+    positions: dict[str, int] = {}
+    for criterion in _list(compiled):
+        if not isinstance(criterion, dict):
+            continue
+        identifier = criterion.get("id")
+        if isinstance(identifier, (dict, list)) and has_tasks:
+            # The compiler tests membership in the assignment set.
+            invalid.add("acceptance-id")
+        if not isinstance(identifier, str) or identifier not in owners:
+            continue
+        owner = "" if shared else next(iter(owners[identifier]))
+        position = positions.get(owner, 0)
+        criteria[identifier].setdefault("compiled", []).append({"position": position, "criterion": criterion})
+        positions[owner] = position + 1
+
+
+def _obligation_routes(manifest: dict[str, Any], typed: bool, invalid: set[str]) -> dict[str, dict[str, Any]]:
+    routes: dict[str, dict[str, Any]] = {category: {} for category in _OBLIGATION_FIELDS}
+    evidence_error = "typed-evidence-route" if typed else "evidence-route"
+    seen: set[str] = set()
+    for workstream in _list(manifest.get("workstreams")):
+        task = _object(workstream)
+        task_id = _obligation_task_id(task, seen, typed, evidence_error, invalid)
+        if task_id is None:
+            continue
+        seen.add(task_id)
+        owner = canonical_digest(task_id)
+        required = canonical_digest(task.get("required", True))
+        for category, field in _OBLIGATION_FIELDS.items():
+            reason = evidence_error if category == "evidence" else "acceptance-route"
+            strict = typed and category == "evidence"
+            positions = _link_positions(task.get(field, None if strict else []), reason, invalid, typed=strict)
+            if (
+                strict
+                and positions
+                and (not _typed_evidence_id(task_id) or any(len(indices) > 1 for indices in positions.values()))
+            ):
+                invalid.add(reason)
+            for identifier, indices in positions.items():
+                links = routes[category].setdefault(identifier, {}).setdefault("workstreams", {})
+                links[owner] = {"positions": indices, "requiredDigest": required}
+
+        _add_planned_obligation_routes(task, owner, required, routes, evidence_error, invalid)
+    return routes
+
+
+def _obligation_task_id(
+    task: dict[str, Any],
+    seen: set[str],
+    typed: bool,
+    evidence_error: str,
+    invalid: set[str],
+) -> str | None:
+    task_id = task.get("id")
+    if not isinstance(task_id, str) or not task_id or task_id in seen:
+        if typed or "evidenceIds" in task or "plannedItems" in task:
+            invalid.add(evidence_error)
+        if "acceptanceIds" in task or "plannedItems" in task:
+            invalid.add("acceptance-route")
+        return None
+    return task_id
+
+
+def _add_planned_obligation_routes(
+    task: dict[str, Any],
+    owner: str,
+    required: str,
+    routes: dict[str, dict[str, Any]],
+    evidence_error: str,
+    invalid: set[str],
+) -> None:
+    for index, planned in enumerate(_list(task.get("plannedItems"))):
+        item = _object(planned)
+        acceptance = _link_positions(item.get("acceptanceIds", []), "acceptance-route", invalid)
+        evidence = _link_positions(item.get("evidenceIds", []), evidence_error, invalid)
+        if not (acceptance or evidence):
+            continue
+        if "id" in item and not isinstance(item["id"], str):
+            if acceptance:
+                invalid.add("acceptance-route")
+            if evidence:
+                invalid.add(evidence_error)
+            continue
+        # All links share the item identity and command inventory.
+        item_digest = canonical_digest({key: item[key] for key in ("id", "validationCommands") if key in item})
+        for category, positions in (("acceptance", acceptance), ("evidence", evidence)):
+            for identifier, indices in positions.items():
+                links = routes[category].setdefault(identifier, {}).setdefault("plannedItems", {})
+                links.setdefault(owner, []).append(
+                    {"index": index, "positions": indices, "itemDigest": item_digest, "requiredDigest": required}
+                )
+
+
+def _link_positions(value: Any, reason: str, invalid: set[str], *, typed: bool = False) -> dict[str, list[int]]:
+    positions: dict[str, list[int]] = {}
+    if not isinstance(value, list):
+        invalid.add(reason)
+        return positions
+    for index, identifier in enumerate(value):
+        if isinstance(identifier, str) and (not typed or _typed_evidence_id(identifier)):
+            positions.setdefault(identifier, []).append(index)
+        else:
+            invalid.add(reason)
+    return positions
+
+
+def _typed_evidence_id(value: str) -> bool:
+    # The native evidence receipt bounds IDs by UTF-8 bytes.
+    return 1 <= len(value.encode("utf-8")) <= 128
+
+
+def _list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _budgets(manifest: dict[str, Any]) -> dict[str, Any]:
+    # Keep ordinary budgetPolicy IDs and values. Escape preexisting keys that
+    # fall in a reserved namespace, including the escape prefix itself.
+    policy = _object(manifest.get("budgetPolicy"))
+    result = {
+        f"budgetPolicy.{key}" if key in _LEGACY_BUDGET_IDS or key.startswith(_BUDGET_ID_PREFIXES) else key: value
+        for key, value in policy.items()
+    }
+    legacy = manifest.get("schemaVersion") != MANIFEST_SCHEMA
+    sections = {section: manifest.get(section) for section in _BUDGET_SECTIONS}
+    if legacy:
+        validation = _object(manifest.get("validation"))
+        sections.update({section: manifest.get(section) for section in _LEGACY_BUDGET_SECTIONS})
+        sections.update({f"validation.{field}": validation.get(field) for field in _LEGACY_VALIDATION_BUDGET_SECTIONS})
+        if not isinstance(manifest.get("budgetPolicy"), dict):
+            sections["budgetPolicy"] = manifest.get("budgetPolicy")
+    for section, value in sections.items():
+        value = _budget_values(value)
+        if isinstance(value, dict):
+            result.update({f"{section}.{key}": field for key, field in value.items()})
+        elif legacy and value not in (None, [], ""):
+            result[section] = value
+    for section, fields in (
+        ("orchestration", ORCHESTRATION_FIELDS),
+        ("contextCheckpointPolicy", _CHECKPOINT_POLICY_FIELDS),
+    ):
+        result.update(
+            {f"{section}.{key}": value for key, value in _object(manifest.get(section)).items() if key in fields}
+        )
+    return result
+
+
+def _budget_values(value: Any) -> Any:
+    if isinstance(value, dict):
+        fields = {}
+        for key, field in value.items():
+            if key in _BUDGET_DOCUMENTATION_FIELDS:
+                continue
+            projected = _budget_values(field)
+            # Empty named containers declare no limits, including containers
+            # introduced solely to hold documentation.
+            if isinstance(projected, (dict, list)) and not projected:
+                continue
+            fields[key] = projected
+        return fields
+    if isinstance(value, list):
+        result = []
+        for item in value:
+            projected = _budget_values(item)
+            # Empty and documentation-only containers carry no limits.
+            if isinstance(projected, (dict, list)) and not projected:
+                continue
+            result.append(projected)
+        return result
+    return value
 
 
 def _risk_projection(manifest: dict[str, Any]) -> dict[str, Any]:
@@ -313,10 +659,6 @@ def _language_projection(language: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(language, dict):
         return {}
     return _indexed(language.get("terms"), "termId")
-
-
-def _bounded_object(value: Any) -> Any:
-    return value if isinstance(value, dict) else {}
 
 
 def _object(value: Any) -> dict[str, Any]:

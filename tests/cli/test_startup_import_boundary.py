@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from agent_lifecycle import __version__
 from agent_lifecycle.cli.main import main
 from tests.cli.helpers import _write_state
 
@@ -15,6 +16,12 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class CliStartupImportBoundaryTests(unittest.TestCase):
+    def _assert_module_family_absent(self, modules: set[str], family: str) -> None:
+        self.assertFalse(
+            any(name == family or name.startswith(family + ".") for name in modules),
+            f"unexpected import family: {family}",
+        )
+
     def _run_and_trace(self, argv: list[str]) -> tuple[str, set[str]]:
         script = (
             "import json, sys\nfrom agent_lifecycle.cli.main import main\n"
@@ -32,7 +39,16 @@ class CliStartupImportBoundaryTests(unittest.TestCase):
 
     def test_version_uses_small_parser_and_does_not_import_runtime_families(self) -> None:
         stdout, modules = self._run_and_trace(["version"])
-        self.assertIsInstance(json.loads(stdout), dict)
+        self.assertEqual(
+            json.loads(stdout),
+            {"schemaVersion": "agent-lifecycle-version.v1", "version": __version__},
+        )
+        for family in (
+            "agent_lifecycle.cli.dispatch_contracts",
+            "agent_lifecycle.contracts.schemas",
+            "agent_lifecycle.planning",
+        ):
+            self._assert_module_family_absent(modules, family)
         self.assertNotIn("agent_lifecycle.neutrality.scanner", modules)
         self.assertNotIn("agent_lifecycle.adapter_sessions.launcher", modules)
         self.assertNotIn("agent_lifecycle.workflow.controller", modules)

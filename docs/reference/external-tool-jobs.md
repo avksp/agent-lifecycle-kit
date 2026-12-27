@@ -92,6 +92,16 @@ The state sequence is `QUEUED`, `RUNNING`, then exactly one of `SUCCEEDED`,
 failed cleanup, a live or missing declared child, a post-terminal write, stale
 lineage or any exceeded limit cannot be acceptance evidence.
 
+Omit `--cost-micros` or `--reported-tokens` when the provider gives no
+measurement. ALK stores `null` in the corresponding usage field and lists
+missing metrics in the `external-job-usage-unavailable` warning. Supply
+`0` only for a measured zero. Older records keep their original values.
+Missing telemetry alone does not disqualify a completed result. It provides
+no proof of remaining budget or permission to retry. The dispatch owner must
+supply `preparation` to `run_external_job` for journal-backed admission.
+The standalone CLI does not establish that binding.
+Older validators that require integers for both fields cannot read new records containing `null`.
+
 ## Private state and recovery
 
 The default local root is:

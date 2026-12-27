@@ -20,8 +20,12 @@ from agent_lifecycle.contracts.workflow_state_authority import historical_snapsh
 from agent_lifecycle.contracts.workflow_storage import verified_storage_paths
 from agent_lifecycle.freeze import verify_plan_package_integrity
 from agent_lifecycle.workflow.authority_ownership import verified_authority_paths
-from agent_lifecycle.workflow.reviews import task_result_freshness_required
-from agent_lifecycle.workflow.runtime_ownership import verified_audit_path, verified_runtime_paths
+from agent_lifecycle.workflow.runtime_ownership import (
+    verified_attempt_paths,
+    verified_audit_path,
+    verified_runtime_paths,
+)
+from agent_lifecycle.workflow.task_snapshots import task_result_freshness_required
 
 
 def _read(root: Path, path: str) -> bytes:
@@ -62,7 +66,7 @@ def classify_controller_files(
 ) -> None:
     """Use the same adopted inventory in managed audit and application."""
     candidates = {entry["path"] for entry in entries if entry["category"] == "unowned"}
-    if not candidates or not task_result_freshness_required(state) or not isinstance(state.get("manifestPath"), str):
+    if not task_result_freshness_required(state) or not isinstance(state.get("manifestPath"), str):
         return
     manifest, frozen = _verified_inventory(root, state, state["packetSet"])
     runtime = verified_runtime_paths(root, state, task, candidates, manifest, review_identity=review_identity)
@@ -72,6 +76,8 @@ def classify_controller_files(
         runtime.update(candidates & verified_evidence)
     if state_path is not None:
         runtime.update(verified_authority_paths(root, state_path, state, candidates))
+        if task.get("attemptHistory"):
+            runtime.update(verified_attempt_paths(root, state_path, state, task, candidates, manifest))
     remaining = candidates - frozen - runtime
     storage = state.get("storage")
     if isinstance(storage, dict) and any(path.startswith(f"{storage.get('root')}/objects/") for path in remaining):
@@ -251,7 +257,12 @@ def validate_task_write_scope(
         }
     scopes = _ordered_scopes(policy, task, writes, plan_writes)
     entries = [_path_ownership(path, scopes, repository_root) for path in changed_files]
-    if include_plan_scope and not protected_only and repository_root is not None:
+    if (
+        include_plan_scope
+        and not protected_only
+        and repository_root is not None
+        and "sourceWorktreeBinding" not in task
+    ):
         classify_controller_files(
             repository_root,
             state,

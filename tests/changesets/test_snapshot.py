@@ -1,16 +1,75 @@
 from __future__ import annotations
 
+import hashlib
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
-from agent_lifecycle.changesets import capture_task_change_set, require_current_task_change_set
+from agent_lifecycle.changesets import capture_task_change_set, require_current_task_change_set, snapshot
 from agent_lifecycle.contracts import LifecycleError
 
 
 class TaskChangeSetSnapshotTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX link target spelling")
+    def test_symlink_snapshot_preserves_exact_target_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "file").write_bytes(b"product")
+            identity = root.stat()
+            link = root / "link"
+            for target in ("./file", "file"):
+                link.symlink_to(target)
+                entry = snapshot.read_bound_product_entry(
+                    root, "link", (identity.st_dev, identity.st_ino), contained_symlinks=True
+                )
+                self.assertEqual(entry, snapshot._current_entry(root, "link"))
+                self.assertEqual(entry["bytes"], len(os.fsencode(target)))
+                self.assertEqual(entry["sha256"], hashlib.sha256(os.fsencode(target)).hexdigest())
+                link.unlink()
+
+    def test_baseline_tree_and_blob_reads_request_isolation_from_bounded_transports(self) -> None:
+        root = Path("root")
+        baseline = "a" * 40
+        object_id = "b" * 40
+        path = "src/path with space.py"
+        blob = b"abc"
+        tree = f"100644 blob {object_id} {len(blob)}\t{path}\0".encode("ascii")
+        response = subprocess.CompletedProcess([], 0, stdout=tree)
+        with (
+            patch.object(snapshot, "run_bounded_command", return_value=response) as bounded,
+            patch.object(snapshot, "BoundedProcess") as streaming,
+        ):
+            transport = streaming.return_value.__enter__.return_value
+            transport.stdout.readline.return_value = f"{object_id} blob {len(blob)}\n".encode("ascii")
+            transport.stdout.read.side_effect = [blob, b"\n"]
+            transport.stdout.read_all.return_value = b""
+            transport.wait.return_value = 0
+
+            entries = snapshot.read_baseline_entries(root, baseline, [path])
+
+        bounded.assert_called_once_with(
+            ["git", "ls-tree", "-l", "-z", baseline, "--", path],
+            cwd=root,
+            timeout_seconds=snapshot.GIT_TIMEOUT_SECONDS,
+            max_stdout_bytes=8192,
+            isolate_git_environment=True,
+        )
+        streaming.assert_called_once_with(
+            ["git", "cat-file", "--batch"],
+            cwd=root,
+            deadline=ANY,
+            max_stdout_bytes=snapshot.MAX_TOTAL_BYTES + 257,
+            writable=True,
+            isolate_git_environment=True,
+        )
+        self.assertEqual(
+            entries,
+            {path: {"kind": "file", "mode": "100644", "sha256": hashlib.sha256(blob).hexdigest(), "bytes": len(blob)}},
+        )
+
     def test_snapshot_scoping_uses_actual_root_case_resolution(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -52,7 +111,10 @@ class TaskChangeSetSnapshotTests(unittest.TestCase):
             _init_repo(root)
             baseline = _git(root, "rev-parse", "HEAD")
             with (
-                patch("agent_lifecycle.changesets.snapshot.changed_files", return_value=["other/caf\u00e9", "other/cafe\u0301"]),
+                patch(
+                    "agent_lifecycle.changesets.snapshot.changed_files",
+                    return_value=["other/caf\u00e9", "other/cafe\u0301"],
+                ),
                 patch("agent_lifecycle.changesets.snapshot._current_entry") as read,
                 self.assertRaises(LifecycleError) as raised,
             ):

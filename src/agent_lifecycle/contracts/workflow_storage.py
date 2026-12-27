@@ -156,16 +156,16 @@ def _plan_revisions(state: dict[str, Any]) -> dict[str, int]:
     return result
 
 
-def _task_records(task: dict[str, Any]) -> Iterator[dict[str, Any]]:
+def _task_records(task: dict[str, Any]) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
     """Visit bounded task history and preserved financial task copies."""
-    yield task
+    yield task, task
     history = task.get("attemptHistory", [])
     if not isinstance(history, list):
         raise storage_error("Task attempt history must be an array")
     for attempt in history:
         if not isinstance(attempt, dict):
             raise storage_error("Task attempt history entry must be an object")
-        yield attempt
+        yield task, attempt
     for field in ("priorFinancialObligations", "planIncompatibility"):
         previous = task.get(field)
         if field == "planIncompatibility" and isinstance(previous, dict):
@@ -192,8 +192,20 @@ def _record_slots(
     task: dict[str, Any],
     revisions: dict[str, int],
 ) -> Iterator[tuple[dict[str, Any], str, str, dict[str, Any]]]:
-    for record in _task_records(task):
-        lineage = _task_lineage(context, {"id": task.get("id"), **record}, revisions)
+    for owner, record in _task_records(task):
+        selected = {**record, "id": task.get("id")}
+        # An archived change set predates re-adoption. Bind it to the owning
+        # task's original plan, keeping the archived attempt number.
+        archived = owner is not record and "resultChangeSetEvidence" in record and "ownershipReceipt" not in record
+        if archived and "ownershipReceipt" in owner:
+            selected["ownershipReceipt"] = owner["ownershipReceipt"]
+        lineage = _task_lineage(context, selected, revisions)
+        if archived and (
+            type(record.get("planRevision")) is not int
+            or type(record.get("attempt")) is not int
+            or any(record.get(key) != lineage[key] for key in (*LINEAGE_FIELDS, "taskId"))
+        ):
+            raise storage_error("Archived change set differs from its owning task lineage")
         for field, kind in LEAF_KINDS.items():
             if field in record:
                 yield record, field, kind, lineage
@@ -527,7 +539,7 @@ class _TaskSelection:
         if self.reference is not None:
             return
         for task in context.get("tasks", []):
-            for record in _task_records(task):
+            for _, record in _task_records(task):
                 selected = {"id": task.get("id"), **record}
                 if selected == self.task and self.field not in record:
                     self.matched = True

@@ -6,6 +6,7 @@ import argparse
 import importlib
 from typing import Any
 
+from agent_lifecycle import __version__
 from agent_lifecycle.cli.command_registry import COMMAND_DISPATCH
 from agent_lifecycle.contracts import LifecycleError
 
@@ -47,6 +48,10 @@ def dispatch_operator_signatures(args: argparse.Namespace) -> dict[str, Any] | s
 
 def dispatch_plugin_updates(args: argparse.Namespace) -> dict[str, Any] | str | None:
     return _lazy_call("agent_lifecycle.cli.plugin_updates", "dispatch_plugin_updates", args)
+
+
+def dispatch_version(_args: argparse.Namespace) -> dict[str, str]:
+    return {"schemaVersion": "agent-lifecycle-version.v1", "version": __version__}
 
 
 def dispatch_contracts(args: argparse.Namespace) -> dict[str, Any] | str | None:

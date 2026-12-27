@@ -155,7 +155,9 @@ def _write_state(
     return path
 
 
-def _initialize_managed_git_state(root: Path, state_path: Path, *, max_attempts: int = 2) -> str:
+def _initialize_managed_git_state(
+    root: Path, state_path: Path, *, max_attempts: int = 2, linked: bool = False, descriptor: dict | None = None
+) -> str:
     """Turn a lightweight workflow fixture into a managed Git-backed state."""
 
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
@@ -195,6 +197,22 @@ def _initialize_managed_git_state(root: Path, state_path: Path, *, max_attempts:
             for task in state["tasks"]
         ],
     }
+    if descriptor is not None:
+        manifest["validation"]["commands"] = ["python3 -m unittest"]
+        ids = state["tasks"][0].get("evidenceIds") or ["EV-MANAGED"]
+        manifest["acceptance"]["criteria"][0]["evidenceIds"] = ids
+        manifest["validation"]["extraEvidence"] = ids
+        manifest["acceptance"]["evidence"] = [
+            {"id": key, "artifactPath": f"work/{key}.json", "validation": descriptor} for key in ids
+        ]
+        manifest["workstreams"][0]["evidenceIds"] = ids
+        state["tasks"][0]["evidenceIds"] = ids
+    if linked:
+        gates = [{**gate, "appliesTo": [task["id"]]} for task in state["tasks"] for gate in task.get("controllerGates", [])]
+        if gates:
+            manifest["controllerGates"] = {"gates": gates}
+        manifest["baseRevision"] = {"sha": revision}
+        state["writePolicy"] = {"readOnly": [], "forbiddenWrites": [], "leadOwned": []}
     state["planDigest"] = canonical_digest(manifest)
     state["manifestPath"] = plan_root + "/plan.manifest.json"
     write_json_create(root / state["manifestPath"], manifest)

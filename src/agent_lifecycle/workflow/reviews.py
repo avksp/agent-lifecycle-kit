@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from agent_lifecycle.changesets import capture_task_change_set, require_current_task_change_set
+from agent_lifecycle.changesets import require_current_task_change_set
 from agent_lifecycle.contracts import LifecycleError
 from agent_lifecycle.contracts.authority_text import require_review_text
 from agent_lifecycle.contracts.review_verdict import open_blocking_finding_ids, validate_review_verdict
@@ -15,6 +15,7 @@ from agent_lifecycle.review.validation import require_supported_review_provenanc
 from agent_lifecycle.workflow.artifacts import require_artifact_identity
 from agent_lifecycle.workflow.reviewer_gate import task_reviewer_decision
 from agent_lifecycle.workflow.state import validate_typed_blocker
+from agent_lifecycle.workflow.task_snapshots import task_result_freshness_required as task_result_freshness_required
 
 
 def _read_committed_result(root: Path, task: dict[str, Any]) -> dict[str, Any]:
@@ -22,16 +23,6 @@ def _read_committed_result(root: Path, task: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(result_identity, dict) or not isinstance(result_identity.get("path"), str):
         raise LifecycleError("missing-task-result", "task acceptance requires committed result")
     return require_artifact_identity(root, result_identity, label="task result")
-
-
-def task_result_freshness_required(state: dict[str, Any]) -> bool:
-    """Return whether state is bound to a complete adopted packet set."""
-
-    packet_set = state.get("packetSet")
-    return isinstance(packet_set, dict) and all(
-        isinstance(packet_set.get(key), str) and packet_set[key]
-        for key in ("manifestDigest", "packetSetHash", "planLockSha256")
-    )
 
 
 def validate_task_result(
@@ -44,6 +35,7 @@ def validate_task_result(
     require_freshness: bool = False,
     allow_non_accepting_outcome: bool = False,
 ) -> dict[str, Any] | None:
+    require_freshness = require_freshness or "sourceWorktreeBinding" in task
     _validate_task_result_body(state, task, result, allow_non_accepting_outcome=allow_non_accepting_outcome)
     _validate_item_dispositions(state, task, result, repository_root)
     if not identity["sha256"]:
@@ -55,11 +47,9 @@ def validate_task_result(
     change_set = result.get("changeSet")
     if not require_freshness and (not isinstance(change_set, dict) or change_set.get("provider") != "git-worktree-v2"):
         return None
-    evidence = capture_task_change_set(
-        repository_root,
-        baseline=str(state.get("sourceRevision") or ""),
-        write_paths=[path for path in task.get("writes", []) if isinstance(path, str)],
-    )
+    from agent_lifecycle.workflow.source_worktree import capture_task_product
+
+    evidence = capture_task_product(repository_root, state, task)
     require_current_task_change_set(result, evidence)
     return evidence
 

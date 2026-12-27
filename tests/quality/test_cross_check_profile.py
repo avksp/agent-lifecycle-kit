@@ -14,6 +14,21 @@ from agent_lifecycle.quality import (
 
 
 class CrossCheckProfileTests(unittest.TestCase):
+    def test_partial_measurements_preserve_zero_and_warn_on_missing_fields(self) -> None:
+        profile = build_cross_check_profile(independence_required=False)
+        receipt = build_cross_check_receipt(
+            profile=profile,
+            subject={"taskId": "TASK-1"},
+            reviewer={"role": "reviewer"},
+            budget_usage={"invocations": 1, "inputTokens": None, "outputTokens": 0},
+        )
+        self.assertEqual(
+            receipt["budgetUsage"], {"invocations": 1, "inputTokens": None, "outputTokens": 0, "wallSeconds": None}
+        )
+        validation = validate_cross_check_receipt(receipt, profile=profile)
+        self.assertEqual(validation["status"], "PASS")
+        self.assertEqual(validation["warnings"][0]["fields"], ["inputTokens", "wallSeconds"])
+
     def test_authoritative_profile_cap_cannot_be_widened_by_rehashing(self) -> None:
         profile = build_cross_check_profile()
         original = build_cross_check_receipt(

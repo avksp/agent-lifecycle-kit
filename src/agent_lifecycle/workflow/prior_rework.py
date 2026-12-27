@@ -16,6 +16,9 @@ from agent_lifecycle.workflow.reviews import task_result_freshness_required, val
 def _observe(root: Path, state: dict[str, Any], task: dict[str, Any]) -> dict[str, Any] | None:
     if task.get("status") != "VERIFYING" or task.get("review") is not None:
         return None
+    blocker = task.get("blocker")
+    if isinstance(blocker, dict) and blocker.get("code") == "task-rework-recorded":
+        return _recorded_rework(root, task, blocker)
     if state.get("budgets", {}).get("remediationMode", "off") != "off" or not task_result_freshness_required(state):
         return None
     path = artifact_path(task, "review", task["attempt"])
@@ -32,6 +35,20 @@ def _observe(root: Path, state: dict[str, Any], task: dict[str, Any]) -> dict[st
     if not blocking or "<unknown>" in blocking or len(set(blocking)) != len(blocking):
         raise LifecycleError("prior-rework-invalid", "Prior rework needs distinct blocking finding IDs")
     return {**artifact_identity(root, path, review), "findingIds": sorted(blocking)}
+
+
+def _recorded_rework(root: Path, task: dict[str, Any], blocker: dict[str, Any]) -> dict[str, Any]:
+    if (
+        blocker.get("attempt") != task["attempt"]
+        or blocker.get("taskId") != task["id"]
+        or blocker.get("result") != task["result"]
+    ):
+        raise LifecycleError("prior-rework-invalid", "Recorded rework does not match the active attempt")
+    require_artifact_identity(root, task["result"], label="recorded task result")
+    require_artifact_identity(root, blocker["review"], label="recorded task review")
+    if blocker["implementationAuditReport"] is not None:
+        require_artifact_identity(root, blocker["implementationAuditReport"], label="recorded implementation audit")
+    return {**blocker["review"], "findingIds": blocker["findingIds"]}
 
 
 def retain_unapplied_rework(root: Path, state: dict[str, Any], tasks: list[dict[str, Any]]) -> set[str]:

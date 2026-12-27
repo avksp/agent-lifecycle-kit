@@ -523,9 +523,16 @@ class RemedyContractTests(unittest.TestCase):
             [("assignment", second), ("participation", wrapper), ("result", second_result), ("decision", decision)]
         )
         complete = bundle(values)
+        reversed_results = list(reversed(results))
         synthesis = synthesize_review_mesh_results(
             profile=profile, results=results, remedy_decisions=decision, remedy_evidence=complete
         )
+        reversed_synthesis = synthesize_review_mesh_results(
+            profile=profile, results=reversed_results, remedy_decisions=decision, remedy_evidence=complete
+        )
+        self.assertEqual(synthesis, reversed_synthesis)
+        self.assertEqual(results, [result, second_result])
+        self.assertEqual(reversed_results, [second_result, result])
         quorum = build_quorum_from_synthesis(
             profile=profile,
             synthesis=synthesis,

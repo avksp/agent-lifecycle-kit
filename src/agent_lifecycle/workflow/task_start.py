@@ -52,6 +52,7 @@ def start_task(
     operation_id: str,
     expected_revision: int,
     source_revision: str,
+    source_worktree: Path | None = None,
     risk_profile_path: str | None = None,
     strategy_path: str | None = None,
     strategy_inputs: dict[str, Any] | None = None,
@@ -164,6 +165,11 @@ def start_task(
         "executionStrategy": strategy_identity,
         "reason": reason,
     }
+    from agent_lifecycle.workflow.source_worktree import bind_start_source_worktree
+
+    payload.update(
+        bind_start_source_worktree(state, task, manifest, root, source_worktree, operation_id, expected_revision)
+    )
     clocks = ("attemptStartedAt", "attemptDeadlineAt")
     if state["schemaVersion"] == WORKFLOW_STATE_V7 and all(isinstance(task.get(key), str) for key in clocks):
         payload["attemptClocks"] = {key: task[key] for key in clocks}

@@ -46,11 +46,14 @@ def _descriptor():
     return descriptor
 
 
-def _write_receipts(root, state, task, snapshot):
-    subject = _expected_task_evidence_subject(root, state, task, task["result"], snapshot, _descriptor())
+def _write_receipts(root, state, task, snapshot, *, product=None, descriptor=None, evidence_dir="work"):
+    subject = _expected_task_evidence_subject(
+        product or root, state, task, task["result"], snapshot, descriptor or _descriptor()
+    )
     command_digest = canonical_digest("python3 -m unittest")
-    raw = (root / "src/file0.py").read_bytes()
-    ref = {"path": "src/file0.py", "sha256": sha256_hex(raw), "bytes": len(raw)}
+    log_path = "src/example.py" if product else "src/file0.py"
+    raw = (root / log_path).read_bytes()
+    ref = {"path": log_path, "sha256": sha256_hex(raw), "bytes": len(raw)}
     receipt = {
         "schemaVersion": "agent-evidence-receipt.v1",
         "subject": subject,
@@ -73,10 +76,21 @@ def _write_receipts(root, state, task, snapshot):
     for name in task["evidenceIds"]:
         value = dict(receipt, evidenceId=name, payloadDigest=canonical_digest(receipt["payload"]))
         value["receiptDigest"] = canonical_digest(value)
-        write_json_create(root / f"work/{name}.json", value)
+        write_json_create(root / evidence_dir / f"{name}.json", value)
 
 
-def _prepare(root, tracked, *, typed=False, visible_state=None, legacy=None, restrictions=None, before_start=None):
+def _prepare(
+    root,
+    tracked,
+    *,
+    typed=False,
+    visible_state=None,
+    legacy=None,
+    restrictions=None,
+    before_start=None,
+    evidence_dir="work",
+    remediation=False,
+):
     def git(*args):
         return sp.check_output(["git", *args], cwd=root, text=True).strip()
 
@@ -107,7 +121,7 @@ def _prepare(root, tracked, *, typed=False, visible_state=None, legacy=None, res
     if typed:
         manifest.setdefault("validation", {})["commands"] = ["python3 -m unittest"]
         manifest["acceptance"]["evidence"] = [
-            {"id": name, "artifactPath": f"work/{name}.json", "validation": _descriptor()}
+            {"id": name, "artifactPath": f"{evidence_dir}/{name}.json", "validation": _descriptor()}
             for name in manifest["workstreams"][0]["evidenceIds"]
         ]
     if legacy:
@@ -118,6 +132,8 @@ def _prepare(root, tracked, *, typed=False, visible_state=None, legacy=None, res
         ]
         if legacy in {"scoped", "late"}:
             owner["writes"].extend(item["artifactPath"] for item in manifest["acceptance"]["evidence"])
+    if remediation:
+        manifest.setdefault("orchestration", {}).update(remediationMode="bounded-auto", maxTaskAttempts=2)
     manifest["planFiles"].sort()
     mpath.write_bytes(canonical_bytes(manifest) + b"\n")
     lock = build_plan_lock_v2(manifest, repository_root=root)
@@ -164,9 +180,17 @@ def _prepare(root, tracked, *, typed=False, visible_state=None, legacy=None, res
     return state, mpath, paths, rev, task, s, common
 
 
-def _audit_inputs(case, root, tracked, *, typed=False, visible_state=None, legacy=None):
+def _audit_inputs(
+    case, root, tracked, *, typed=False, visible_state=None, legacy=None, evidence_dir="work", remediation=False
+):
     state, mpath, paths, rev, task, s, common = _prepare(
-        root, tracked, typed=typed, visible_state=visible_state, legacy=legacy
+        root,
+        tracked,
+        typed=typed,
+        visible_state=visible_state,
+        legacy=legacy,
+        evidence_dir=evidence_dir,
+        remediation=remediation,
     )
     if legacy in {"paths", "scoped"}:
         for ev in task["evidenceIds"]:
@@ -202,10 +226,11 @@ def _audit_inputs(case, root, tracked, *, typed=False, visible_state=None, legac
     write_json_create(root / reviewp, review)
     if typed:
         current = load_state(state)
-        _write_receipts(root, current, current["tasks"][0], snapshot)
+        evidence_dir = evidence_dir.replace("{attempt}", str(current["tasks"][0]["attempt"]))
+        _write_receipts(root, current, current["tasks"][0], snapshot, evidence_dir=evidence_dir)
     evidence = []
     for ev in task["evidenceIds"]:
-        path = f"work/{ev}.json"
+        path = f"{evidence_dir}/{ev}.json"
         if not typed and legacy not in {"paths", "scoped"}:
             write_json_create(
                 root / path, dict(evidenceId=ev, taskId="WS-01", sourceRevision=rev, planDigest=s["planDigest"])
@@ -275,6 +300,25 @@ def _registered_paths(state):
 
 
 class PlanOwnershipTest(unittest.TestCase):
+    def test_typed_receipt_path_matches_current_attempt_only(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            _, _, command, *_ = _audit_inputs(
+                self, Path.cwd(), False, typed=True, evidence_dir="work/attempt-{attempt}"
+            )
+            rc, audit = _run_cli(command)
+            self.assertEqual(rc, 0, audit)
+            self.assertEqual(audit["status"], "PASS", audit["blockers"])
+            old = Path("work/attempt-1/EV-01.json")
+            other = Path("work/attempt-2/EV-01.json")
+            other.parent.mkdir()
+            old.rename(other)
+            command[command.index(old.as_posix())] = other.as_posix()
+            command[-1] = "work/separate-audit.json"
+            rc, audit = _run_cli(command)
+            self.assertEqual(rc, 0, audit)
+            self.assertEqual(audit["status"], "FAIL")
+            self.assertIn("evidence-contract-invalid", {b["code"] for b in audit["blockers"]})
+
     def test_only_current_typed_receipts_can_be_controller_owned(self):
         for typed in (False, True):
             with self.subTest(typed=typed), tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):

@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import subprocess
 import unittest
+from email.message import Message
 from unittest.mock import patch
 from urllib.error import HTTPError
 
@@ -125,12 +126,24 @@ class PluginUpdateNetworkTests(unittest.TestCase):
     def test_missing_historical_descriptor_is_unknown_not_installation_success(self):
         rows = publication_metadata()
         url = RAW_ROOT + "a" * 40 + "/src/agent_lifecycle/data/plugin-updates/release-impact.v1.json"
-        rows[url] = HTTPError(url, 404, "Not Found", {}, None)
-        client, _ = fixture_client(rows)
+        rows[url] = HTTPError(url, 404, "Not Found", Message(), None)
+        client, calls = fixture_client(rows)
         report = check_plugin_updates(make_request(), client=client, now=10000)
+        self.assertTrue(rows[url].closed)
+        self.assertEqual(len(calls), 6)
         self.assertEqual(report["status"], "AVAILABLE")
         self.assertIsNone(report["details"]["candidate"]["releaseImpact"])
         self.assertIs(report["details"]["candidate"]["installationReady"], False)
+
+    def test_descriptor_http_failure_is_closed_without_retry(self):
+        rows = publication_metadata()
+        url = RAW_ROOT + "a" * 40 + "/src/agent_lifecycle/data/plugin-updates/release-impact.v1.json"
+        rows[url] = HTTPError(url, 503, "Service Unavailable", Message(), None)
+        client, calls = fixture_client(rows)
+        report = check_plugin_updates(make_request(), client=client, now=10000)
+        self.assertTrue(rows[url].closed)
+        self.assertEqual(len(calls), 6)
+        self.assertEqual(report["status"], "UNAVAILABLE")
 
     def test_marketplace_and_immutable_commit_mismatch_refuse(self):
         for field in ("marketplace", "commit"):

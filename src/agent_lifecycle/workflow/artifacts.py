@@ -7,12 +7,13 @@ from typing import Any
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest
 from agent_lifecycle.contracts.authority_io import read_authority_bytes
-from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES, canonical_bytes, load_json_object
+from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES, canonical_bytes, load_json_object, sha256_hex
 from agent_lifecycle.contracts.finding_check_schemas import (
     build_finding_check_evidence,
     validate_finding_check_evidence,
 )
-from agent_lifecycle.contracts.paths import normalize_repo_path
+from agent_lifecycle.contracts.implementation_audit_validation import IMPLEMENTATION_AUDIT_SCHEMA
+from agent_lifecycle.contracts.paths import normalize_repo_path, read_stable_repository_file
 from agent_lifecycle.contracts.workflow_state_authority import workflow_package_root as package_root
 
 STRUCTURED_RESULT_ARTIFACT_SCHEMA = "agent-workflow-structured-result-artifact.v1"
@@ -147,6 +148,16 @@ def validate_structured_result_artifact(
     return {**body, "validationDigest": canonical_digest(body)}
 
 
+def evidence_artifact_path(path: Any, attempt: Any) -> str:
+    if not isinstance(path, str):
+        raise LifecycleError("evidence-contract-invalid", "evidence requires an artifactPath")
+    if "{attempt}" not in path:
+        return path
+    if type(attempt) is not int or attempt < 1:
+        raise LifecycleError("evidence-contract-invalid", "evidence path requires a current attempt")
+    return path.replace("{attempt}", str(attempt))
+
+
 def require_artifact_identity(root: Path, identity: dict[str, Any], *, label: str) -> dict[str, Any]:
     path = identity.get("path")
     if not isinstance(path, str):
@@ -165,6 +176,37 @@ def require_artifact_identity(root: Path, identity: dict[str, Any], *, label: st
 
 
 def validate_attempt_history(state_path: Path, state: dict[str, Any], task: dict[str, Any]) -> None:
+    for entry, _, _, report in read_attempt_history(state_path, state, task):
+        # A linked worker's file inventory never includes receipts held by the controller.
+        if (
+            ("sourceWorktreeBinding" not in entry and "sourceWorktreeBinding" not in task)
+            or not report
+            or report.get("schemaVersion") != IMPLEMENTATION_AUDIT_SCHEMA
+        ):
+            continue
+        evidence = report.get("evidence")
+        supplied = evidence.get("suppliedEvidence") if isinstance(evidence, dict) else None
+        if not isinstance(supplied, list):
+            continue
+        root = package_root(state_path, state)
+        for item in supplied:
+            if isinstance(item, dict) and item.get("validationStatus") == "PASS" and item.get("receiptDigest"):
+                read_archived_receipt(root, item)
+
+
+def read_archived_receipt(root: Path, item: dict[str, Any]) -> bytes:
+    """Compare the controller's receipt to the archived audit, without admitting new evidence."""
+    path = normalize_repo_path(item.get("path", ""))
+    raw = read_stable_repository_file(root, path, max_bytes=262_144, label="archived receipt")
+    if len(raw) != item.get("bytes") or sha256_hex(raw) != item.get("sha256"):
+        raise LifecycleError("archived-artifact-changed", "Archived evidence differs from its audit")
+    return raw
+
+
+def read_attempt_history(
+    state_path: Path, state: dict[str, Any], task: dict[str, Any]
+) -> list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any] | None]]:
+    verified = []
     history = task.get("attemptHistory", [])
     if not isinstance(history, list):
         raise LifecycleError("task-attempt-history-invalid", "task attemptHistory must be an array")
@@ -197,72 +239,40 @@ def validate_attempt_history(state_path: Path, state: dict[str, Any], task: dict
                 "task-attempt-history-invalid",
                 "task attempt history must contain consecutive attempts starting at one",
             )
-        expected_lineage = {
-            "runId": state.get("runId"),
-            "packageId": state.get("packageId"),
-            "taskId": task.get("id"),
-            "planRevision": state.get("planRevision"),
-            "planDigest": state.get("planDigest"),
-            "sourceRevision": state.get("sourceRevision"),
-        }
-        if any(entry.get(key) != value for key, value in expected_lineage.items()):
-            raise LifecycleError("task-attempt-history-lineage-mismatch", "task attempt history lineage changed")
-        finding_ids = entry.get("findingIds")
-        if (
-            not isinstance(finding_ids, list)
-            or not finding_ids
-            or finding_ids != sorted(set(finding_ids))
-            or any(not isinstance(item, str) or not item or len(item) > 256 for item in finding_ids)
-            or len(finding_ids) > 128
-        ):
-            raise LifecycleError("task-attempt-history-invalid", "task attempt history finding IDs are invalid")
-        if not isinstance(entry.get("archivedAt"), str) or not entry["archivedAt"]:
-            raise LifecycleError("task-attempt-history-invalid", "task attempt history archive time is invalid")
-        require_artifact_identity(root, entry.get("result", {}), label="archived task result")
-        require_artifact_identity(root, entry.get("review", {}), label="archived task review")
+        _require_history_entry(state, task, entry)
+        result = require_artifact_identity(root, entry.get("result", {}), label="archived task result")
+        review = require_artifact_identity(root, entry.get("review", {}), label="archived task review")
         audit = entry.get("implementationAuditReport")
-        if audit is not None:
-            require_artifact_identity(root, audit, label="archived implementation audit")
+        report = (
+            require_artifact_identity(root, audit, label="archived implementation audit") if audit is not None else None
+        )
+        verified.append((entry, result, review, report))
         previous_attempt = attempt
+    return verified
 
 
-def build_current_task_change_set(
-    state_path: Path,
-    *,
-    task_id: str,
-) -> dict[str, Any]:
-    """Build read-only change-set evidence for the current task attempt."""
-
-    from agent_lifecycle.changesets import capture_task_change_set
-    from agent_lifecycle.workflow.selectors import find_task
-    from agent_lifecycle.workflow.state import load_state
-
-    state = load_state(state_path)
-    task = find_task(state, task_id)
-    if task.get("status") != "RUNNING":
-        raise LifecycleError("invalid-task-status", f"task {task_id} is not RUNNING")
-    evidence = capture_task_change_set(
-        package_root(state_path, state),
-        baseline=str(state.get("sourceRevision") or ""),
-        write_paths=[path for path in task.get("writes", []) if isinstance(path, str)],
-    )
-    return {
-        **evidence,
+def _require_history_entry(state: dict[str, Any], task: dict[str, Any], entry: dict[str, Any]) -> None:
+    expected_lineage = {
         "runId": state.get("runId"),
         "packageId": state.get("packageId"),
-        "taskId": task_id,
-        "attempt": task.get("attempt"),
+        "taskId": task.get("id"),
+        "planRevision": state.get("planRevision"),
         "planDigest": state.get("planDigest"),
         "sourceRevision": state.get("sourceRevision"),
-        "readOnly": True,
-        "stateWritten": False,
-        "modelCallsStarted": False,
-        "productionPromotionClaimed": False,
-        "claim": {
-            "schemaVersion": "agent-task-change-set-claim.v1",
-            **{key: evidence[key] for key in ("provider", "baselineSha", "fileSetHash", "diffHash", "snapshotHash")},
-        },
     }
+    if any(entry.get(key) != value for key, value in expected_lineage.items()):
+        raise LifecycleError("task-attempt-history-lineage-mismatch", "task attempt history lineage changed")
+    finding_ids = entry.get("findingIds")
+    if (
+        not isinstance(finding_ids, list)
+        or not finding_ids
+        or finding_ids != sorted(set(finding_ids))
+        or any(not isinstance(item, str) or not item or len(item) > 256 for item in finding_ids)
+        or len(finding_ids) > 128
+    ):
+        raise LifecycleError("task-attempt-history-invalid", "task attempt history finding IDs are invalid")
+    if not isinstance(entry.get("archivedAt"), str) or not entry["archivedAt"]:
+        raise LifecycleError("task-attempt-history-invalid", "task attempt history archive time is invalid")
 
 
 def next_available_attempt(

@@ -330,18 +330,22 @@ def validate_cumulative_session_usage(
     *,
     binding: dict[str, Any],
     qualification: dict[str, Any] | None = None,
-    previous: dict[str, Any] | None = None,
+    previous: dict[str, Any] | list[dict[str, Any]] | None = None,
     limits: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Check qualified provider counters, never prompt size or legacy defaults.
 
     The integration must obtain qualification from its existing independently
     checked adapter/profile source. A reviewer output cannot supply that proof.
+    Pass the previous qualified receipt or its ordered history when counters
+    are intermittent. Never copy observed floors into a provider receipt.
     This pure join does not attest a host or validate provider credentials.
     """
     blockers: list[dict[str, str]] = []
     if not _session_shape(receipt):
         return {"status": "FAIL", "blockers": [{"code": "session-usage-invalid"}]}
+    normalized = _session_usage(receipt["usage"])
+    missing = sorted(key for key in SESSION_COUNTERS if normalized[key] is None)
     if any(receipt[key] != binding.get(key) for key in SESSION_BINDINGS):
         blockers.append({"code": "session-usage-binding-mismatch"})
     proof = qualification if isinstance(qualification, dict) else {}
@@ -353,13 +357,56 @@ def validate_cumulative_session_usage(
         and all(proof.get(key) == binding.get(key) for key in SESSION_BINDINGS)
     ):
         blockers.append({"code": "session-usage-provenance-unavailable"})
-    if previous is not None:
-        if not _session_shape(previous) or any(previous[key] != receipt[key] for key in SESSION_BINDINGS):
-            blockers.append({"code": "session-usage-previous-binding-invalid"})
-        elif receipt["sequence"] <= previous["sequence"] or any(
-            receipt["usage"][key] < previous["usage"][key] for key in SESSION_COUNTERS
+    floor = _session_floor(receipt, previous, blockers)
+    blockers.extend(_session_counter_blockers(receipt, floor, limits))
+    result = {
+        "status": "FAIL" if blockers else "PASS",
+        "blockers": blockers,
+        "receiptDigest": receipt["receiptDigest"],
+        "usage": normalized,
+        "basis": "CUMULATIVE_PROVIDER_SESSION",
+        "authorityClaimed": False,
+        "productionPromotionClaimed": False,
+    }
+    if not blockers and previous is not None:
+        result["knownUsageFloor"] = floor
+    if missing:
+        result["warnings"] = [{"code": "session-usage-unavailable", "fields": missing}]
+    return result
+
+
+def _session_floor(
+    receipt: dict[str, Any],
+    previous: dict[str, Any] | list[dict[str, Any]] | None,
+    blockers: list[dict[str, str]],
+) -> dict[str, int]:
+    """Retain actual measurements across gaps without treating missing values as zero."""
+    floor: dict[str, int] = {}
+    if previous is None:
+        return floor
+    history = previous if isinstance(previous, list) else [previous]
+    if not history:
+        blockers.append({"code": "session-usage-previous-binding-invalid"})
+        return floor
+    sequence = -1
+    for sample in (*history, receipt):
+        if sample is not receipt and (
+            not _session_shape(sample) or any(sample[key] != receipt[key] for key in SESSION_BINDINGS)
         ):
+            blockers.append({"code": "session-usage-previous-binding-invalid"})
+            break
+        if sample["sequence"] <= sequence or not _session_usage_fits(sample["usage"], floor=floor):
             blockers.append({"code": "session-usage-reset-or-decrease"})
+            break
+        sequence = sample["sequence"]
+        floor.update({key: value for key, value in sample["usage"].items() if value is not None})
+    return floor
+
+
+def _session_counter_blockers(
+    receipt: dict[str, Any], floor: dict[str, int], limits: dict[str, int] | None
+) -> list[dict[str, str]]:
+    blockers = []
     if limits is not None:
         if (
             not isinstance(limits, dict)
@@ -368,17 +415,39 @@ def validate_cumulative_session_usage(
             or any(type(value) is not int or not 0 <= value <= MAX_SESSION_COUNTER for value in limits.values())
         ):
             blockers.append({"code": "session-usage-limit-invalid"})
-        elif any(receipt["usage"][key] > limit for key, limit in limits.items()):
+        elif not _session_usage_fits(receipt["usage"], limits, floor=floor):
             blockers.append({"code": "session-usage-budget-exceeded"})
-    return {
-        "status": "FAIL" if blockers else "PASS",
-        "blockers": blockers,
-        "receiptDigest": receipt["receiptDigest"],
-        "usage": dict(receipt["usage"]),
-        "basis": "CUMULATIVE_PROVIDER_SESSION",
-        "authorityClaimed": False,
-        "productionPromotionClaimed": False,
-    }
+    return blockers
+
+
+def _session_usage(usage: dict[str, Any]) -> dict[str, Any]:
+    return {key: usage.get(key) for key in SESSION_COUNTERS}
+
+
+def _session_usage_fits(
+    usage: dict[str, Any], limits: dict[str, int] | None = None, *, floor: dict[str, int] | None = None
+) -> bool:
+    """Intersect feasible counter ranges without recording inferred measurements."""
+    bounds = {}
+    for key in SESSION_COUNTERS:
+        cap = (limits or {}).get(key, MAX_SESSION_COUNTER)
+        value = usage.get(key)
+        minimum = (floor or {}).get(key, 0)
+        if minimum > cap or (value is not None and not minimum <= value <= cap):
+            return False
+        bounds[key] = (minimum, cap) if value is None else (value, value)
+    # Each sum becomes an operand of the next check. Its full feasible range
+    # matters when a provider reports the total but omits the cache split.
+    for left, right, combined in (
+        ("cachedInputTokens", "nonCachedInputTokens", "inputTokens"),
+        ("inputTokens", "outputTokens", "totalTokens"),
+    ):
+        low = max(bounds[combined][0], bounds[left][0] + bounds[right][0])
+        high = min(bounds[combined][1], bounds[left][1] + bounds[right][1])
+        if low > high:
+            return False
+        bounds[combined] = (low, high)
+    return True
 
 
 def _session_shape(value: Any) -> bool:
@@ -411,15 +480,15 @@ def _session_shape(value: Any) -> bool:
         or type(value["sequence"]) is not int
         or not 0 <= value["sequence"] <= MAX_SESSION_COUNTER
         or not isinstance(usage, dict)
-        or set(usage) != set(SESSION_COUNTERS)
-        or any(type(item) is not int or not 0 <= item <= MAX_SESSION_COUNTER for item in usage.values())
+        or not set(usage) <= set(SESSION_COUNTERS)
+        or any(
+            item is not None and (type(item) is not int or not 0 <= item <= MAX_SESSION_COUNTER)
+            for item in usage.values()
+        )
     ):
         return False
-    return (
-        usage["cachedInputTokens"] + usage["nonCachedInputTokens"] == usage["inputTokens"]
-        and usage["inputTokens"] + usage["outputTokens"] == usage["totalTokens"]
-        and value["receiptDigest"]
-        == canonical_digest({key: item for key, item in value.items() if key != "receiptDigest"})
+    return _session_usage_fits(usage) and value["receiptDigest"] == canonical_digest(
+        {key: item for key, item in value.items() if key != "receiptDigest"}
     )
 
 
@@ -508,9 +577,9 @@ WORKFLOW_ECONOMICS_SCHEMAS[SESSION_USAGE_SCHEMA] = open_object_schema(
     properties={
         "usage": {
             "type": "object",
-            "required": list(SESSION_COUNTERS),
             "properties": {
-                key: {"type": "integer", "minimum": 0, "maximum": MAX_SESSION_COUNTER} for key in SESSION_COUNTERS
+                key: {"type": ["integer", "null"], "minimum": 0, "maximum": MAX_SESSION_COUNTER}
+                for key in SESSION_COUNTERS
             },
             "additionalProperties": False,
         },

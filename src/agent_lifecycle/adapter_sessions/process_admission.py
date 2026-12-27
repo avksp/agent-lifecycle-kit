@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
 
-from agent_lifecycle.accounting.contracts import EvidenceRef, Operation
+from agent_lifecycle.accounting.contracts import EvidenceRef, Operation, digest
 from agent_lifecycle.accounting.journal import (
     Journal,
     JournalUnavailable,
@@ -143,11 +143,12 @@ class JournalPreparationAdmission:
     max_prefix_rows: int = 4096
     max_prefix_bytes: int = 16 * 1024 * 1024
 
-    def _prefix(self) -> dict[str, Any]:
+    def _prefix(self, *, historical: bool = False) -> dict[str, Any]:
         op = self.operation
         try:
             projection = self.journal.snapshot(op.budget_scope_id)
-            if projection.qualification != "QUALIFIED" or projection.gate_status != "READY":
+            allowed = {"READY", "INCOMPLETE", "BOUND_BROKEN"} if historical else {"READY"}
+            if projection.qualification != "QUALIFIED" or projection.gate_status not in allowed:
                 raise ValueError("Journal is not ready and qualified")
             revision = projection.journal_revision
             return self.journal.bounded_prefix(
@@ -162,6 +163,35 @@ class JournalPreparationAdmission:
                 "PREPARATION_HISTORY_UNAVAILABLE",
                 "Complete current ready journal prefix unavailable",
             ) from exc
+
+    def require_recorded_dispatch(self) -> None:
+        """Check prior preparation evidence only. Never requalify or grant a launch."""
+        events = self._prefix(historical=True)["events"]
+        op = self.operation
+        try:
+            if events[0]["kind"] != "OPEN":
+                raise ValueError("Missing native opening")
+            records = []
+            for event in events[1:]:
+                kind = event["kind"]
+                if kind not in {"RESERVE", "CLAIM", "DISPATCH"}:
+                    continue
+                data = json.loads(event["payload"])
+                binding = data["operation"] if kind == "RESERVE" else data
+                if binding["operation_id"] == op.operation_id:
+                    records.append((kind, binding))
+            if [k for k, _ in records] != ["RESERVE", "CLAIM", "DISPATCH"]:
+                raise ValueError("Missing or ambiguous preparation history")
+            reserve, claim, dispatch = (record for _, record in records)
+            proof = EvidenceRef(**dispatch["proof"])
+            if (
+                digest(reserve) != op.binding_digest
+                or claim["claim_id"] != "preparation:" + op.dispatch_key
+                or proof.ref != "preparation:dispatch"
+            ):
+                raise ValueError("Dispatch binding mismatch")
+        except (KeyError, ValueError, TypeError, IndexError) as exc:
+            raise LifecycleError("PREPARATION_HISTORY_UNAVAILABLE", "Recorded dispatch unavailable") from exc
 
     def _current(self) -> tuple[dict[str, Any], dict[str, Any], int]:
         op = self.operation

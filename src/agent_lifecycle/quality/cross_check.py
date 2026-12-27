@@ -111,7 +111,7 @@ def build_cross_check_receipt(
     profile: dict[str, Any],
     subject: dict[str, Any],
     reviewer: dict[str, Any],
-    budget_usage: dict[str, int],
+    budget_usage: dict[str, int | None],
     findings: list[dict[str, Any]] | None = None,
     blocking: bool = False,
     live_calls_started: bool = False,
@@ -280,8 +280,9 @@ def require_cross_check_receipt_pass(validation: dict[str, Any]) -> dict[str, An
 
 def review_budget_warnings(usage: Any, cap: Any) -> list[dict[str, Any]]:
     """Report known excess once per counter. Admission to future work is separate."""
-    if not isinstance(usage, dict) or not isinstance(cap, dict):
+    if not isinstance(usage, dict):
         return []
+    cap = cap if isinstance(cap, dict) else {}
     warnings = []
     for field in sorted(USAGE_KEYS):
         actual = usage.get(field)
@@ -296,6 +297,9 @@ def review_budget_warnings(usage: Any, cap: Any) -> list[dict[str, Any]]:
                     "excess": actual - limit,
                 }
             )
+    missing = sorted(key for key in USAGE_KEYS if usage.get(key) is None)
+    if missing:
+        warnings.append({"code": "cross-check-budget-usage-unavailable", "fields": missing})
     return warnings
 
 
@@ -317,20 +321,20 @@ def _resource_cap(value: dict[str, int], *, code: str) -> dict[str, int]:
     return dict(sorted(result.items()))
 
 
-def _budget_usage(value: dict[str, int], *, code: str) -> dict[str, int]:
+def _budget_usage(value: dict[str, int | None], *, code: str) -> dict[str, int | None]:
     if not isinstance(value, dict):
         raise LifecycleError(code, "budgetUsage must be an object")
-    result: dict[str, int] = {}
+    result: dict[str, int | None] = {}
     for key in value:
         if key in MONEY_KEYS:
             raise LifecycleError(code, "budgetUsage must not use monetary fields")
         if key not in USAGE_KEYS:
             raise LifecycleError(code, "budgetUsage field is unsupported", {"field": key})
         item = value[key]
-        if not isinstance(item, int) or isinstance(item, bool) or item < 0:
-            raise LifecycleError(code, "budgetUsage values must be non-negative integers", {"field": key})
+        if item is not None and (type(item) is not int or item < 0):
+            raise LifecycleError(code, "budgetUsage values must be non-negative integers or null", {"field": key})
         result[key] = item
-    return {key: result.get(key, 0) for key in sorted(USAGE_KEYS)}
+    return {key: result.get(key) for key in sorted(USAGE_KEYS)}
 
 
 def _independence_policy(*, required: bool, dimensions: list[str] | None) -> dict[str, Any]:
@@ -455,7 +459,7 @@ def _validate_budget_usage(value: Any, blockers: list[dict[str, Any]]) -> None:
             blockers.append({"code": "cross-check-money-usage-not-allowed", "field": key})
         elif key not in USAGE_KEYS:
             blockers.append({"code": "cross-check-budget-usage-unsupported", "field": key})
-        elif not isinstance(item, int) or isinstance(item, bool) or item < 0:
+        elif item is not None and (type(item) is not int or item < 0):
             blockers.append({"code": "cross-check-budget-usage-value-invalid", "field": key})
 
 

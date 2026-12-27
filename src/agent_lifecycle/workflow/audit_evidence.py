@@ -6,10 +6,13 @@ import os
 import stat
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from typing import cast as _validated_cast
 
-from agent_lifecycle.changesets.snapshot import capture_task_change_set
+from agent_lifecycle.changesets import require_current_task_change_set
+from agent_lifecycle.changesets.git_io import run_bounded_command
+from agent_lifecycle.changesets.git_meta import LinkedGitSource
+from agent_lifecycle.changesets.snapshot import capture_task_change_set, read_bound_product_entry
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_json_object
 from agent_lifecycle.contracts.canonical import sha256_hex
 from agent_lifecycle.contracts.evidence_receipt_schemas import (
@@ -19,7 +22,8 @@ from agent_lifecycle.contracts.evidence_receipt_schemas import (
 )
 from agent_lifecycle.contracts.paths import normalize_repo_path, read_stable_repository_file
 from agent_lifecycle.quality.validation_ladder import require_release_full_validation_receipt
-from agent_lifecycle.workflow.artifacts import artifact_identity
+from agent_lifecycle.workflow.artifacts import artifact_identity, evidence_artifact_path, require_artifact_identity
+from agent_lifecycle.workflow.source_worktree import capture_attempt_product, hold_attempt_source_worktree
 
 
 def has_typed_evidence(entries: Any) -> bool:
@@ -65,13 +69,7 @@ def _log_paths(entries: list[Any], required: list[str], attempt: Any) -> dict[st
         if not isinstance(item, dict) or item.get("id") not in required:
             continue
         key = item["id"]
-        path = item.get("artifactPath")
-        if not isinstance(path, str):
-            raise LifecycleError("evidence-contract-invalid", "required log has no artifactPath")
-        if "{attempt}" in path:
-            if type(attempt) is not int or attempt < 1:
-                raise LifecycleError("evidence-contract-invalid", "log requires a current attempt")
-            path = path.replace("{attempt}", str(attempt))
+        path = evidence_artifact_path(item.get("artifactPath"), attempt)
         rel = normalize_repo_path(path, label="evidence log")
         if key in paths.values() or rel in paths:
             raise LifecycleError("evidence-id-duplicate", "required log ID or path is duplicated")
@@ -114,6 +112,8 @@ def validate_task_evidence_paths(
     result_identity: dict[str, Any],
     snapshot: dict[str, Any] | None,
     evidence_paths: list[str],
+    *,
+    execution: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Check log coverage and bind typed receipts to the current task subject."""
     required = task.get("evidenceIds", [])
@@ -129,6 +129,33 @@ def validate_task_evidence_paths(
     descriptor_by_id = _typed_descriptors(entries, required)
     if snapshot is None or not isinstance(snapshot.get("snapshotHash"), str):
         raise LifecycleError("evidence-subject-mismatch", "current task snapshot is unavailable")
+    with hold_attempt_source_worktree(root, state, task) as source:
+        return _validate_typed_task_evidence(
+            root,
+            manifest,
+            execution if execution is not None else state,
+            task,
+            result_identity,
+            snapshot,
+            evidence_paths,
+            required,
+            descriptor_by_id,
+            source,
+        )
+
+
+def _validate_typed_task_evidence(
+    root: Path,
+    manifest: dict[str, Any],
+    state: dict[str, Any],
+    task: dict[str, Any],
+    result_identity: dict[str, Any],
+    snapshot: dict[str, Any],
+    evidence_paths: list[str],
+    required: list[str],
+    descriptor_by_id: dict[str, dict[str, Any]],
+    source: LinkedGitSource | None,
+) -> dict[str, Any]:
     seen: set[str] = set()
     supplied = []
     for path in evidence_paths:
@@ -140,13 +167,19 @@ def validate_task_evidence_paths(
             raise LifecycleError("evidence-id-duplicate", "receipt evidence ID is duplicated")
         seen.add(evidence_id)
         entry = descriptor_by_id.get(evidence_id)
-        if evidence_id not in required or entry is None or rel != entry.get("artifactPath"):
+        if (
+            evidence_id not in required
+            or entry is None
+            or rel != evidence_artifact_path(entry.get("artifactPath"), task.get("attempt"))
+        ):
             raise LifecycleError("evidence-contract-invalid", "receipt path or ID is not required by the task")
         descriptor = validate_expected_evidence(entry.get("validation"))
         if descriptor["scope"] != "TASK":
             raise LifecycleError("evidence-contract-invalid", "task receipt has final scope")
         _validate_command_inventory(manifest, descriptor)
-        subject = _expected_task_evidence_subject(root, state, task, result_identity, snapshot, descriptor)
+        subject = _expected_task_evidence_subject(
+            root, state, task, result_identity, snapshot, descriptor, source=source
+        )
         candidate = classify_evidence_candidate(
             receipt, descriptor=descriptor, evidence_id=evidence_id, expected_subject=subject
         )
@@ -192,9 +225,17 @@ def _expected_task_evidence_subject(
     result_identity: dict[str, Any],
     snapshot: dict[str, Any],
     descriptor: dict[str, Any],
+    *,
+    source: LinkedGitSource | None = None,
 ) -> dict[str, Any]:
+    product = (
+        _BoundEvidenceProduct(source, {item["path"]: item for item in snapshot["entries"]})
+        if source is not None
+        else None
+    )
     components = [
-        _current_evidence_component(root, item, snapshot["changedFiles"]) for item in descriptor["components"]
+        _current_evidence_component(root, item, snapshot["changedFiles"], product=product)
+        for item in descriptor["components"]
     ]
     return {
         "packageId": state["packageId"],
@@ -215,17 +256,57 @@ def _expected_task_evidence_subject(
     }
 
 
-def _current_evidence_component(root: Path, descriptor: dict[str, Any], changed: list[str]) -> dict[str, Any]:
-    component_root = descriptor["repositoryPath"]
-    try:
-        command = subprocess.run(
-            ["git", "ls-files", "-z", "--cached"], cwd=root, capture_output=True, check=False, timeout=20
+class _BoundEvidenceProduct(NamedTuple):
+    source: LinkedGitSource
+    snapshot_entries: dict[str, dict[str, Any]]
+
+    def read(self, path: str, *, contained_symlinks: bool = False) -> dict[str, Any]:
+        entry = read_bound_product_entry(
+            self.source.root,
+            path,
+            self.source.root_identity,
+            contained_symlinks=contained_symlinks,
         )
+        pinned = self.snapshot_entries.get(path)
+        if pinned is not None and pinned != {"path": path, **entry}:
+            raise LifecycleError("evidence-subject-mismatch", "Evidence product file differs from its pinned snapshot")
+        return entry
+
+
+def _tracked_evidence_paths(root: Path, *, linked: bool) -> set[str]:
+    try:
+        if linked:
+            command = run_bounded_command(
+                ["git", "--git-dir=.git", "--work-tree=.", "ls-files", "-z", "--cached"],
+                cwd=root,
+                max_stdout_bytes=8_388_608,
+                timeout_seconds=20,
+                isolate_git_environment=True,
+            )
+        else:
+            command = subprocess.run(
+                ["git", "ls-files", "-z", "--cached"], cwd=root, capture_output=True, check=False, timeout=20
+            )
         tracked = {item.decode("utf-8") for item in command.stdout.split(b"\0") if item}
-    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
-        raise LifecycleError("evidence-subject-mismatch", "tracked source inventory is unavailable") from None
+    except (OSError, LifecycleError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
+        raise LifecycleError("evidence-subject-mismatch", "tracked source inventory is unavailable") from exc
     if command.returncode or len(command.stdout) > 8_388_608:
         raise LifecycleError("evidence-subject-mismatch", "tracked source inventory is unavailable")
+    return tracked
+
+
+def _current_evidence_component(
+    root: Path,
+    descriptor: dict[str, Any],
+    changed: list[str],
+    *,
+    product: _BoundEvidenceProduct | None = None,
+) -> dict[str, Any]:
+    component_root = descriptor["repositoryPath"]
+    tracked = _tracked_evidence_paths(
+        product.source.root if product is not None else root,
+        linked=product is not None,
+    )
     paths = sorted(
         path
         for path in tracked.union(changed)
@@ -237,44 +318,50 @@ def _current_evidence_component(root: Path, descriptor: dict[str, Any], changed:
     total_bytes = 0
     for path in paths:
         normalized = normalize_repo_path(path, label="evidence source")
-        candidate = root / normalized
-        try:
-            mode = candidate.lstat().st_mode
-        except OSError:
-            raise LifecycleError("evidence-subject-mismatch", "source inventory file is unavailable") from None
-        if stat.S_ISLNK(mode):
-            try:
-                target = str(candidate.readlink())
-                resolved = candidate.resolve(strict=True)
-            except OSError:
-                raise LifecycleError("evidence-subject-mismatch", "source symlink is unavailable") from None
-            if not resolved.is_relative_to(root.resolve()):
-                raise LifecycleError("evidence-subject-mismatch", "source symlink escapes repository")
-            data = os.fsencode(target)
-            entry_mode = "120000"
-        elif stat.S_ISREG(mode):
-            data = read_stable_repository_file(root, normalized, max_bytes=64 * 1024 * 1024, label="evidence source")
-            entry_mode = "100755" if mode & stat.S_IXUSR else "100644"
-        else:
-            raise LifecycleError("evidence-subject-mismatch", "unsupported source inventory file")
-        total_bytes += len(data)
+        entry_mode, entry_digest, size = _evidence_source_entry(root, normalized, product)
+        total_bytes += size
         if total_bytes > 512 * 1024 * 1024:
             raise LifecycleError("evidence-subject-mismatch", "source inventory exceeds byte limit")
-        inventory.append({"path": normalized, "mode": entry_mode, "sha256": sha256_hex(data)})
+        inventory.append({"path": normalized, "mode": entry_mode, "sha256": entry_digest})
     content = canonical_digest(inventory)
     build_path = descriptor["buildArtifactPath"]
     return {
         "id": descriptor["id"],
-        "commitOid": _current_git_commit(root),
+        "commitOid": product.source.head if product is not None else _current_git_commit(root),
         "contentDigest": content,
-        "buildDigest": sha256_hex(
-            read_stable_repository_file(root, build_path, max_bytes=64 * 1024 * 1024, label="evidence build")
-        )
+        "buildDigest": _evidence_file_digest(root, build_path, product, "evidence build")
         if build_path is not None
         else content,
-        "configurationDigest": _path_inventory_digest(root, descriptor["configurationPaths"]),
-        "oracleDigest": _path_inventory_digest(root, descriptor["oraclePaths"]),
+        "configurationDigest": _path_inventory_digest(root, descriptor["configurationPaths"], product=product),
+        "oracleDigest": _path_inventory_digest(root, descriptor["oraclePaths"], product=product),
     }
+
+
+def _evidence_source_entry(root: Path, path: str, product: _BoundEvidenceProduct | None) -> tuple[str, str, int]:
+    if product is not None:
+        entry = product.read(path, contained_symlinks=True)
+        if entry["kind"] == "missing":
+            raise LifecycleError("evidence-subject-mismatch", "source inventory file is unavailable")
+        return entry["mode"], entry["sha256"], entry["bytes"]
+    candidate = root / path
+    try:
+        mode = candidate.lstat().st_mode
+    except OSError:
+        raise LifecycleError("evidence-subject-mismatch", "source inventory file is unavailable") from None
+    if stat.S_ISLNK(mode):
+        try:
+            target = str(candidate.readlink())
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            raise LifecycleError("evidence-subject-mismatch", "source symlink is unavailable") from None
+        if not resolved.is_relative_to(root.resolve()):
+            raise LifecycleError("evidence-subject-mismatch", "source symlink escapes repository")
+        data = os.fsencode(target)
+        return "120000", sha256_hex(data), len(data)
+    if not stat.S_ISREG(mode):
+        raise LifecycleError("evidence-subject-mismatch", "unsupported source inventory file")
+    data = read_stable_repository_file(root, path, max_bytes=64 * 1024 * 1024, label="evidence source")
+    return "100755" if mode & stat.S_IXUSR else "100644", sha256_hex(data), len(data)
 
 
 def _current_git_commit(root: Path) -> str:
@@ -290,16 +377,21 @@ def _current_git_commit(root: Path) -> str:
     return value
 
 
-def _path_inventory_digest(root: Path, paths: list[str]) -> str:
+def _evidence_file_digest(root: Path, path: str, product: _BoundEvidenceProduct | None, label: str) -> str:
+    if product is not None:
+        entry = product.read(path)
+        if entry["kind"] != "file":
+            raise LifecycleError("evidence-subject-mismatch", f"{label} is not a regular file")
+        return entry["sha256"]
+    return sha256_hex(read_stable_repository_file(root, path, max_bytes=64 * 1024 * 1024, label=label))
+
+
+def _path_inventory_digest(root: Path, paths: list[str], *, product: _BoundEvidenceProduct | None = None) -> str:
     return canonical_digest(
         [
             {
                 "path": path,
-                "sha256": sha256_hex(
-                    read_stable_repository_file(
-                        root, path, max_bytes=64 * 1024 * 1024, label="evidence configuration or oracle"
-                    )
-                ),
+                "sha256": _evidence_file_digest(root, path, product, "evidence configuration or oracle"),
             }
             for path in paths
         ]
@@ -465,12 +557,31 @@ def _capture_release_current_tree(
     )
     inventory = capture_task_change_set(root, baseline=source_revision, write_paths=write_paths)
     changed_paths = inventory["allChangedFiles"]
+    products = []
+    for task in state.get("tasks", []):
+        if not isinstance(task, dict) or task.get("status") != "ACCEPTED":
+            continue
+        product = capture_attempt_product(root, state, task)
+        if product is None:
+            continue
+        if product["baselineSha"] != inventory["baselineSha"]:
+            raise LifecycleError("release-product-mismatch", "Accepted task and release baselines differ")
+        result = require_artifact_identity(root, task["result"], label="accepted task result")
+        require_current_task_change_set(result, product)
+        products.extend(product["entries"])
     current = capture_task_change_set(root, baseline=source_revision, write_paths=changed_paths)
     if current["allChangedFiles"] != changed_paths or current["changedFiles"] != changed_paths:
         raise LifecycleError(
             "release-full-validation-tree-race",
             "repository changes moved while the release-full tree identity was captured",
         )
+    if products:
+        observed = {entry["path"]: entry for entry in current["entries"]}
+        for entry in products:
+            if observed.get(entry["path"]) != entry:
+                raise LifecycleError(
+                    "release-product-mismatch", "Release differs from an accepted task product", {"path": entry["path"]}
+                )
     body = {
         "schemaVersion": "agent-release-current-tree.v1",
         "baselineSha": current["baselineSha"],

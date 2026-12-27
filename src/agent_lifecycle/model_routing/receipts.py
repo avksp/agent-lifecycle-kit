@@ -29,8 +29,10 @@ def validate_usage_receipt(
         checks.append(_normalizer_qualification_check(receipt))
     if route_decision is not None:
         checks.extend(_route_binding_checks(receipt, route_decision))
-    checks.extend(_budget_checks(receipt, budget_targets=budget_targets, route_decision=route_decision))
-    status = "PASS" if all(item["status"] == "PASS" for item in checks) else "FAIL"
+    budget = _budget_checks(receipt, budget_targets=budget_targets, route_decision=route_decision)
+    valid = all(item["status"] == "PASS" for item in checks)
+    status = "PASS" if valid and all(item["status"] in {"PASS", "UNAVAILABLE"} for item in budget) else "FAIL"
+    checks.extend(budget)
     payload = {
         "schemaVersion": "agent-lifecycle-model-usage-validation.v1",
         "status": status,
@@ -40,6 +42,9 @@ def validate_usage_receipt(
         "receiptDigest": canonical_digest(receipt),
         "checks": checks,
     }
+    missing = sorted(key for key in USAGE_METRICS if receipt["usage"].get(key) is None)
+    if missing:
+        payload["warnings"] = [{"code": "model-usage-unavailable", "fields": missing}]
     if route_decision is not None:
         payload["routeDecisionDigest"] = canonical_digest(route_decision)
     return payload
@@ -64,16 +69,12 @@ def _validate_shape(receipt: dict[str, Any]) -> None:
     usage = receipt.get("usage")
     if not isinstance(usage, dict):
         raise LifecycleError("invalid-model-usage-receipt", "usage object is required")
-    missing = sorted(
-        metric
-        for metric in USAGE_METRICS
-        if not isinstance(usage.get(metric), int) or isinstance(usage.get(metric), bool)
-    )
-    if missing:
-        raise LifecycleError("invalid-model-usage-receipt", "usage metrics must be integers", {"missing": missing})
-    negative = sorted(metric for metric in USAGE_METRICS if usage[metric] < 0)
-    if negative:
-        raise LifecycleError("invalid-model-usage-receipt", "usage metrics must be non-negative", {"metrics": negative})
+    for metric in sorted(USAGE_METRICS):
+        value = usage.get(metric)
+        if value is not None and (type(value) is not int or value < 0):
+            raise LifecycleError(
+                "invalid-model-usage-receipt", "expected non-negative integer or null", {"metric": metric}
+            )
     attestation = receipt.get("attestation")
     if not isinstance(attestation, dict):
         raise LifecycleError("invalid-model-usage-receipt", "attestation object is required")
@@ -193,6 +194,11 @@ def _is_digest(value: Any) -> bool:
     )
 
 
+def _cap_check(name: str, value: int | None, limit: int) -> dict[str, Any]:
+    status = "UNAVAILABLE" if value is None else "PASS" if value <= limit else "FAIL"
+    return {"id": name, "status": status, "value": value, "limit": limit}
+
+
 def _budget_checks(
     receipt: dict[str, Any],
     *,
@@ -203,14 +209,7 @@ def _budget_checks(
     usage = receipt["usage"]
     if route_decision is not None and isinstance(route_decision.get("maxBillableTokens"), int):
         limit = route_decision["maxBillableTokens"]
-        checks.append(
-            {
-                "id": "route-max-billable-tokens",
-                "status": "PASS" if usage["billableTokens"] <= limit else "FAIL",
-                "value": usage["billableTokens"],
-                "limit": limit,
-            }
-        )
+        checks.append(_cap_check("route-max-billable-tokens", usage.get("billableTokens"), limit))
     if budget_targets is None:
         return checks
     tier = receipt.get("sddTier") or (route_decision or {}).get("sddTier")
@@ -224,13 +223,5 @@ def _budget_checks(
     for metric in ("billableTokens", "cumulativeContextBytes", "toolCalls", "wallSeconds"):
         limit = hard.get(metric)
         if isinstance(limit, int):
-            checks.append(
-                {
-                    "id": f"hard-ceiling-{metric}",
-                    "status": "PASS" if usage[metric] <= limit else "FAIL",
-                    "value": usage[metric],
-                    "limit": limit,
-                    "tier": tier,
-                }
-            )
+            checks.append({**_cap_check(f"hard-ceiling-{metric}", usage.get(metric), limit), "tier": tier})
     return checks

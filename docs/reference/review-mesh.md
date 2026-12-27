@@ -316,7 +316,19 @@ review-mesh synthesize --profile profile.json --result result.json --remedy-deci
 review-mesh quorum --profile profile.json --synthesis synthesis.json --min-reviewers 1 --remedy-evidence evidence/index.json
 ```
 
-Raw imports remain unqualified candidates. The separate typed participation wrapper binds `assignmentDigest`, `rawOutputDigest`, existing `participation`, `independentEvidence` and `sessionUsageContext` under `agent-review-remedy-participation.v1` with `qualificationDigest`. Existing validators must qualify an actual successful terminal job, structured review verdict, independent producer and available scoped provider usage; self-reported identities or a hash wrapper alone are insufficient. The qualified result retains the original candidate. Fixtures are UNIT_ONLY and do not prove live execution.
+When cumulative accounting is required, supply the session-bound receipt
+and independent evidence of its source. Omitted fields and `null` inside
+`usage` are unknown and produce a warning. Preserve previously known
+counters and receipt order. Measured zeros stay zero. Missing telemetry
+grants no authority for new calls.
+
+For intermittent counters, pass the ordered history of qualified receipts
+in `sessionUsageContext.previous` through the last measurement of each counter.
+A single previous receipt still works for uninterrupted telemetry.
+The validator returns known minima in `knownUsageFloor` separately from the
+current measurements. A lower subsequent reading still fails validation.
+
+Raw imports remain unqualified candidates. The separate typed participation wrapper binds `assignmentDigest`, `rawOutputDigest`, existing `participation`, `independentEvidence` and `sessionUsageContext` under `agent-review-remedy-participation.v1` with `qualificationDigest`. Existing validators must qualify an actual successful terminal job, structured review verdict, independent producer and a scoped provider receipt; self-reported identities or a hash wrapper alone are insufficient. The qualified result retains the original candidate. Fixtures are UNIT_ONLY and do not prove live execution.
 
 The closed `agent-review-remedy-evidence.v1` index contains sorted unique `{kind,path,sha256,digest}` artifact references and `bundleDigest`. Allowed kinds are assignment, result, decision, participation, disposition, recheck, delta, dependency, validation-selection, finding-binding, finding-evidence, manifest, lock and state. Paths are portable repository-relative files; symlinks, stale bytes, wrong types, duplicates, overflows and digest mismatches refuse. It excludes itself and enclosing synthesis/quorum to avoid cycles. Limits include 256 findings/decisions, 32 results/roles, 3 proposals, 512 artifact references, 8 MiB per loaded artifact and 64 MiB total. Smaller existing caps still apply; nothing is truncated.
 

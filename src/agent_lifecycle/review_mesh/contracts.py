@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, cast
+from typing import Any
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest
 from agent_lifecycle.contracts.authority_text import require_review_text
@@ -363,29 +363,20 @@ def build_review_mesh_result(
     if usage_blockers or set(budget_usage) != USAGE_KEYS:
         raise LifecycleError("invalid-review-mesh-result", "budget usage must contain every supported resource")
     unavailable = any(value is None for value in budget_usage.values())
-    cross_receipt = None
-    if unavailable:
-        result_status = _enum(status or "FAIL", RESULT_STATUSES, "invalid-review-mesh-result", label="status")
-        independence = {"status": "NOT_PROVEN"}
-        cross_blockers = [
-            {"code": "review-mesh-result-usage-unavailable"},
-            *_live_call_policy_blockers(live_calls_started, profile),
-        ]
-    else:
-        cross_receipt = build_cross_check_receipt(
-            profile=profile["crossCheckProfile"],
-            subject=_cross_check_subject(assignment["subject"]),
-            reviewer=assignment["reviewer"],
-            budget_usage=cast(dict[str, int], dict(budget_usage)),
-            findings=findings or [],
-            blocking=assignment["blocking"],
-            live_calls_started=live_calls_started,
-            evidence_ids=assignment.get("evidenceIds", []),
-            status=status,
-        )
-        cross_blockers = validate_cross_check_receipt(cross_receipt, profile=profile["crossCheckProfile"])["blockers"]
-        result_status = cross_receipt["status"]
-        independence = dict(cross_receipt["independence"])
+    cross_receipt = build_cross_check_receipt(
+        profile=profile["crossCheckProfile"],
+        subject=_cross_check_subject(assignment["subject"]),
+        reviewer=assignment["reviewer"],
+        budget_usage=budget_usage,
+        findings=findings or [],
+        blocking=assignment["blocking"],
+        live_calls_started=live_calls_started,
+        evidence_ids=assignment.get("evidenceIds", []),
+        status=status,
+    )
+    cross_blockers = validate_cross_check_receipt(cross_receipt, profile=profile["crossCheckProfile"])["blockers"]
+    result_status = cross_receipt["status"]
+    independence = dict(cross_receipt["independence"])
     independence_requirement = assignment.get("independenceRequirement")
     independence_blockers = result_independence_blockers(
         requirement=independence_requirement,
@@ -416,7 +407,6 @@ def build_review_mesh_result(
         body["warnings"] = warnings
     if unavailable:
         body["budgetUsageStatus"] = "UNAVAILABLE"
-        body["roundParticipation"] = {"eligible": False, "reasonCode": "budget-usage-unavailable"}
         body["liveCallsStarted"] = live_calls_started
     if session_check is not None and session_usage_context is not None:
         body["sessionUsage"] = dict(session_usage_context["receipt"])
@@ -918,16 +908,19 @@ def _result_cross_validation(result: dict[str, Any], profile: dict[str, Any] | N
     blockers: list[dict[str, Any]] = []
     unavailable = result.get("budgetUsageStatus") == "UNAVAILABLE"
     _validate_budget_usage(result.get("budgetUsage"), blockers, prefix="review-mesh-result", allow_unknown=unavailable)
-    if unavailable:
-        blockers.append({"code": "review-mesh-result-usage-unavailable"})
-        blockers.extend(_live_call_policy_blockers(result.get("liveCallsStarted"), profile))
-        participation = result.get("roundParticipation")
-        if not isinstance(participation, dict) or participation.get("eligible") is not False:
-            blockers.append({"code": "review-mesh-result-unavailable-participation"})
     cross_receipt = result.get("crossCheckReceipt")
-    if not isinstance(cross_receipt, dict) and not (unavailable and cross_receipt is None):
+    if unavailable:
+        blockers.extend(_live_call_policy_blockers(result.get("liveCallsStarted"), profile))
+        usage = result.get("budgetUsage")
+        if not isinstance(usage, dict) or None not in usage.values():
+            blockers.append({"code": "review-mesh-result-usage-status-mismatch"})
+        if isinstance(cross_receipt, dict) and result.get("liveCallsStarted") is not cross_receipt.get(
+            "liveCallsStarted"
+        ):
+            blockers.append({"code": "review-mesh-result-live-calls-mismatch"})
+    if not isinstance(cross_receipt, dict):
         blockers.append({"code": "review-mesh-result-cross-check-receipt-invalid"})
-    elif isinstance(cross_receipt, dict):
+    else:
         cross_profile = profile.get("crossCheckProfile") if isinstance(profile, dict) else None
         cross_validation = validate_cross_check_receipt(cross_receipt, profile=cross_profile)
         if cross_validation["status"] != "PASS":

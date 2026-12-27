@@ -116,7 +116,7 @@ def import_review_mesh_result(
         session_usage_context=session_usage_context,
         assignment=assignment,
     )
-    validation = _readable_import_validation(validation, normalized, unproven_independence, policy)
+    validation = _readable_import_validation(validation, unproven_independence, policy)
     require_review_mesh_result_pass(validation)
     if remedy_evidence is not None:
         if policy is None:
@@ -167,8 +167,6 @@ def _same_response_once(
 
 
 def _readable_candidate_gap(blocker: dict[str, Any], *, unproven_independence: bool) -> bool:
-    if blocker["code"] == "review-mesh-result-usage-unavailable":
-        return True
     if unproven_independence and blocker["code"] == "review-mesh-result-cross-check-invalid":
         nested = blocker["validation"]["blockers"]
         return bool(nested) and all(
@@ -480,9 +478,9 @@ def _remedy_identities(findings: list[dict[str, Any]]) -> list[Any]:
 
 
 def _readable_import_validation(
-    validation: dict[str, Any], normalized: dict[str, Any], unproven_independence: bool, policy: dict[str, Any] | None
+    validation: dict[str, Any], unproven_independence: bool, policy: dict[str, Any] | None
 ) -> dict[str, Any]:
-    if normalized.get("budgetUsageStatus") == "UNAVAILABLE" or unproven_independence or policy is not None:
+    if unproven_independence or policy is not None:
         # Return readable candidates only for these expected proof gaps. The
         # public validator still rejects them; other validation errors survive.
         validation = {

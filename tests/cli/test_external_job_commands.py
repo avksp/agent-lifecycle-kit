@@ -75,6 +75,14 @@ class ExternalJobCliTests(unittest.TestCase):
         self.assertEqual(recover_code, 0, recovered)
         self.assertEqual(recovered["result"], run_payload["result"])
         self.assertEqual(run_payload["result"]["state"], "SUCCEEDED")
+        for view in (run_payload, status_payload, recovered):
+            self.assertIsNone(view["result"]["usage"]["reportedTokens"])
+            self.assertIsNone(view["result"]["usage"]["costMicros"])
+            self.assertEqual(view["jobStatus"]["usage"], view["result"]["usage"])
+            self.assertEqual(
+                view["warnings"],
+                [{"code": "external-job-usage-unavailable", "fields": ["costMicros", "reportedTokens"]}],
+            )
         self.assertEqual(status_payload["viewDigest"], run_payload["viewDigest"])
         self.assertEqual(cancel_payload["status"], "NOT_REQUIRED")
         self.assertNotIn(str(job_root), str(run_payload))

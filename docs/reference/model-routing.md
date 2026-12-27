@@ -157,8 +157,10 @@ Model-backed operations must produce
 - `wallSeconds`
 
 `model usage-check` validates host attestation, route binding and budget
-ceilings. In workflow execution, missing, unattested or lineage-drifted usage
-blocks `workflow task-result` before a task can enter review.
+ceilings. A missing receipt, failed host attestation or lineage mismatch
+blocks `workflow task-result`. Omitted or null metrics inside `usage` produce a
+warning. A cap check with no measurement reports `UNAVAILABLE`. Recording the
+result neither certifies compliance with that cap nor authorizes another call.
 
 Host-local parsers may emit the same receipt as a bound sidecar without
 changing the host-operation schema. Core aggregation treats it as attested only

@@ -8,7 +8,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-from agent_lifecycle.contracts.authority_io import _parent, authority_location
+from agent_lifecycle.contracts.authority_io import AuthorityDescendantMissing, _Directory, _parent, authority_location
 from agent_lifecycle.contracts.authority_text import require_authority_text
 from agent_lifecycle.contracts.errors import LifecycleError
 from agent_lifecycle.contracts.paths import is_under_repo_path, normalize_repo_path
@@ -35,7 +35,13 @@ def normalize_authority_path(path: str, *, label: str = "authority path") -> str
     return normalize_repo_path(path, label=label)
 
 
-def is_under_authority_path(path: str, root: str, *, operation_root: Path | None = None) -> bool:
+def is_under_authority_path(
+    path: str,
+    root: str,
+    *,
+    operation_root: Path | None = None,
+    expected_root_identity: tuple[int, int] | None = None,
+) -> bool:
     """Compare names without rewriting I/O paths or assuming volume-wide case rules.
 
     Without an operation root this is an offline NFC comparison, not filesystem
@@ -57,37 +63,27 @@ def is_under_authority_path(path: str, root: str, *, operation_root: Path | None
         if unicodedata.normalize("NFC", observed) == unicodedata.normalize("NFC", declared):
             continue
         parent = "/".join(observed_parts[:index])
-        if not _same_filesystem_name(anchor, parent, observed, declared):
+        same = (
+            _same_filesystem_name(anchor, parent, observed, declared)
+            if expected_root_identity is None
+            else _same_filesystem_name(anchor, parent, observed, declared, expected_root_identity)
+        )
+        if not same:
             return False
     return True
 
 
-def _same_filesystem_name(root: Path, parent_name: str, left: str, right: str) -> bool:
+def _same_filesystem_name(
+    root: Path, parent_name: str, left: str, right: str, expected_root_identity: tuple[int, int] | None = None
+) -> bool:
     """Resolve this pair under the existing WS01 held-parent backend; never probe by writing."""
 
     relative = f"{parent_name}/{left}" if parent_name else left
     fold_equal = unicodedata.normalize("NFC", left).casefold() == unicodedata.normalize("NFC", right).casefold()
     try:
-        with _parent(root, relative) as (parent, _):
-            directory: int | Path
-            if parent.fd is not None and os.scandir in os.supports_fd:
-                directory = parent.fd
-            elif os.name == "nt" and parent.fd is None and parent.handle is not None:
-                # _parent holds verified directory/ancestor handles with only
-                # share-read access, excluding rename and in-place reparse writers.
-                directory = parent.path
-            else:
-                raise LifecycleError("filesystem-policy-unavailable", "held-directory comparison is unavailable")
-            identities: list[tuple[int, int, int] | None] = []
-            for name in (left, right):
-                try:
-                    info = parent.stat_child(name)
-                except FileNotFoundError:
-                    identities.append(None)
-                    continue
-                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-                    raise LifecycleError("authority-input-symlink", "authority comparison cannot follow a link")
-                identities.append((info.st_dev, info.st_ino, info.st_mode))
+        with _parent(root, relative, expected_authority_identity=expected_root_identity) as (parent, _):
+            directory = _filesystem_scandir_directory(parent)
+            identities = [_filesystem_identity(parent, name) for name in (left, right)]
             if identities == [None, None]:
                 if fold_equal:
                     raise LifecycleError("filesystem-policy-unavailable", "missing names have unknown alias semantics")
@@ -112,15 +108,49 @@ def _same_filesystem_name(root: Path, parent_name: str, left: str, right: str) -
                 if (info.st_dev, info.st_ino, info.st_mode) != expected:
                     raise LifecycleError("ambiguous-authority-path", "authority name changed during comparison")
             return True
+    except AuthorityDescendantMissing:
+        return _missing_filesystem_parent(fold_equal)
     except FileNotFoundError:
-        if not fold_equal:
-            return False
-        raise LifecycleError("filesystem-policy-unavailable", "authority parent or alias disappeared") from None
+        if expected_root_identity is not None:
+            raise LifecycleError("authority-input-changed", "Verified authority parent disappeared") from None
+        return _missing_filesystem_parent(fold_equal)
     except OSError:
         raise LifecycleError("filesystem-policy-unavailable", "authority parent cannot be inspected") from None
 
 
-def observed_authority_paths(paths: list[str], *, operation_root: Path | None = None) -> list[str]:
+def _missing_filesystem_parent(fold_equal: bool) -> bool:
+    if fold_equal:
+        raise LifecycleError("filesystem-policy-unavailable", "authority parent or alias disappeared") from None
+    return False
+
+
+def _filesystem_scandir_directory(parent: _Directory) -> int | Path:
+    if parent.fd is not None and os.scandir in os.supports_fd:
+        return parent.fd
+    elif os.name == "nt" and parent.fd is None and parent.handle is not None:
+        # _parent holds verified directory/ancestor handles with only
+        # share-read access, excluding rename and in-place reparse writers.
+        return parent.path
+    else:
+        raise LifecycleError("filesystem-policy-unavailable", "held-directory comparison is unavailable")
+
+
+def _filesystem_identity(parent: _Directory, name: str) -> tuple[int, int, int] | None:
+    try:
+        info = parent.stat_child(name)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        raise LifecycleError("authority-input-symlink", "authority comparison cannot follow a link")
+    return info.st_dev, info.st_ino, info.st_mode
+
+
+def observed_authority_paths(
+    paths: list[str],
+    *,
+    operation_root: Path | None = None,
+    expected_root_identity: tuple[int, int] | None = None,
+) -> list[str]:
     """Validate the entire observed set before scoping; retain each original name."""
 
     by_key: dict[str, str] = {}
@@ -139,7 +169,12 @@ def observed_authority_paths(paths: list[str], *, operation_root: Path | None = 
         group = case_groups.setdefault(key.casefold(), [])
         if operation_root is not None:
             for other in group:
-                if is_under_authority_path(path, other, operation_root=operation_root):
+                if is_under_authority_path(
+                    path,
+                    other,
+                    operation_root=operation_root,
+                    expected_root_identity=expected_root_identity,
+                ):
                     raise LifecycleError("ambiguous-authority-path", "observed names alias the same authority path")
         group.append(path)
     return sorted(set(paths))
@@ -151,7 +186,12 @@ def authority_paths_overlap(left: str, right: str) -> bool:
     return is_under_authority_path(left, right) or is_under_authority_path(right, left)
 
 
-def require_manifest_authority_paths(manifest: dict[str, Any], *, operation_root: Path | None = None) -> None:
+def require_manifest_authority_paths(
+    manifest: dict[str, Any],
+    *,
+    operation_root: Path | None = None,
+    expected_root_identity: tuple[int, int] | None = None,
+) -> None:
     """Reject contradictory declarations before any observed path is classified.
 
     Offline validation checks literal NFC contradictions. Filesystem alias
@@ -159,25 +199,7 @@ def require_manifest_authority_paths(manifest: dict[str, Any], *, operation_root
     Nested literal restrictions retain their existing classification precedence.
     """
 
-    workstreams = manifest.get("workstreams")
-    containers = [manifest, *(workstreams if isinstance(workstreams, list) else [])]
-    declarations: list[tuple[str, str, str]] = []
-    for index, container in enumerate(containers):
-        if not isinstance(container, dict):
-            continue
-        owner = str(container.get("id", f"container-{index}"))
-        for field in ("writes", "readOnly", "forbiddenWrites"):
-            values = container.get(field)
-            for value in values if isinstance(values, list) else []:
-                if isinstance(value, str):
-                    declarations.append(
-                        (field, owner if field == "writes" else "policy", normalize_authority_path(value))
-                    )
-        lead_owned = container.get("leadOwned")
-        for item in lead_owned if isinstance(lead_owned, list) else []:
-            if isinstance(item, dict) and isinstance(item.get("path"), str):
-                declarations.append(("leadOwned", "controller", normalize_authority_path(item["path"])))
-    declarations = sorted(set(declarations))
+    declarations = _manifest_authority_declarations(manifest)
     restrictions = {"readOnly", "forbiddenWrites"}
     for index, (left_kind, left_owner, left) in enumerate(declarations):
         for right_kind, right_owner, right in declarations[index + 1 :]:
@@ -196,10 +218,40 @@ def require_manifest_authority_paths(manifest: dict[str, Any], *, operation_root
                 continue
             if operation_root is None:
                 continue
-            if is_under_authority_path(left, right, operation_root=operation_root) or is_under_authority_path(
-                right, left, operation_root=operation_root
+            if is_under_authority_path(
+                left,
+                right,
+                operation_root=operation_root,
+                expected_root_identity=expected_root_identity,
+            ) or is_under_authority_path(
+                right,
+                left,
+                operation_root=operation_root,
+                expected_root_identity=expected_root_identity,
             ):
                 raise LifecycleError("ambiguous-authority-path", "filesystem aliases have conflicting ownership")
+
+
+def _manifest_authority_declarations(manifest: dict[str, Any]) -> list[tuple[str, str, str]]:
+    workstreams = manifest.get("workstreams")
+    containers = [manifest, *(workstreams if isinstance(workstreams, list) else [])]
+    declarations: list[tuple[str, str, str]] = []
+    for index, container in enumerate(containers):
+        if not isinstance(container, dict):
+            continue
+        owner = str(container.get("id", f"container-{index}"))
+        for field in ("writes", "readOnly", "forbiddenWrites"):
+            values = container.get(field)
+            for value in values if isinstance(values, list) else []:
+                if isinstance(value, str):
+                    declarations.append(
+                        (field, owner if field == "writes" else "policy", normalize_authority_path(value))
+                    )
+        lead_owned = container.get("leadOwned")
+        for item in lead_owned if isinstance(lead_owned, list) else []:
+            if isinstance(item, dict) and isinstance(item.get("path"), str):
+                declarations.append(("leadOwned", "controller", normalize_authority_path(item["path"])))
+    return sorted(set(declarations))
 
 
 def _existing_path_check(root: Path, name: str) -> None:

@@ -493,12 +493,35 @@ def hold_authority_read_fd(path: Path, *, root: Path | None = None) -> Iterator[
 def read_authority_bytes(path: Path, *, max_bytes: int, root: Path | None = None) -> bytes:
     """Read bounded stable bytes from the actual descriptor consumed by the caller."""
 
+    _require_authority_read_cap(max_bytes)
+    with open_authority_read(path, root=root) as handle:
+        data = _read_authority_stream(handle, max_bytes)
+    return _require_authority_read_size(data, max_bytes)
+
+
+def read_held_authority_bytes(
+    parent: _Directory, leaf: str, expected_entry: os.stat_result, *, max_bytes: int
+) -> bytes:
+    """Read bounded bytes from the leaf already observed beneath a held parent."""
+
+    _require_authority_read_cap(max_bytes)
+    with _open_authority_leaf(parent, leaf, expected_entry) as handle:
+        data = _read_authority_stream(handle, max_bytes)
+    return _require_authority_read_size(data, max_bytes)
+
+
+def _require_authority_read_cap(max_bytes: int) -> None:
     if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes <= 0:
         raise LifecycleError("invalid-authority-input-cap", "authority input cap must be positive")
-    with open_authority_read(path, root=root) as handle:
-        if os.fstat(handle.fileno()).st_size > max_bytes:
-            raise LifecycleError("authority-input-too-large", "authority input exceeds its byte limit")
-        data = handle.read(max_bytes + 1)
+
+
+def _read_authority_stream(handle: BinaryIO, max_bytes: int) -> bytes:
+    if os.fstat(handle.fileno()).st_size > max_bytes:
+        raise LifecycleError("authority-input-too-large", "authority input exceeds its byte limit")
+    return handle.read(max_bytes + 1)
+
+
+def _require_authority_read_size(data: bytes, max_bytes: int) -> bytes:
     if len(data) > max_bytes:
         raise LifecycleError("authority-input-too-large", "authority input exceeds its byte limit")
     return data

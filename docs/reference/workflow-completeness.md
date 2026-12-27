@@ -105,8 +105,11 @@ same attempt and does not invent a review artifact or erase a semantic finding.
 After a technical review interruption, check `status` in the
 `workflow continue` response. Exit code 0 with `BLOCKED` means the
 command successfully reported a pause. `reviewRecoveryEligible=true`
-only describes local eligibility to resolve the blocker. Keep the run
-paused until the external request outcome and cost are reconciled.
+only describes local eligibility to resolve the blocker. Check an unknown
+request outcome before resending. Missing usage alone does not prevent
+local progress. When token counts are unavailable, successful review
+recovery via `workflow resolve` returns `usageWarning` with
+`reportedTokens: null`. Known usage still counts toward hard limits.
 A task showing zero `reportedTokens` does not establish that the external
 review cost was zero. Sending another request requires separate approval.
 

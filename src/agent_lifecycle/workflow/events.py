@@ -91,6 +91,20 @@ def read_events(path: Path, *, require_terminated: bool = False) -> Iterator[dic
         raise
 
 
+def current_task_starts(events: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Project task starts from the current plan adoption."""
+
+    starts: dict[str, dict[str, Any]] = {}
+    for event in events.values():
+        if event["eventType"] == "plan-adopted":
+            starts.clear()
+        elif event["eventType"] == "task-started":
+            task_id = event["payload"].get("taskId")
+            if isinstance(task_id, str):
+                starts[task_id] = event
+    return starts
+
+
 def prepare_event(
     *,
     state: dict[str, Any],
