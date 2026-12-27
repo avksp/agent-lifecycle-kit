@@ -294,6 +294,11 @@ def _read_baseline_blobs(root: Path, objects: dict[str, tuple[str, str, int]]) -
     return entries
 
 
+def _link_bytes(path: Path | str, *, dir_fd: int | None = None) -> bytes:
+    # Path.readlink() normalizes the stored target, losing components such as "./".
+    return os.fsencode(os.readlink(path, dir_fd=dir_fd))
+
+
 def _current_entry(root: Path, path: str) -> dict[str, Any]:
     candidate = root.joinpath(*path.split("/"))
     _reject_parent_symlinks(root, candidate)
@@ -305,7 +310,7 @@ def _current_entry(root: Path, path: str) -> dict[str, Any]:
         raise LifecycleError("task-snapshot-read-failed", "failed to inspect a changed file") from exc
     if stat.S_ISLNK(before.st_mode):
         try:
-            target = os.fsencode(candidate.readlink())
+            target = _link_bytes(candidate)
             after = candidate.lstat()
         except OSError as exc:
             raise LifecycleError("task-snapshot-read-race", "changed symlink changed during snapshot") from exc
@@ -356,10 +361,9 @@ def read_bound_product_entry(
             try:
                 if stat.S_ISLNK(before.st_mode):
                     directory_path = parent.path / leaf
-                    target = os.readlink(leaf, dir_fd=parent.fd) if parent.fd is not None else directory_path.readlink()
+                    data = _link_bytes(leaf, dir_fd=parent.fd) if parent.fd is not None else _link_bytes(directory_path)
                     if contained_symlinks and not directory_path.resolve(strict=True).is_relative_to(root):
                         raise LifecycleError("evidence-subject-mismatch", "source symlink escapes repository")
-                    data = os.fsencode(Path(target))
                     kind, mode = "symlink", "120000"
                 elif stat.S_ISREG(before.st_mode):
                     data = read_held_authority_bytes(parent, leaf, before, max_bytes=MAX_FILE_BYTES)

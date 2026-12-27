@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 import tempfile
 import unittest
@@ -12,6 +13,23 @@ from agent_lifecycle.contracts import LifecycleError
 
 
 class TaskChangeSetSnapshotTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX link target spelling")
+    def test_symlink_snapshot_preserves_exact_target_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "file").write_bytes(b"product")
+            identity = root.stat()
+            link = root / "link"
+            for target in ("./file", "file"):
+                link.symlink_to(target)
+                entry = snapshot.read_bound_product_entry(
+                    root, "link", (identity.st_dev, identity.st_ino), contained_symlinks=True
+                )
+                self.assertEqual(entry, snapshot._current_entry(root, "link"))
+                self.assertEqual(entry["bytes"], len(os.fsencode(target)))
+                self.assertEqual(entry["sha256"], hashlib.sha256(os.fsencode(target)).hexdigest())
+                link.unlink()
+
     def test_baseline_tree_and_blob_reads_request_isolation_from_bounded_transports(self) -> None:
         root = Path("root")
         baseline = "a" * 40
@@ -93,7 +111,10 @@ class TaskChangeSetSnapshotTests(unittest.TestCase):
             _init_repo(root)
             baseline = _git(root, "rev-parse", "HEAD")
             with (
-                patch("agent_lifecycle.changesets.snapshot.changed_files", return_value=["other/caf\u00e9", "other/cafe\u0301"]),
+                patch(
+                    "agent_lifecycle.changesets.snapshot.changed_files",
+                    return_value=["other/caf\u00e9", "other/cafe\u0301"],
+                ),
                 patch("agent_lifecycle.changesets.snapshot._current_entry") as read,
                 self.assertRaises(LifecycleError) as raised,
             ):
