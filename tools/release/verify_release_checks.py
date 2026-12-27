@@ -13,6 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -141,6 +142,9 @@ def _get(path: str, *, strict_listing: bool = False) -> tuple[Any, str | None]:
                     )
             raw = response.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
+        # Preserve the original HTTP refusal even if closing the response fails.
+        with suppress(OSError, http.client.HTTPException):
+            exc.close()
         raise ProviderUnavailable(f"http-{exc.code}", f"GitHub answered {exc.code}: {path}", status=exc.code) from exc
     except (OSError, http.client.HTTPException) as exc:
         raise ProviderUnavailable("transport", f"GitHub request for {path} failed: {type(exc).__name__}") from exc

@@ -881,11 +881,13 @@ class VerifyReleaseChecksTests(unittest.TestCase):
         # Only a continuation written with the repository's number needs that number: one on the original path is
         # followed whatever GitHub would answer about the repository, here a refusal.
         runs = [_run(name, number) for number, name in enumerate(REQUIRED, 1)]
+        unused = _http_error(REPOSITORY_INFO, 403, "Forbidden")
+        self.addCleanup(unused.close)
         routes = {
             REF: _ref(),
             FIRST_PAGE: _page(*runs[:2], total=len(runs)),
             SECOND_PAGE: _page(*runs[2:], total=len(runs)),
-            REPOSITORY_INFO: _http_error(REPOSITORY_INFO, 403, "Forbidden"),
+            REPOSITORY_INFO: unused,
         }
         links = {FIRST_PAGE: f'<{vrc.API}{SECOND_PAGE}>; rel="next", <{vrc.API}{SECOND_PAGE}>; rel="last"'}
 
@@ -966,8 +968,19 @@ class VerifyReleaseChecksTests(unittest.TestCase):
                 self._refused(_passing() | {FIRST_PAGE: body}, vrc.ProviderUnavailable, code)
 
     def test_missing_tag_and_http_errors_are_refused(self) -> None:
-        self._refused({REF: _http_error(REF, 404, "Not Found")}, vrc.TagResolutionError, "tag-missing")
-        self._refused({REF: _http_error(REF, 403, "Forbidden")}, vrc.ProviderUnavailable, "http-403")
+        missing = _http_error(REF, 404, "Not Found")
+        self._refused({REF: missing}, vrc.TagResolutionError, "tag-missing")
+        self.assertTrue(missing.closed)
+        forbidden = _http_error(REF, 403, "Forbidden")
+        self._refused({REF: forbidden}, vrc.ProviderUnavailable, "http-403")
+        self.assertTrue(forbidden.closed)
+        interrupted = _http_error(REF, 403, "Forbidden")
+        try:
+            with patch.object(interrupted, "close", side_effect=OSError("close failed")) as close:
+                self._refused({REF: interrupted}, vrc.ProviderUnavailable, "http-403")
+                close.assert_called_once_with()
+        finally:
+            interrupted.close()
         self._refused({REF: OSError("connection reset")}, vrc.ProviderUnavailable, "transport")
         self._refused(
             {REF: _ref(OUTER_TAG, "tag"), OUTER: _http_error(OUTER, 404, "Not Found")},

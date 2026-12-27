@@ -8,6 +8,9 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
+
+from tests.package import run_packaging_smoke
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -136,11 +139,53 @@ class FoundationTests(unittest.TestCase):
             self.assertIn("git config --global core.autocrlf false", workflow)
             self.assertLess(workflow.index("core.autocrlf false"), workflow.index("actions/checkout"))
 
+    def test_packaging_smoke_uses_the_venv_console_directory(self) -> None:
+        venv_dir = Path("test-venv")
+        for platform_name, directory, executable in (
+            ("win32", "Scripts", "agent-lifecycle.exe"),
+            ("linux", "bin", "agent-lifecycle"),
+        ):
+            with self.subTest(platform=platform_name), mock.patch.object(run_packaging_smoke.sys, "platform", platform_name):
+                self.assertEqual(
+                    run_packaging_smoke._venv_script(venv_dir, "agent-lifecycle"),
+                    venv_dir / directory / executable,
+                )
+
     def test_release_workflow_has_packaging_smoke_producer(self) -> None:
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-        self.assertIn("python -m pip install build", workflow)
+        self.assertIn("--require-hashes --no-deps --only-binary=:all: -r tools/ci/build-requirements.txt", workflow)
+        self.assertIn("--no-deps --no-build-isolation -e .", workflow)
         self.assertIn("tests/package/run_packaging_smoke.py", workflow)
         self.assertIn("packaging-smoke.json", workflow)
+
+    def test_sdist_smoke_seals_backend_install_with_or_without_uv(self) -> None:
+        for uv_path in ("uv", None):
+            with self.subTest(uv_path=uv_path), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                artifact = root / "example.tar.gz"
+                artifact.touch()
+                with (
+                    mock.patch.object(run_packaging_smoke.shutil, "which", return_value=uv_path),
+                    mock.patch.object(run_packaging_smoke, "_run_command", return_value=0) as run,
+                    mock.patch.object(run_packaging_smoke, "_probe_type_marker", return_value=True),
+                ):
+                    result = run_packaging_smoke._check_artifact(
+                        "sdist", artifact, sys.executable, root / "venv", [], []
+                    )
+                self.assertEqual(result["status"], "PASS")
+                tool_install, artifact_install = (call.args[0] for call in run.call_args_list[1:3])
+                self.assertEqual(tool_install[0], uv_path or str(run_packaging_smoke._venv_python(root / "venv")))
+                self.assertEqual(
+                    tool_install[-5:],
+                    [
+                        "--no-deps",
+                        "--require-hashes",
+                        "--only-binary=:all:",
+                        "-r",
+                        str(ROOT / "tools/ci/build-requirements.txt"),
+                    ],
+                )
+                self.assertEqual(artifact_install[-3:], ["--no-deps", "--no-build-isolation", str(artifact)])
 
     def test_controller_unittest_runner_uses_stdlib_only(self) -> None:
         from agent_lifecycle.neutrality.test_runner import main
