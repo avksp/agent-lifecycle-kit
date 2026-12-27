@@ -96,8 +96,14 @@ class LiveProcessCaptureTests(unittest.TestCase):
         )
 
     def test_opencode_rejects_invalid_capture(self) -> None:
+        from tests.live_hosts.test_opencode_harness import _with_discovery
+
+        core = Path(__file__).resolve().parents[2] / "conformance/core"
+        payload = b'{"type":"step_finish","tokens":{"input":3,"output":2,"total":5,"cumulativeContextBytes":64},"label":"X"}'
+        control = opencode_harness.parse_opencode_jsonl(payload.decode())
+        self.assertTrue(control.has_calibration_attestation)
+        self.assertEqual(control.billable_tokens, 5)
         for stream in ("stdout", "stderr"):
-            payload = b'{"tokens":5,"label":"X"}'
             stdout = payload.replace(b"X", bytes([255])) if stream == "stdout" else payload
             stderr = bytes([255]) if stream == "stderr" else b""
             script = f"import os; os.write(1, {stdout!r}); os.write(2, {stderr!r})"
@@ -105,6 +111,32 @@ class LiveProcessCaptureTests(unittest.TestCase):
             self.assertTrue(result.process_started)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(result.stdout, "")
+
+            for calibration in (False, True):
+                with self.subTest(stream=stream, calibration=calibration), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    runner = Mock(return_value=result)
+                    options = dict(
+                        opencode_bin="opencode", worktree=root, allow_live=True,
+                        receipt_path=root / "receipt.json", diagnostic_dir=root / "diagnostics",
+                        budget_policy=BudgetPolicy(mode="local", max_invocations=100, max_wall_seconds=10),
+                        runner=_with_discovery(runner), clean_worktree_checker=lambda _: {"clean": True},
+                    )
+                    if calibration:
+                        report = opencode_harness.run_live_calibration(
+                            profile_path=core / "live-calibration-profile.v1.json",
+                            budget_targets_path=core / "budget-targets.v1.json",
+                            runs_per_scenario_cohort=1, **options,
+                        )
+                    else:
+                        report = opencode_harness.run_live_host_receipt(
+                            baseline_path=core / "adapter-baseline.v1.json", **options
+                        )
+                    self.assertEqual(report["status"], "FAIL")
+                    self.assertTrue(report["liveCallsStarted"])
+                    runner.assert_called_once()
+                    self.assertEqual(report["budgetUsage"]["billableTokens"], 0)
+                    self.assertFalse((root / "receipt.json").exists())
 
     def _check_failed_call(self, text: str | None, *, budget: bool = False, elapsed: float = 0.25) -> None:
         core = Path(__file__).resolve().parents[2] / "conformance/core"
