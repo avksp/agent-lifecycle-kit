@@ -43,7 +43,11 @@ class RecordedReworkTests(unittest.TestCase):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
                 self._record_and_replace(Path.cwd(), version)
 
-    def _record_and_replace(self, root, version):
+    def test_audit_only_rework_is_retained_without_starting_an_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            self._record_and_replace(Path.cwd(), 4, audit_only=True)
+
+    def _record_and_replace(self, root, version, *, audit_only=False):
         state, manifest, command, opts, name, audit, revision = _audit_inputs(
             self, root, False, typed=True, visible_state=version
         )
@@ -76,9 +80,17 @@ class RecordedReworkTests(unittest.TestCase):
             self.assertEqual((state.read_bytes(), journal.read_bytes()), before)
 
         refuse(request, "task-rework-verdict-required")
-        review = json.loads(path.read_bytes())
-        review.update(verdict="REWORK", findings=[{"id": "F1", "status": "open", "severity": "HIGH", "message": "fix"}])
-        path.write_bytes(canonical_bytes(review) + b"\n")
+        if audit_only:
+            # Submit a complete review but omit a required receipt from the audit.
+            index = command.index("--evidence")
+            (root / command[index + 1]).unlink()
+            del command[index : index + 2]
+        else:
+            review = json.loads(path.read_bytes())
+            review.update(
+                verdict="REWORK", findings=[{"id": "F1", "status": "open", "severity": "HIGH", "message": "fix"}]
+            )
+            path.write_bytes(canonical_bytes(review) + b"\n")
         rc, info = _run_cli(command)
         self.assertEqual(rc, 0, info)
         self.assertEqual(info["verdict"], "REWORK")
@@ -91,10 +103,10 @@ class RecordedReworkTests(unittest.TestCase):
             report.pop("reportDigest")
             report["reportDigest"] = canonical_digest(report)
             audit_path.write_bytes(canonical_bytes(report) + b"\n")
-        ids = sorted({"F1", *(f["id"] for f in report["findings"] if f["status"] == "open")})
-        self.assertGreater(len(ids), 1)
+        ids = sorted({f["id"] for f in report["findings"] if f["status"] == "open"} | (set() if audit_only else {"F1"}))
+        self.assertGreater(len(ids), 0 if audit_only else 1)
         with patch("agent_lifecycle.workflow.task_transitions.task_implementation_audit_required", return_value=True):
-            refuse(request, "implementation-audit-required")
+            refuse(request, "task-rework-verdict-required" if audit_only else "implementation-audit-required")
         request += ["--implementation-audit", audit]
         refuse([*request, "--finding-id", "F1"], "task-rework-finding-mismatch")
         rc, payload = _run_cli(request)

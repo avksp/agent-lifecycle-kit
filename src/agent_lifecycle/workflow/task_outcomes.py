@@ -65,9 +65,9 @@ def apply_task_review_outcome(
         allow_non_accepting_outcome=True,
     )
     verdict = validate_task_outcome_review(state, task, review, result=result)
-    if record_rework_only and verdict != "REWORK":
-        raise LifecycleError("task-rework-verdict-required", "Recording rework requires a REWORK review")
-    if verdict == "ACCEPTED":
+    if record_rework_only and verdict != "REWORK" and not (verdict == "ACCEPTED" and implementation_audit_path):
+        raise LifecycleError("task-rework-verdict-required", "Recording rework requires a REWORK review or audit")
+    if verdict == "ACCEPTED" and not record_rework_only:
         return accept_task(
             state_path,
             task_id=task_id,
@@ -77,7 +77,7 @@ def apply_task_review_outcome(
             implementation_audit_path=implementation_audit_path,
             reason=reason,
         )
-    if verdict == "REWORK":
+    if verdict == "REWORK" or record_rework_only:
         return rework_task(
             state_path,
             task_id=task_id,

@@ -808,8 +808,6 @@ def _rework_evidence(
     review = read_json_object(root / expected_review_path, label="task review")
     review_identity = artifact_identity(root, expected_review_path, review)
     validate_task_rework_review(state, task, review, result=result)
-    if record_only and review.get("verdict") != "REWORK":
-        raise LifecycleError("task-rework-verdict-required", "Recording rework requires a REWORK review")
     required_audit = task_implementation_audit_required(state_path, state, task)
     audit_identity: dict[str, Any] | None = None
     audit: dict[str, Any] | None = None
@@ -834,7 +832,7 @@ def _rework_evidence(
     available = set()
     if review.get("verdict") == "REWORK":
         available.update(open_finding_ids(review))
-    if audit is not None and (record_only or audit.get("verdict") == "REWORK"):
+    if audit is not None and (record_only or audit.get("verdict") in {"REWORK", "BLOCKED"}):
         available.update(open_finding_ids(audit))
     requested = _normalize_finding_ids(sorted(available) if record_only and not finding_ids else finding_ids)
     missing = sorted(set(requested).difference(available))

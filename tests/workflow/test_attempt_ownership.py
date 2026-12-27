@@ -44,6 +44,11 @@ class AttemptOwnershipTests(unittest.TestCase):
             rc, report = _run_cli(command)
             self.assertEqual(rc, 0, report)
             self.assertEqual(report["verdict"], "REWORK")
+            if version == 5:
+                report["verdict"] = "BLOCKED"
+                report.pop("reportDigest")
+                report["reportDigest"] = canonical_digest(report)
+                Path(audit).write_bytes(canonical_bytes(report) + b"\n")
             history = {
                 p: p.read_bytes()
                 for p in (
@@ -91,6 +96,8 @@ class AttemptOwnershipTests(unittest.TestCase):
             self.assertEqual(rc, 0, response)
             archived = load_state(state)["tasks"][0]["attemptHistory"][0]
             self.assertEqual("resultChangeSetEvidence" in archived, version == 5)
+            self.assertEqual(archived["findingIds"], ids)
+            self.assertEqual(load_state(state)["tasks"][0]["remediationFindingIds"], ids)
             start_task(state, **common("start2"))
             Path("src/file0.py").write_text("value = 2\nassert value == 2\n")
             rc, snapshot = _run_cli(["workflow", "task-snapshot", *opts])
