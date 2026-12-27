@@ -172,6 +172,33 @@ def safe_session_identifier(value: Any) -> str | None:
     return value
 
 
+def normalize_token_snapshot(
+    values: dict[str, Any],
+    aliases: dict[str, tuple[str, ...]],
+    *,
+    tool_calls: int,
+    wall_seconds: float,
+    session_id: str | None,
+    event_count: int,
+) -> NormalizedUsage:
+    """Retain measured zeros and derive totals only from complete input/output pairs."""
+    counters = _measurements(values, aliases)
+    if "input_tokens" in counters and "output_tokens" in counters:
+        total = counters["input_tokens"] + counters["output_tokens"]
+        total += counters.get("cache_read", 0) + counters.get("cache_write", 0)
+        counters["billable_tokens"] = max(total, counters.get("billable_tokens", 0))
+    return NormalizedUsage(
+        input_tokens=counters.get("input_tokens", 0),
+        output_tokens=counters.get("output_tokens", 0),
+        billable_tokens=counters.get("billable_tokens", 0),
+        counter_availability=frozenset(counters),
+        tool_calls=tool_calls,
+        wall_seconds=max(0.0, wall_seconds),
+        session_id=session_id,
+        event_count=event_count,
+    )
+
+
 def parse_stream_json_usage(
     source: str | bytes,
     *,
