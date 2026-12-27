@@ -10,7 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Protocol
 
-from agent_lifecycle.contracts import canonical_digest, write_json_create
+from agent_lifecycle.contracts import LifecycleError, canonical_digest, write_json_create
+from agent_lifecycle.host_protocol import NormalizedUsage
 from agent_lifecycle.model_routing import validate_host_model_profile
 
 
@@ -174,6 +175,35 @@ class BudgetPolicy:
             "maxBillableTokens": self.max_billable_tokens,
             "maxWallSeconds": self.max_wall_seconds,
         }
+
+
+def stream_usage_or_block(
+    result: CommandResult,
+    budget_policy: BudgetPolicy,
+    blockers: list[dict[str, Any]],
+    label: str,
+    host: str,
+    parse: Callable[..., NormalizedUsage],
+) -> NormalizedUsage | None:
+    failure = f"{host}-live-invocation-failed"
+    if result.returncode != 0:
+        blockers.append({"code": failure, "message": f"{label} returned {result.returncode}"})
+        return None
+    try:
+        usage = parse(result.stdout, wall_seconds=result.wall_seconds)
+    except LifecycleError as error:
+        blockers.append({"code": failure, "message": f"{label} invalid stream ({error.code})"})
+        return None
+    if not usage.has_usage_attestation:
+        blockers.append({"code": "BLOCKED_USAGE_ATTESTATION", "message": f"{label} did not expose trustworthy usage"})
+        return None
+    if budget_policy.usage_requires_cost() and usage.cost_usd is None:
+        blockers.append({
+            "code": "BLOCKED_USAGE_ATTESTATION",
+            "message": f"{label} did not expose cost accounting for USD budget reconciliation",
+        })
+        return None
+    return usage
 
 
 @dataclass

@@ -35,6 +35,7 @@ from tools.live_hosts.common import (  # noqa: E402
     dispatch_with_host_env,
     load_host_model_selection,
     run_direct_command,
+    stream_usage_or_block,
     write_model_selection_receipt,
 )
 from tools.live_hosts.json_cli_harness import (  # noqa: E402
@@ -534,17 +535,7 @@ def _validate_calibration_inputs(
 
 
 def _usage_or_block(result: CommandResult, budget_policy: BudgetPolicy, blockers: list[dict[str, Any]], label: str) -> GeminiCliUsage | None:
-    if result.returncode != 0:
-        blockers.append({"code": "gemini-cli-live-invocation-failed", "message": f"{label} returned {result.returncode}"})
-        return None
-    usage = parse_gemini_cli_stream_json(result.stdout, wall_seconds=result.wall_seconds)
-    if not usage.has_usage_attestation:
-        blockers.append({"code": "BLOCKED_USAGE_ATTESTATION", "message": f"{label} did not expose trustworthy usage"})
-        return None
-    if budget_policy.usage_requires_cost() and usage.cost_usd is None:
-        blockers.append({"code": "BLOCKED_USAGE_ATTESTATION", "message": f"{label} did not expose cost accounting for USD budget reconciliation"})
-        return None
-    return usage
+    return stream_usage_or_block(result, budget_policy, blockers, label, HOST, parse_gemini_cli_stream_json)
 
 
 def _calibration_usage_or_block(

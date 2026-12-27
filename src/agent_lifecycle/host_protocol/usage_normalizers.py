@@ -245,6 +245,10 @@ def parse_stream_json_usage(
         raise LifecycleError("usage-terminal-result-missing", "expected a terminal result event")
     if not direct_receipt:
         counters = final or snapshot
+        # BudgetTracker reads the selected snapshot before receipt serialization.
+        if "input_tokens" in counters and "output_tokens" in counters:
+            measured = counters["input_tokens"] + counters["output_tokens"]
+            counters["billable_tokens"] = max(counters.get("billable_tokens", 0), measured)
     return NormalizedUsage(
         input_tokens=counters.get("input_tokens", 0),
         output_tokens=counters.get("output_tokens", 0),
