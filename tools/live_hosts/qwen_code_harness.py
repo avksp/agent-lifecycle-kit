@@ -34,9 +34,15 @@ from tools.live_hosts.common import (  # noqa: E402
     add_host_env_args,
     dispatch_with_host_env,
     load_host_model_selection,
+    run_direct_command,
     write_model_selection_receipt,
 )
-from tools.live_hosts.json_cli_harness import require_budget_authorization, require_model_override, require_receipt_path  # noqa: E402
+from tools.live_hosts.json_cli_harness import (  # noqa: E402
+    record_post_invocation_cleanliness,
+    require_budget_authorization,
+    require_model_override,
+    require_receipt_path,
+)
 
 
 HOST = "qwen-code"
@@ -286,9 +292,10 @@ def run_live_host_receipt(
             break
         invocation_id = live_invocation_id(HOST, index, operation_name)
         result = command_runner(_operation_command(qwen_bin, worktree, operation_name, qwen_model=qwen_model, qwen_fallback_model=qwen_fallback_model, model_selection=model_selection))
-        live_calls_started = True
+        live_calls_started = live_calls_started or result.process_started
         transcript = _write_invocation_diagnostic(diagnostic_dir, operation_name, invocation_id, result)
         checks.append({"name": f"qwen-code-live-{operation_name}", "status": "PASS" if result.returncode == 0 else "FAIL", "details": {"returncode": result.returncode, "diagnostic": _display_path(transcript)}})
+        record_post_invocation_cleanliness(checks, blockers, worktree, clean_worktree_checker, f"qwen-code-post-live-{operation_name}", HOST)
         usage = _usage_or_block(result, budget_policy, blockers, operation_name)
         if usage is None:
             break
@@ -296,6 +303,8 @@ def run_live_host_receipt(
             budget_tracker.record(usage, budget_policy)
         except HarnessError as error:
             blockers.append({"code": error.code, "message": error.message})
+            break
+        if blockers:
             break
         live_operations.append(build_live_operation_record(host=HOST, name=operation_name, invocation_id=invocation_id, usage=usage, output_identity=_file_identity(transcript)))
 
@@ -386,9 +395,10 @@ def run_live_calibration(
                 invocation_id = f"qwen-code-{scenario.lower()}-{cohort}-{run_index:02d}"
                 prompt = _prompt_for_calibration(scenario, cohort, run_index)
                 result = command_runner(_calibration_command(qwen_bin, worktree, prompt, qwen_model=qwen_model, qwen_fallback_model=qwen_fallback_model, model_selection=model_selection))
-                live_calls_started = True
+                live_calls_started = live_calls_started or result.process_started
                 transcript = _write_invocation_diagnostic(diagnostic_dir, f"{scenario}-{cohort}-{run_index:02d}", invocation_id, result)
                 checks.append({"name": f"qwen-code-calibration-{scenario}-{cohort}-{run_index:02d}", "status": "PASS" if result.returncode == 0 else "FAIL", "details": {"returncode": result.returncode, "diagnostic": _display_path(transcript)}})
+                record_post_invocation_cleanliness(checks, blockers, worktree, clean_worktree_checker, f"qwen-code-post-calibration-{scenario}-{cohort}-{run_index:02d}", HOST)
                 usage = _calibration_usage_or_block(
                     result,
                     budget_policy,
@@ -402,6 +412,8 @@ def run_live_calibration(
                     budget_tracker.record(usage, budget_policy)
                 except HarnessError as error:
                     blockers.append({"code": error.code, "message": error.message})
+                    break
+                if blockers:
                     break
                 runs.append({"runId": invocation_id, "scenarioId": scenario, "cohort": cohort, "usageAttested": True, "qualityStatus": "PASS", "usage": usage.to_calibration_usage()})
             if blockers:
@@ -483,25 +495,12 @@ def check_clean_worktree(worktree: Path) -> dict[str, Any]:
 
 
 def run_command_capture(command: list[str], *, cwd: Path | None = None, timeout_seconds: float | None = None) -> CommandResult:
-    started = time.monotonic()
-    try:
-        result = subprocess.run(
-            command,
-            cwd=cwd,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout_seconds,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as error:
-        return CommandResult(
-            returncode=124,
-            stdout=error.stdout if isinstance(error.stdout, str) else "",
-            stderr=error.stderr if isinstance(error.stderr, str) else f"timed out after {timeout_seconds} seconds",
-            wall_seconds=round(time.monotonic() - started, 3),
-        )
-    return CommandResult(returncode=result.returncode, stdout=result.stdout, stderr=result.stderr, wall_seconds=round(time.monotonic() - started, 3))
+    return run_direct_command(
+        command,
+        cwd,
+        600.0 if timeout_seconds is None else timeout_seconds,
+        max_output_bytes=_USAGE_NORMALIZER.max_artifact_bytes,
+    )
 
 
 def required_operations(baseline: dict[str, Any]) -> list[str]:

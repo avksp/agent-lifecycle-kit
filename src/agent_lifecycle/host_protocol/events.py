@@ -53,7 +53,9 @@ def validate_adapter_event_stream(events: list[dict[str, Any]]) -> dict[str, Any
 
 def require_adapter_event_stream_pass(payload: dict[str, Any]) -> dict[str, Any]:
     if payload.get("status") == "FAIL":
-        raise LifecycleError("adapter-event-validation-failed", "adapter event stream validation failed", {"validation": payload})
+        raise LifecycleError(
+            "adapter-event-validation-failed", "adapter event stream validation failed", {"validation": payload}
+        )
     return payload
 
 
@@ -78,6 +80,7 @@ def _validate_lineage(events: list[HostAdapterEvent], blockers: list[dict[str, A
                 ("adapterId", first.adapter_id, event.adapter_id),
                 ("runId", first.run_id, event.run_id),
                 ("taskId", first.task_id, event.task_id),
+                ("operationId", first.operation_id, event.operation_id),
             ]
             if expected != actual
         }
@@ -91,6 +94,11 @@ def _validate_required_events(events: list[HostAdapterEvent], blockers: list[dic
     missing_common = sorted(REQUIRED_COMMON_EVENTS - provided)
     if missing_common:
         blockers.append({"code": "adapter-event-required-missing", "eventTypes": missing_common})
+    for kind in ("session.started", "task.launched"):
+        if event_types.count(kind) > 1:
+            blockers.append({"code": "adapter-event-duplicate-start", "eventType": kind})
+    if not missing_common and event_types.index("session.started") > event_types.index("task.launched"):
+        blockers.append({"code": "adapter-event-start-order"})
     terminals = [event.event_type for event in events if event.event_type in TERMINAL_EVENTS]
     if len(terminals) != 1:
         blockers.append({"code": "adapter-event-terminal-count", "terminalEvents": terminals})
@@ -158,9 +166,13 @@ def _validate_event_payloads(events: list[HostAdapterEvent], blockers: list[dict
                 blockers.append({"code": "adapter-event-exit-code-missing", "eventId": event.event_id})
                 continue
             if event.status == "PASS" and exit_code != 0:
-                blockers.append({"code": "adapter-event-command-status-mismatch", "eventId": event.event_id, "exitCode": exit_code})
+                blockers.append(
+                    {"code": "adapter-event-command-status-mismatch", "eventId": event.event_id, "exitCode": exit_code}
+                )
             if event.status == "FAIL" and exit_code == 0:
-                blockers.append({"code": "adapter-event-command-status-mismatch", "eventId": event.event_id, "exitCode": exit_code})
+                blockers.append(
+                    {"code": "adapter-event-command-status-mismatch", "eventId": event.event_id, "exitCode": exit_code}
+                )
             if exit_code != 0 or event.status == "FAIL":
                 command_failures.append(event.event_id)
         if event.event_type == "writes.summarized" and not isinstance(event.payload.get("changedFiles"), list):

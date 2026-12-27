@@ -10,9 +10,12 @@ validates portable event receipts and lifecycle state; the portable receipt
 stays neutral.
 
 An event stream must validate with `agent-adapter-event-stream-validation.v1`.
-Completed streams include session start, task launch, command completion,
-write summary and task completion. Blocked streams end with `task.blocked`
-instead of pretending the task completed.
+Each stream covers one operation. Use the same `operationId` throughout.
+Emit `session.started` and `task.launched` once each, in that order.
+Usage events may occur between them. Multiple commands may belong to
+that launch. End the stream
+with exactly one `task.completed` or `task.blocked` event. A completed stream
+also requires a command completion and a write summary.
 
 `agent-adapter-event-stream-receipt.v1` binds the validated stream to the
 adapter descriptor digest, event stream digest, lineage, event count and

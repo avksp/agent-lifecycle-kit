@@ -189,7 +189,7 @@ def run_live_host_receipt(
             break
         invocation_id = live_invocation_id(host, index, operation_name)
         result = command_runner(command_for_operation(operation_name))
-        live_calls_started = True
+        live_calls_started = live_calls_started or result.process_started
         transcript = write_invocation_diagnostic(diagnostic_dir, operation_name, invocation_id, result, diagnostic_schema)
         checks.append({"name": f"{host}-live-{operation_name}", "status": "PASS" if result.returncode == 0 else "FAIL", "details": {"returncode": result.returncode, "diagnostic": display_path(transcript)}})
         record_process_receipt_status(result, blockers, checks, f"{host}-process-{operation_name}")
@@ -292,7 +292,7 @@ def run_live_calibration(
                 invocation_id = f"{host}-{scenario.lower()}-{cohort}-{run_index:02d}"
                 prompt = prompt_for_calibration(host, scenario, cohort, run_index)
                 result = command_runner(command_for_prompt(prompt))
-                live_calls_started = True
+                live_calls_started = live_calls_started or result.process_started
                 transcript = write_invocation_diagnostic(diagnostic_dir, f"{scenario}-{cohort}-{run_index:02d}", invocation_id, result, diagnostic_schema)
                 checks.append({"name": f"{host}-calibration-{scenario}-{cohort}-{run_index:02d}", "status": "PASS" if result.returncode == 0 else "FAIL", "details": {"returncode": result.returncode, "diagnostic": display_path(transcript)}})
                 record_process_receipt_status(result, blockers, checks, f"{host}-process-{scenario}-{cohort}-{run_index:02d}")
@@ -540,6 +540,7 @@ def run_command_capture(command: list[str], *, cwd: Path | None = None, timeout_
         stdout=str(result.get("stdout", "")),
         stderr=str(result.get("stderr", "")),
         wall_seconds=round(time.monotonic() - started, 3),
+        process_started=result.get("processStarted") is True,
         process_receipt=result.get("processReceipt") if isinstance(result.get("processReceipt"), dict) else None,
     )
 

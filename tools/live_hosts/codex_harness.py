@@ -19,6 +19,7 @@ if str(SRC) not in sys.path:
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, sha256_hex  # noqa: E402
 from agent_lifecycle.host_protocol import HostOperationReceipt, HostOperationRequest  # noqa: E402
 from agent_lifecycle.host_protocol.contracts import require_host_identifiers  # noqa: E402
+from agent_lifecycle.host_protocol.usage_normalizers import MAX_USAGE_ARTIFACT_BYTES  # noqa: E402
 from tools.live_hosts.common import (  # noqa: E402
     BudgetPolicy,
     BudgetTracker,
@@ -27,11 +28,12 @@ from tools.live_hosts.common import (  # noqa: E402
     HostModelSelection,
     add_host_env_args,
     dispatch_with_host_env,
+    run_direct_command,
     load_host_model_selection,
     write_model_selection_receipt,
 )
 from tools.live_hosts.adapter_module_loader import live_identifier_gate, live_invocation_id  # noqa: E402
-from tools.live_hosts.json_cli_harness import parse_jsonl_usage, require_model_override  # noqa: E402
+from tools.live_hosts.json_cli_harness import record_post_invocation_cleanliness, parse_jsonl_usage, require_model_override  # noqa: E402
 
 
 HOST = "codex"
@@ -365,7 +367,8 @@ def run_live_host_receipt(
             _prompt_for_operation(operation_name),
         ]
         result = runner(command)
-        live_calls_started = True
+        live_calls_started = live_calls_started or result.process_started
+        record_post_invocation_cleanliness(checks, blockers, worktree, clean_worktree_checker, f"{HOST}-post-{invocation_id}", HOST)
         transcript = _write_invocation_diagnostic(diagnostic_dir, operation_name, invocation_id, result)
         checks.append(
             {
@@ -388,6 +391,8 @@ def run_live_host_receipt(
             budget_tracker.record(usage, budget_policy)
         except HarnessError as error:
             blockers.append({"code": error.code, "message": error.message})
+            break
+        if blockers:
             break
         live_operations.append(
             build_live_operation_record(
@@ -540,7 +545,8 @@ def run_live_calibration(
                     prompt,
                 ]
                 result = runner(command)
-                live_calls_started = True
+                live_calls_started = live_calls_started or result.process_started
+                record_post_invocation_cleanliness(checks, blockers, worktree, clean_worktree_checker, f"{HOST}-post-{invocation_id}", HOST)
                 transcript = _write_invocation_diagnostic(diagnostic_dir, f"{scenario}-{cohort}-{run_index:02d}", invocation_id, result)
                 checks.append(
                     {
@@ -565,6 +571,8 @@ def run_live_calibration(
                     budget_tracker.record(usage, budget_policy)
                 except HarnessError as error:
                     blockers.append({"code": error.code, "message": error.message})
+                    break
+                if blockers:
                     break
                 runs.append(
                     {
@@ -766,14 +774,7 @@ def _run_command(command: list[str], checks: list[dict[str, Any]], name: str) ->
 
 
 def run_command_capture(command: list[str]) -> CommandResult:
-    started = time.monotonic()
-    result = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-    return CommandResult(
-        returncode=result.returncode,
-        stdout=result.stdout,
-        stderr=result.stderr,
-        wall_seconds=round(time.monotonic() - started, 3),
-    )
+    return run_direct_command(command, None, 600.0, max_output_bytes=MAX_USAGE_ARTIFACT_BYTES)
 
 
 def _write_invocation_diagnostic(diagnostic_dir: Path, operation_name: str, invocation_id: str, result: CommandResult) -> Path:

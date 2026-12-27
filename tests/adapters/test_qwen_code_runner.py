@@ -7,15 +7,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
-from agent_lifecycle.contracts import LifecycleError  # noqa: E402
-from agent_lifecycle.host_protocol import HostOperationReceipt, HostOperationRequest  # noqa: E402
 from tools.live_hosts.common import CommandResult  # noqa: E402
 
+from agent_lifecycle.host_protocol import HostOperationReceipt, HostOperationRequest  # noqa: E402
+from tests.adapters.test_gemini_cli_runner import run_direct_usage_regression  # noqa: E402
 
 RUNNER = ROOT / "adapters/qwen-code/runner.py"
 
@@ -53,6 +52,14 @@ class QwenCodeRunnerTests(unittest.TestCase):
 
             receipt = module.run_operation(request, cwd=tmp, timeout_seconds=30, command_runner=fake_runner)
 
+            request["constraints"] = {}
+            request["inputs"] = {"providerModel": "input-model", "fallbackModel": "input-fallback"}
+            module.run_operation(request, cwd=tmp, timeout_seconds=30, command_runner=fake_runner)
+
+            request["modelRoute"]["providerModel"] = "routed-model"
+            request["modelRoute"]["fallbackModel"] = "routed-fallback"
+            module.run_operation(request, cwd=tmp, timeout_seconds=30, command_runner=fake_runner)
+
         parsed = HostOperationReceipt.from_json(receipt)
         self.assertEqual(parsed.operation_id, "qwen-runner-test")
         self.assertEqual(parsed.capability, "launch")
@@ -66,29 +73,14 @@ class QwenCodeRunnerTests(unittest.TestCase):
         self.assertNotIn("path", sidecar["sourceArtifact"])
         self.assertEqual(calls[0][0][calls[0][0].index("--model") + 1], "glm-5.2")
         self.assertEqual(calls[0][2], 30)
+        self.assertNotIn("--model", calls[1][0])
+        self.assertNotIn("--fallback-model", calls[1][0])
+        routed_argv = calls[2][0]
+        self.assertEqual(routed_argv[routed_argv.index("--model") + 1], "routed-model")
+        self.assertEqual(routed_argv[routed_argv.index("--fallback-model") + 1], "routed-fallback")
 
-    def test_run_operation_fails_closed_when_usage_is_missing(self) -> None:
-        module = _load_runner()
-        request = HostOperationRequest(
-            operation_id="qwen-runner-missing-usage",
-            capability="launch",
-            inputs={},
-            outputs=[],
-            constraints={},
-        ).to_json()
-
-        with self.assertRaises(LifecycleError) as raised:
-            module.run_operation(
-                request,
-                command_runner=lambda command, cwd, timeout_seconds: CommandResult(
-                    returncode=0,
-                    stdout=json.dumps({"type": "result", "duration_ms": 200}),
-                    stderr="",
-                    wall_seconds=0.2,
-                ),
-            )
-
-        self.assertEqual(raised.exception.code, "adapter-usage-attestation-missing")
+    def test_direct_usage(self) -> None:
+        run_direct_usage_regression(self, _load_runner())
 
 
 def _load_runner():

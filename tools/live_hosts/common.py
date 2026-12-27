@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shlex
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +15,7 @@ from agent_lifecycle.model_routing import validate_host_model_profile
 
 
 BudgetMode = str
+_DIRECT_STDERR_ALLOWANCE_BYTES = 64 * 1024
 
 
 class HarnessError(Exception):
@@ -30,6 +32,65 @@ class CommandResult:
     stderr: str
     wall_seconds: float
     process_receipt: dict[str, Any] | None = None
+    process_started: bool = True
+
+
+def run_direct_command(
+    command: list[str], cwd: Path | None, timeout_seconds: float, *, max_output_bytes: int
+) -> CommandResult:
+    """Release captures to the usage parser only after verified process completion."""
+    from agent_lifecycle.adapter_sessions.process import run_process
+
+    started = time.monotonic()
+    try:
+        result = run_process(
+            command,
+            cwd=cwd,
+            env=dict(os.environ),
+            timeout_seconds=timeout_seconds,
+            # The transport counts both raw streams, including CRLF expansion.
+            max_output_bytes=2 * max_output_bytes + _DIRECT_STDERR_ALLOWANCE_BYTES,
+            strict_utf8=True,
+        )
+    except (OSError, ValueError):
+        # Invalid launch arguments can fail before the transport owns a child.
+        return CommandResult(124, "", "", round(time.monotonic() - started, 3), process_started=False)
+
+    elapsed = round(time.monotonic() - started, 3)
+    if result.get("processStarted") is not True:
+        return CommandResult(124, "", "", elapsed, process_started=False)
+    # Report the deadline, not the platform-specific exit code from cleanup.
+    if result.get("timedOut") is True:
+        return CommandResult(124, "", "", elapsed)
+    code = result.get("exitCode")
+    cleanup = result.get("cleanup")
+    stdout, stderr = result.get("stdout"), result.get("stderr")
+    if (
+        type(code) is int
+        and code == 0
+        and result.get("status") == "PASS"
+        and result.get("timedOut") is False
+        and result.get("cancelled") is False
+        and result.get("outputLimitExceeded") is False
+        and result.get("blockers") == []
+        and isinstance(cleanup, dict)
+        and cleanup.get("status") == "PASS"
+        and cleanup.get("directChildExited") is True
+        and cleanup.get("knownDescendantsGone") is True
+        and isinstance(stdout, str)
+        and isinstance(stderr, str)
+    ):
+        # Preserve the universal newline handling of subprocess.run(text=True).
+        stdout = stdout.replace("\r\n", "\n").replace("\r", "\n")
+        if len(stdout.encode("utf-8")) > max_output_bytes:
+            return CommandResult(124, "", "", elapsed)
+        return CommandResult(
+            returncode=0,
+            stdout=stdout,
+            stderr=stderr.replace("\r\n", "\n").replace("\r", "\n"),
+            wall_seconds=elapsed,
+        )
+    return CommandResult(code if type(code) is int and code != 0 else 124, "", "", elapsed)
 
 
 @dataclass(frozen=True)
