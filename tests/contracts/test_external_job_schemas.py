@@ -14,13 +14,13 @@ from agent_lifecycle.contracts.external_job_schemas import (
     build_external_job_request,
     build_external_job_result,
     build_external_job_status,
+    validate_cumulative_session_usage,
     validate_external_job_artifact,
     validate_external_job_request,
     validate_external_job_result,
     validate_external_job_status,
 )
 from agent_lifecycle.contracts.schemas import get_schema
-from agent_lifecycle.contracts.external_job_schemas import validate_cumulative_session_usage
 
 
 def session_fixture() -> tuple[dict, dict, dict]:
@@ -106,6 +106,68 @@ class CumulativeSessionUsageTests(unittest.TestCase):
         self.assertEqual(validate_cumulative_session_usage(receipt, binding=binding, qualification=proof,
                                                          limits={"totalTokens": 174})["status"], "FAIL")
         self.assertEqual(get_schema("agent-provider-session-usage.v1")["$id"], "agent-provider-session-usage.v1")
+
+    def test_qualified_partial_session_preserves_unknown_and_checks_observed_bounds(self) -> None:
+        for usage in ({}, {"inputTokens": None}, {"cachedInputTokens": 30, "outputTokens": 6, "invocations": 0}):
+            with self.subTest(usage=usage):
+                receipt, binding, proof = session_fixture()
+                fields = set(receipt["usage"])
+                receipt["usage"] = dict(usage)
+                receipt["receiptDigest"] = canonical_digest({k: v for k, v in receipt.items() if k != "receiptDigest"})
+                proof["receiptDigest"] = receipt["receiptDigest"]
+                check = validate_cumulative_session_usage(
+                    receipt, binding=binding, qualification=proof, limits={"totalTokens": 36}
+                )
+                self.assertEqual(check["status"], "PASS", check)
+                self.assertEqual(receipt["usage"], usage)
+                self.assertEqual(check["usage"], {k: usage.get(k) for k in fields})
+                self.assertEqual(
+                    check["warnings"],
+                    [
+                        {
+                            "code": "session-usage-unavailable",
+                            "fields": sorted(k for k in fields if usage.get(k) is None),
+                        }
+                    ],
+                )
+                self.assertEqual(validate_cumulative_session_usage(receipt, binding=binding)["status"], "FAIL")
+                if usage.get("cachedInputTokens") == 30:
+                    limited = validate_cumulative_session_usage(
+                        receipt, binding=binding, qualification=proof, limits={"totalTokens": 35}
+                    )
+                    self.assertEqual(limited["status"], "FAIL")
+
+    def test_partial_session_limits_apply_together_without_guessing_the_cache_split(self) -> None:
+        receipt, binding, proof = session_fixture()
+        receipt["usage"] = {"inputTokens": 150}
+        receipt["receiptDigest"] = canonical_digest({k: v for k, v in receipt.items() if k != "receiptDigest"})
+        proof["receiptDigest"] = receipt["receiptDigest"]
+        for cap, expected in ((99, "FAIL"), (100, "PASS")):
+            check = validate_cumulative_session_usage(
+                receipt,
+                binding=binding,
+                qualification=proof,
+                limits={"cachedInputTokens": 50, "nonCachedInputTokens": cap},
+            )
+            self.assertEqual(check["status"], expected)
+            self.assertIsNone(check["usage"]["cachedInputTokens"])
+
+    def test_partial_session_still_requires_consistent_counters(self) -> None:
+        for usage in (
+            {"totalTokens": 3, "cachedInputTokens": 2, "outputTokens": 2},
+            {"inputTokens": 5, "nonCachedInputTokens": 6},
+            {"inputTokens": False},
+            {"inputTokens": -1},
+            {"unknownKey": None},
+            {"wallSeconds": "1"},
+        ):
+            with self.subTest(usage=usage):
+                receipt, binding, proof = session_fixture()
+                receipt["usage"] = usage
+                receipt["receiptDigest"] = canonical_digest({k: v for k, v in receipt.items() if k != "receiptDigest"})
+                proof["receiptDigest"] = receipt["receiptDigest"]
+                check = validate_cumulative_session_usage(receipt, binding=binding, qualification=proof)
+                self.assertEqual(check["status"], "FAIL")
 
     def test_digest_or_legacy_zero_cannot_attest_missing_usage(self) -> None:
         receipt, binding, _ = session_fixture()
@@ -257,6 +319,27 @@ class ExternalJobContractTests(unittest.TestCase):
         self.assertEqual(validation["status"], "PASS")
         self.assertFalse(validation["blockingEligible"])
         self.assertFalse(result["blockingEligible"])
+
+    def test_only_optional_provider_metrics_may_be_unknown(self) -> None:
+        request = self._request()
+        for name in ("reportedTokens", "costMicros"):
+            status = self._status(request)
+            status["usage"][name] = None
+            self._redigest(status, "statusDigest")
+            self.assertEqual(validate_external_job_status(status, request=request)["status"], "PASS")
+        for name, value in (
+            ("outputBytes", None),
+            ("artifactBytes", None),
+            ("wallMilliseconds", None),
+            ("reportedTokens", False),
+            ("costMicros", -1),
+            ("costMicros", "0"),
+        ):
+            status = self._status(request)
+            status["usage"][name] = value
+            self._redigest(status, "statusDigest")
+            validation = validate_external_job_status(status, request=request)
+            self.assertIn("external-job-usage-invalid", self._codes(validation))
 
     def test_usage_and_artifact_limits_are_enforced_after_digest_rebinding(self) -> None:
         request = self._request()

@@ -6,7 +6,6 @@ import argparse
 from pathlib import Path
 from typing import Any, cast
 
-from agent_lifecycle import __version__
 from agent_lifecycle.contracts import LifecycleError, read_json_object, write_json_create
 from agent_lifecycle.contracts.compatibility import (
     build_contract_policy,
@@ -82,8 +81,6 @@ from agent_lifecycle.review_mesh.remediation import load_remedy_evidence
 
 def dispatch_contracts(args: argparse.Namespace) -> dict[str, Any]:
     """Dispatch schema, contract, evidence, import, quality, and review commands."""
-    if args.command == "version":
-        return {"schemaVersion": "agent-lifecycle-version.v1", "version": __version__}
     if args.command == "schema":
         if args.schema_command == "list":
             return list_schemas(scope=args.scope)

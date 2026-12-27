@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -128,7 +129,7 @@ def resolve_blocker(
     reason: str,
 ) -> dict[str, Any]:
     state = load_for_update(state_path, operation_id=operation_id, expected_revision=expected_revision)
-    resume_phase, expected_journal = _prepare_resolution(state_path, state)
+    resume_phase, expected_journal, usage_warning = _prepare_resolution(state_path, state)
     previous = state["phase"]
     state["phase"] = resume_phase
     state["blocker"] = None
@@ -140,16 +141,21 @@ def resolve_blocker(
         expected_journal=expected_journal,
         payload={"previousPhase": previous, "resumePhase": resume_phase, "reason": reason},
     )
-    return status(state_path)
+    result = status(state_path)
+    if usage_warning is not None:
+        result["usageWarning"] = usage_warning
+    return result
 
 
 def require_resolvable_blocker(state_path: Path, state: dict[str, Any]) -> str:
     """Validate the current blocker and return its resume phase without writes."""
-    phase, _ = _prepare_resolution(state_path, state)
+    phase, _, _ = _prepare_resolution(state_path, state)
     return phase
 
 
-def _prepare_resolution(state_path: Path, state: dict[str, Any]) -> tuple[str, AuthorityAppendInput | None]:
+def _prepare_resolution(
+    state_path: Path, state: dict[str, Any]
+) -> tuple[str, AuthorityAppendInput | None, dict[str, Any] | None]:
     if state["phase"] != "BLOCKED":
         raise LifecycleError("invalid-phase", "only BLOCKED runs can be resolved")
     blocker = state.get("blocker")
@@ -163,13 +169,20 @@ def _prepare_resolution(state_path: Path, state: dict[str, Any]) -> tuple[str, A
                 "task, plan and external blockers require their named recovery route",
             )
     expected_journal = None
+    usage_warning = None
     if blocker.get("code") in REVIEW_INTERRUPTION_CODES:
-        _require_review_recovery(state_path, state, blocker)
+        missing_token_tasks = _require_review_recovery(state_path, state, blocker)
+        if missing_token_tasks:
+            usage_warning = {
+                "code": "review-token-usage-unavailable",
+                "reportedTokens": None,
+                "taskIds": missing_token_tasks,
+            }
         expected_journal = _review_journal(state_path, state, blocker)
     resume_phase = blocker.get("resumePhase")
     if not isinstance(resume_phase, str) or resume_phase in TERMINAL_PHASES:
         raise LifecycleError("invalid-workflow-state", "blocker resumePhase is invalid")
-    return resume_phase, expected_journal
+    return resume_phase, expected_journal, usage_warning
 
 
 def _review_journal(state_path: Path, state: dict[str, Any], blocker: dict[str, Any]) -> AuthorityAppendInput:
@@ -288,7 +301,7 @@ def _technical_review_subject(state_path: Path, state: dict[str, Any], task_id: 
     }
 
 
-def _require_review_recovery(state_path: Path, state: dict[str, Any], blocker: dict[str, Any]) -> None:
+def _require_review_recovery(state_path: Path, state: dict[str, Any], blocker: dict[str, Any]) -> list[str]:
     previous = blocker.get("reviewSubject")
     if not isinstance(previous, dict) or not isinstance(previous.get("taskId"), str):
         raise LifecycleError("review-recovery-subject-missing", "technical blocker lacks a bound review subject")
@@ -318,26 +331,36 @@ def _require_review_recovery(state_path: Path, state: dict[str, Any], blocker: d
             raise LifecycleError("review-recovery-usage-reset", "technical recovery cannot reset accrued usage")
     for name in ("runDeadlineAt", "attemptDeadlineAt"):
         _require_review_deadline(current[name])
-    _require_review_capacity(state, task)
+    return _require_review_capacity(state, task)
 
 
-def _require_review_capacity(state: dict[str, Any], task: dict[str, Any]) -> None:
+def _require_review_capacity(state: dict[str, Any], task: dict[str, Any]) -> list[str]:
     budgets = state.get("budgets", {})
-    for metric, task_limit, run_limit in (
-        ("reportedTokens", "maxReportedTokensPerTask", "maxReportedTokensPerRun"),
-        ("toolCalls", "maxToolCallsPerTask", "maxToolCallsPerRun"),
-        ("iterations", "maxUsageIterationsPerAttempt", None),
-    ):
-        _require_known_capacity((task.get("usageTotals") or {}).get(metric), budgets.get(task_limit))
-        cap = budgets.get(run_limit) if run_limit else None
-        if type(cap) in (int, float):
-            values = [(item.get("usageTotals") or {}).get(metric) for item in state["tasks"] if item.get("attempt")]
-            total = (
-                sum(value for value in values if isinstance(value, (int, float)))
-                if all(type(value) in (int, float) for value in values)
-                else None
-            )
-            _require_known_capacity(total, cap)
+    totals = task.get("usageTotals") or {}
+    missing_token_tasks = []
+    measured_tokens = []
+    for item in state["tasks"]:
+        if not item.get("attempt"):
+            continue
+        value = (item.get("usageTotals") or {}).get("reportedTokens")
+        if value is None:
+            missing_token_tasks.append(item["id"])
+        elif type(value) not in (int, float) or value < 0 or (type(value) is float and not isfinite(value)):
+            raise LifecycleError("review-recovery-token-usage-invalid", "reported token usage is malformed")
+        else:
+            measured_tokens.append(value)
+    if totals.get("reportedTokens") is not None:
+        _require_known_capacity(totals["reportedTokens"], budgets.get("maxReportedTokensPerTask"))
+    if measured_tokens:
+        _require_known_capacity(sum(measured_tokens), budgets.get("maxReportedTokensPerRun"))
+
+    _require_known_capacity(totals.get("iterations"), budgets.get("maxUsageIterationsPerAttempt"))
+    _require_known_capacity(totals.get("toolCalls"), budgets.get("maxToolCallsPerTask"))
+    cap = budgets.get("maxToolCallsPerRun")
+    if type(cap) in (int, float):
+        calls = [(item.get("usageTotals") or {}).get("toolCalls") for item in state["tasks"] if item.get("attempt")]
+        _require_known_capacity(sum(calls) if all(type(v) in (int, float) for v in calls) else None, cap)
+    return missing_token_tasks
 
 
 def _require_known_capacity(used: Any, cap: Any) -> None:

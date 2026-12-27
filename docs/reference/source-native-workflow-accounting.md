@@ -70,14 +70,40 @@ Journal. Its qualifier is a trusted in-process source port, not reviewer output
 or a CLI policy file. Refresh grant, applicability, provider restrictions and
 progress through their existing validators; do not manufacture qualification.
 
-For an interrupted review, keep the task paused until the prior request and
-its cost are reconciled. A journal snapshot can show `READY` after an import
+When a tool returns a successful result without usage data, keep the missing
+values unknown and preserve the full reservation in the native journal.
+Do not call `note_unavailable` solely because counters are missing. This event
+marks uncertainty about the operation and can block new admissions.
+Separate qualified work may proceed within existing limits. Before resending,
+verify the prior outcome and authorization for a new run.
+
+A journal snapshot can show `READY` after an import
 even when the process admission check returns `PREPARATION_HISTORY_UNAVAILABLE`.
 That check requires a native `OPEN` record with zero opening balances and a
 complete operation history. Preserve the original journal and outstanding holds.
 Do not start an empty journal to obtain admission. The host must supply
 `preparation` to `run_external_job` for this check. Neither `workflow resolve`
 nor the standalone `adapter external-job run` command supplies that binding.
+
+For a native task review, use `task_review_descriptor(state, task_id)` from
+`agent_lifecycle.adapter_sessions.task_review_recovery` as the request descriptor.
+Keep the original trusted request, job root and preparation operation. After an
+interruption, the host can call
+`recover_task_review(state_path, expected_revision=revision, request=request, preparation=admission, job_root=jobs)`.
+It checks the recorded dispatch and review lineage and returns the original UTF-8
+JSON bytes from stdout. The host must supply trusted inputs and keep the job
+store private. This read cannot prove provider identity. It leaves reservations
+in place and grants no retry.
+
+While the workflow is still blocked, the trusted host can explicitly call
+`import_recovered_task_review` with the same arguments and
+`expected_sha256=hashlib.sha256(inspected_bytes).hexdigest()`. Hash the exact
+bytes returned by the read, including the trailing newline. Import requires
+canonical ALK JSON. It checks the response again and creates the frozen review
+path or verifies identical existing bytes. A mismatch or partial file requires
+reconciliation. Preserve both copies. After import, resolve separately at the
+same revision and pass the returned path to review and audit. Import does not
+apply a verdict, release reservations or grant another send.
 
 An operation's existing attribution field stores bounded preparation metadata
 **before that operation is authorized and bound**. It records stable goal/phase,

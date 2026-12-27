@@ -60,6 +60,7 @@ try:
         else:
             result = {"body":base64.b64encode(response.read(int(sys.argv[2])+1)).decode("ascii")}
 except HTTPError as exc:
+    exc.close()
     result = {"error":"HTTP","status":exc.code}
 except (OSError, URLError, ValueError):
     result = {"error":"unavailable"}
@@ -332,6 +333,7 @@ def _impact(client: UpdateMetadataClient, commit: str, version: str) -> tuple[di
         descriptor = validate_release_impact(client.get(url))
     except HTTPError as exc:
         if exc.code == 404:
+            exc.close()
             return None, "UNAVAILABLE"
         raise
     require_update(
@@ -548,6 +550,8 @@ def check_plugin_updates(
     try:
         candidate = _discover(request, transport, previous)
     except (LifecycleError, OSError, ValueError, TypeError) as exc:
+        if isinstance(exc, HTTPError):
+            exc.close()
         if isinstance(exc, LifecycleError):
             reason = exc.code if exc.code in UPDATE_FAILURE_REASONS else "plugin-update-metadata-unavailable"
         else:

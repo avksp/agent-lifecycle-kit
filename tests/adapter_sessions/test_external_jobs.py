@@ -121,6 +121,21 @@ class ExternalJobRuntimeTests(unittest.TestCase):
                 self.assertEqual(complete["result"]["state"], "SUCCEEDED")
                 self.assertEqual(journal.snapshot("run").active_reservations, 200)
 
+    def test_measured_zero_preserved_without_usage_warning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            request = _request("measured-zero")
+            view = run_external_job(
+                request,
+                [sys.executable, "-c", "print('zero')"],
+                env=dict(os.environ),
+                job_root=Path(directory),
+                cost_micros=0,
+                reported_tokens=0,
+            )
+            self.assertNotIn("warnings", view)
+            usage = view["result"]["usage"]
+            self.assertEqual((usage["costMicros"], usage["reportedTokens"]), (0, 0))
+
     def test_transport_recovery_keeps_one_original_result_and_charge(self):
         from unittest.mock import Mock
 
@@ -139,6 +154,8 @@ class ExternalJobRuntimeTests(unittest.TestCase):
             self.assertEqual(recovered["result"], first["result"])
             self.assertEqual(recovered["jobStatus"], first["jobStatus"])
             self.assertEqual(recovered["result"]["usage"]["reportedTokens"], 37)
+            self.assertIsNone(recovered["result"]["usage"]["costMicros"])
+            self.assertEqual(recovered["warnings"][0]["fields"], ["costMicros"])
             self.assertIsNone(recovered["processReceipt"])
             self.assertEqual(recover_external_job_attempt(request, job_root=root), recovered)
             runner.assert_not_called()

@@ -15,7 +15,9 @@ def registered_outputs(state: dict[str, Any], root: Path) -> set[str]:
     paths: set[str] = set()
     for snapshot in chain((state,), historical_snapshots(state, root=root)):
         for task in snapshot.get("tasks", []):
-            for attempt in chain((task,), task.get("attemptHistory", [])):
+            blocker = task.get("blocker")
+            recorded = isinstance(blocker, dict) and blocker.get("code") == "task-rework-recorded"
+            for attempt in chain((task,), task.get("attemptHistory", []), (blocker,) if recorded else ()):
                 for role in ("result", "review", "implementationAuditReport", "unappliedRework"):
                     identity = attempt.get(role)
                     if isinstance(identity, dict) and isinstance(identity.get("path"), str):

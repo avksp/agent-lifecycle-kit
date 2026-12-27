@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_lifecycle.contracts import LifecycleError
+from agent_lifecycle.workflow.artifacts import evidence_artifact_path
 from tests.cli.helpers import _run_cli
 
 
@@ -35,8 +36,49 @@ class PlanScaffoldCommandTests(unittest.TestCase):
                 "--base-sha",
                 "1" * 40,
             ]
+            for options in (["--remediation-mode", "ask"], ["--max-task-attempts", "11"]):
+                code, error = _run_cli(args + options)
+                self.assertEqual(code, 2, error)
+                self.assertEqual(error["code"], "plan-remediation-policy-invalid")
+                self.assertFalse(package.exists())
+
+            enabled = root / "tasks/enabled"
+            alternate = ["tasks/enabled" if arg == "tasks/demo" else arg for arg in args]
+            code, draft = _run_cli([*alternate, "--remediation-mode", "bounded-auto", "--max-task-attempts", "2"])
+            self.assertEqual(code, 0, draft)
+            enabled_manifest = json.loads((enabled / "plan.manifest.json").read_bytes())
+            policy = enabled_manifest["orchestration"]
+            self.assertEqual((policy["remediationMode"], policy["maxTaskAttempts"]), ("bounded-auto", 2))
+            self.assertEqual(draft["remediationPolicy"]["onRework"], "task-review-apply")
+            self.assertIn(
+                "remediationMode=bounded-auto, maxTaskAttempts=2", (enabled / "review-request.md").read_text()
+            )
+
+            asked = root / "tasks/asked"
+            ask_args = ["tasks/asked" if arg == "tasks/demo" else arg for arg in args]
+            code, ask_draft = _run_cli([*ask_args, "--remediation-mode", "ask", "--max-task-attempts", "3"])
+            self.assertEqual(code, 0, ask_draft)
+            ask_manifest = json.loads((asked / "plan.manifest.json").read_bytes())
+            ask_policy = ask_manifest["orchestration"]
+            self.assertEqual((ask_policy["remediationMode"], ask_policy["maxTaskAttempts"]), ("ask", 3))
+            for manifest in (enabled_manifest, ask_manifest):
+                template = manifest["acceptance"]["evidence"][0]["artifactPath"]
+                self.assertEqual(template, "work/demo/attempt-{attempt}/evidence.json")
+                self.assertEqual(
+                    [evidence_artifact_path(template, n) for n in (1, 2)],
+                    ["work/demo/attempt-1/evidence.json", "work/demo/attempt-2/evidence.json"],
+                )
+
             code, receipt = _run_cli(args)
             self.assertEqual(code, 0, receipt)
+            saved_manifest = json.loads((package / "plan.manifest.json").read_bytes())
+            saved = saved_manifest["orchestration"]
+            self.assertEqual((saved["remediationMode"], saved["maxTaskAttempts"]), ("off", 1))
+            default_path = saved_manifest["acceptance"]["evidence"][0]["artifactPath"]
+            self.assertEqual(default_path, "work/demo/evidence.json")
+            default = receipt["remediationPolicy"]
+            self.assertEqual((default["remediationMode"], default["maxTaskAttempts"]), ("off", 1))
+            self.assertEqual(default["remediationModeSource"], "manifest")
             self.assertEqual(receipt["status"], "DRAFT")
             self.assertEqual(
                 receipt["placeholders"],

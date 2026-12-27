@@ -147,6 +147,16 @@ def validate_structured_result_artifact(
     return {**body, "validationDigest": canonical_digest(body)}
 
 
+def evidence_artifact_path(path: Any, attempt: Any) -> str:
+    if not isinstance(path, str):
+        raise LifecycleError("evidence-contract-invalid", "evidence requires an artifactPath")
+    if "{attempt}" not in path:
+        return path
+    if type(attempt) is not int or attempt < 1:
+        raise LifecycleError("evidence-contract-invalid", "evidence path requires a current attempt")
+    return path.replace("{attempt}", str(attempt))
+
+
 def require_artifact_identity(root: Path, identity: dict[str, Any], *, label: str) -> dict[str, Any]:
     path = identity.get("path")
     if not isinstance(path, str):
@@ -165,6 +175,13 @@ def require_artifact_identity(root: Path, identity: dict[str, Any], *, label: st
 
 
 def validate_attempt_history(state_path: Path, state: dict[str, Any], task: dict[str, Any]) -> None:
+    read_attempt_history(state_path, state, task)
+
+
+def read_attempt_history(
+    state_path: Path, state: dict[str, Any], task: dict[str, Any]
+) -> list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any] | None]]:
+    verified = []
     history = task.get("attemptHistory", [])
     if not isinstance(history, list):
         raise LifecycleError("task-attempt-history-invalid", "task attemptHistory must be an array")
@@ -197,33 +214,40 @@ def validate_attempt_history(state_path: Path, state: dict[str, Any], task: dict
                 "task-attempt-history-invalid",
                 "task attempt history must contain consecutive attempts starting at one",
             )
-        expected_lineage = {
-            "runId": state.get("runId"),
-            "packageId": state.get("packageId"),
-            "taskId": task.get("id"),
-            "planRevision": state.get("planRevision"),
-            "planDigest": state.get("planDigest"),
-            "sourceRevision": state.get("sourceRevision"),
-        }
-        if any(entry.get(key) != value for key, value in expected_lineage.items()):
-            raise LifecycleError("task-attempt-history-lineage-mismatch", "task attempt history lineage changed")
-        finding_ids = entry.get("findingIds")
-        if (
-            not isinstance(finding_ids, list)
-            or not finding_ids
-            or finding_ids != sorted(set(finding_ids))
-            or any(not isinstance(item, str) or not item or len(item) > 256 for item in finding_ids)
-            or len(finding_ids) > 128
-        ):
-            raise LifecycleError("task-attempt-history-invalid", "task attempt history finding IDs are invalid")
-        if not isinstance(entry.get("archivedAt"), str) or not entry["archivedAt"]:
-            raise LifecycleError("task-attempt-history-invalid", "task attempt history archive time is invalid")
-        require_artifact_identity(root, entry.get("result", {}), label="archived task result")
-        require_artifact_identity(root, entry.get("review", {}), label="archived task review")
+        _require_history_entry(state, task, entry)
+        result = require_artifact_identity(root, entry.get("result", {}), label="archived task result")
+        review = require_artifact_identity(root, entry.get("review", {}), label="archived task review")
         audit = entry.get("implementationAuditReport")
-        if audit is not None:
-            require_artifact_identity(root, audit, label="archived implementation audit")
+        report = (
+            require_artifact_identity(root, audit, label="archived implementation audit") if audit is not None else None
+        )
+        verified.append((entry, result, review, report))
         previous_attempt = attempt
+    return verified
+
+
+def _require_history_entry(state: dict[str, Any], task: dict[str, Any], entry: dict[str, Any]) -> None:
+    expected_lineage = {
+        "runId": state.get("runId"),
+        "packageId": state.get("packageId"),
+        "taskId": task.get("id"),
+        "planRevision": state.get("planRevision"),
+        "planDigest": state.get("planDigest"),
+        "sourceRevision": state.get("sourceRevision"),
+    }
+    if any(entry.get(key) != value for key, value in expected_lineage.items()):
+        raise LifecycleError("task-attempt-history-lineage-mismatch", "task attempt history lineage changed")
+    finding_ids = entry.get("findingIds")
+    if (
+        not isinstance(finding_ids, list)
+        or not finding_ids
+        or finding_ids != sorted(set(finding_ids))
+        or any(not isinstance(item, str) or not item or len(item) > 256 for item in finding_ids)
+        or len(finding_ids) > 128
+    ):
+        raise LifecycleError("task-attempt-history-invalid", "task attempt history finding IDs are invalid")
+    if not isinstance(entry.get("archivedAt"), str) or not entry["archivedAt"]:
+        raise LifecycleError("task-attempt-history-invalid", "task attempt history archive time is invalid")
 
 
 def next_available_attempt(

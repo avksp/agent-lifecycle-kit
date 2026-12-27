@@ -20,6 +20,7 @@ from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_jso
 from agent_lifecycle.contracts.authority_io import create_authority_bytes
 from agent_lifecycle.contracts.canonical import canonical_bytes, require_private_file
 from agent_lifecycle.contracts.external_job_schemas import (
+    EXTERNAL_USAGE_DEFAULTS,
     TERMINAL_JOB_STATES,
     build_external_job_artifact,
     build_external_job_request,
@@ -86,8 +87,8 @@ def run_external_job(
     job_root: Path | None = None,
     verdict: str = "PASS",
     complete: bool = True,
-    cost_micros: int = 0,
-    reported_tokens: int = 0,
+    cost_micros: int | None = None,
+    reported_tokens: int | None = None,
     child_requests: list[dict[str, Any]] | None = None,
     cancel_event: threading.Event | None = None,
     process_runner: ProcessRunner = run_process,
@@ -584,8 +585,8 @@ def _finalize_external_job(
     observed_elapsed_ms: int,
     verdict: str,
     complete: bool,
-    cost_micros: int,
-    reported_tokens: int,
+    cost_micros: int | None,
+    reported_tokens: int | None,
     post_terminal_quiet_seconds: float,
 ) -> dict[str, Any]:
     request = context.request
@@ -1037,7 +1038,9 @@ def _output_digest(process: dict[str, Any]) -> str:
     return canonical_digest({"stdout": process.get("stdout", ""), "stderr": process.get("stderr", "")})
 
 
-def _require_usage_bound(value: int, maximum: int, label: str) -> None:
+def _require_usage_bound(value: int | None, maximum: int, label: str) -> None:
+    if value is None:
+        return
     if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= maximum:
         raise LifecycleError("external-job-usage-limit", f"{label} exceeds the request limit")
 
@@ -1101,7 +1104,7 @@ def _attempt_view(
     process_receipt: dict[str, Any] | None,
     transition: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    body = {
+    body: dict[str, Any] = {
         "schemaVersion": _VIEW_SCHEMA,
         "status": "FAIL" if transition is not None and transition.get("status") != "PASS" else "PASS",
         "request": request,
@@ -1113,6 +1116,10 @@ def _attempt_view(
         "authorityClaimed": False,
         "productionPromotionClaimed": False,
     }
+    if result is not None:
+        missing = [key for key in EXTERNAL_USAGE_DEFAULTS if result["usage"][key] is None]
+        if missing:
+            body["warnings"] = [{"code": "external-job-usage-unavailable", "fields": missing}]
     return {**body, "viewDigest": canonical_digest(body)}
 
 

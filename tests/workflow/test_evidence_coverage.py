@@ -27,6 +27,13 @@ class EvidenceCoverageTests(unittest.TestCase):
         manifest = {"acceptance": {"evidence": self.entries}}
         return validate_task_evidence_paths(self.root, manifest, {}, self.task, {}, None, paths)
 
+    def test_attempt_placeholder_requires_positive_integer(self):
+        for attempt in (None, False, True, 0, -1, 2.0, "2"):
+            with self.subTest(attempt=attempt), self.assertRaises(LifecycleError) as caught:
+                self.task["attempt"] = attempt
+                self.check_paths(self.paths)
+            self.assertEqual(caught.exception.code, "evidence-contract-invalid")
+
     def test_missing_by_id_in_frozen_order(self):
         for count in (0, 1, 5, 6):
             with self.subTest(count=count):

@@ -319,6 +319,14 @@ agent-lifecycle workflow task-review-apply \
 The result is already attached by `workflow task-result`; `task-review-apply`
 has no `--result` option. The example is checked against the actual parser and `--help`.
 
+If review returns `REWORK` and retries are disabled or exhausted, wait for
+active sibling tasks to finish. On workflows supporting plan replacement,
+add `--record-rework-only` to `workflow task-review-apply`. Include any required
+audit via `--implementation-audit`. Omit `--finding-id` to collect all open IDs
+from the review and supplied audit, or supply the exact set. The task stays in
+`VERIFYING`, the run enters `BLOCKED`, and `workflow next` suggests `adopt-plan`.
+Keep the reports and choose new output paths in the revised plan. Recording
+grants no new attempt. Without the flag, the existing refusal remains read-only.
 
 The run enters `FINAL_AUDIT` only after every required task is accepted. The
 legacy `task-accept` and `task-rework` commands remain compatibility wrappers
@@ -335,9 +343,10 @@ has been written. Typed blockers expose their legal route, so a generic
 
 If review delivery stops while a task is `VERIFYING`, preserve the attempt
 and use the [review interruption procedure](../reference/workflow-completeness.md).
-Check the original request and reconcile its cost before resolving the blocker.
+Check the original request and record any usage the tool reports.
 For an existing external job, use [read-only recovery](../reference/source-native-workflow-accounting.md)
-to check the same response. Keep the run blocked if the outcome or cost is unknown.
+to check the same response. If the outcome is unknown, avoid resending.
+If only usage is missing, record it as unknown and continue.
 
 After `workflow resolve`, project `workflow continue` again. When
 `task-review-apply` reports `INPUT_REQUIRED`, supply the matching independent

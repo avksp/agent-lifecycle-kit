@@ -14,11 +14,13 @@ from agent_lifecycle.contracts.authority_io import AuthorityAppendInput
 from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES, load_json_object
 from agent_lifecycle.contracts.operator_signature_schemas import require_operator_authority
 from agent_lifecycle.contracts.paths import normalize_repo_path, read_stable_repository_file
+from agent_lifecycle.contracts.reviewer_identity_schemas import REVIEWER_REQUIRED_STATE
 from agent_lifecycle.contracts.workflow_authorization_schemas import (
     RECEIPTED_AUTHORIZATION_STATES,
     require_open_retained_result_deadlines,
 )
 from agent_lifecycle.contracts.workflow_state_schemas import has_current_workflow_semantics
+from agent_lifecycle.contracts.workflow_storage_schemas import uses_reference_storage
 from agent_lifecycle.freeze import verify_plan_lock_envelope
 from agent_lifecycle.host_protocol.lifecycle_gate import (
     evaluate_post_action_gate,
@@ -64,6 +66,7 @@ from agent_lifecycle.workflow.state import (
     deadline_after,
     now_iso,
     require_git_meta_pins,
+    validate_typed_blocker,
 )
 from agent_lifecycle.workflow.task_start import (
     _apply_attempt_wall_cap,
@@ -254,6 +257,17 @@ def _require_original_wall_caps(
         ) from None
 
 
+def _model_validation_summary(validation: dict[str, Any]) -> dict[str, Any]:
+    summary = {
+        "status": validation["status"],
+        "receiptDigest": validation["receiptDigest"],
+        "routeDecisionDigest": validation.get("routeDecisionDigest"),
+    }
+    if validation.get("warnings"):
+        summary["warnings"] = validation["warnings"]
+    return summary
+
+
 def _prepare_task_result(
     state_path: Path,
     state: dict[str, Any],
@@ -348,11 +362,7 @@ def _prepare_task_result(
             "host": receipt["host"],
             "modelClass": receipt["modelClass"],
             "usage": dict(receipt["usage"]),
-            "validation": {
-                "status": validation["status"],
-                "receiptDigest": validation["receiptDigest"],
-                "routeDecisionDigest": validation.get("routeDecisionDigest"),
-            },
+            "validation": _model_validation_summary(validation),
             "riskValidation": risk_validation,
         }
         if "usageAssurance" in validation:
@@ -507,8 +517,9 @@ def rework_task(
     finding_ids: list[str],
     implementation_audit_path: str | None = None,
     reason: str,
+    record_rework_only: bool = False,
 ) -> dict[str, Any]:
-    """Archive a verified attempt and authorize its next remediation attempt."""
+    """Apply rework, or explicitly retain its evidence pending a plan decision."""
 
     state = load_for_update(state_path, operation_id=operation_id, expected_revision=expected_revision)
     expected_phase = "RUNNING" if has_current_workflow_semantics(state) else "STEP_REVIEW"
@@ -518,62 +529,39 @@ def rework_task(
     task = find_task(state, task_id)
     if task.get("status") != "VERIFYING":
         raise LifecycleError("invalid-task-status", f"task {task_id} is not VERIFYING")
-    _require_rework_budget(state, task)
-    if not has_current_workflow_semantics(state):
+    hold = _rework_disposition(state, task, record_rework_only)
+    if hold or not has_current_workflow_semantics(state):
         _require_no_active_sibling(state, task_id)
-    validate_attempt_history(state_path, state, task)
-    root = package_root(state_path, state)
-    result = _read_committed_result(root, task)
-    validate_task_result(
-        state,
-        task,
-        result,
-        task["result"],
-        repository_root=root,
-        require_freshness=task_result_freshness_required(state),
-        allow_non_accepting_outcome=has_current_workflow_semantics(state),
+    review_identity, audit_identity, requested = _rework_evidence(
+        state_path, state, task, review_path, implementation_audit_path, finding_ids, record_rework_only
     )
-    expected_review_path = artifact_path(task, "review", int(task["attempt"]))
-    if normalize_repo_path(review_path) != expected_review_path:
-        raise LifecycleError("artifact-path-mismatch", "task review path does not match frozen template")
-    review = read_json_object(root / expected_review_path, label="task review")
-    review_identity = artifact_identity(root, expected_review_path, review)
-    validate_task_rework_review(state, task, review, result=result)
-    required_audit = task_implementation_audit_required(state_path, state, task)
-    audit_identity: dict[str, Any] | None = None
-    audit: dict[str, Any] | None = None
-    if implementation_audit_path is not None:
-        audit_identity, audit = validate_task_implementation_audit_for_rework(
+    if hold:
+        blocker = validate_typed_blocker(
+            {
+                "scope": "task",
+                "recoveryRoute": "replan-task",
+                "code": "task-rework-recorded",
+                "reason": reason,
+                "cause": hold,
+                "taskId": task_id,
+                "attempt": task["attempt"],
+                "review": review_identity,
+                "implementationAuditReport": audit_identity,
+                "findingIds": requested,
+                "result": dict(task["result"]),
+            }
+        )
+        task["blocker"] = state["blocker"] = blocker
+        state["phase"] = "BLOCKED"
+        commit_state(
             state_path,
             state,
-            task,
-            implementation_audit_path,
+            operation_id=operation_id,
+            event_type="run-blocked",
+            payload={"previousPhase": expected_phase, "blocker": blocker},
         )
-    elif required_audit:
-        raise LifecycleError(
-            "implementation-audit-required",
-            "task rework requires the configured implementation audit report",
-            {"taskId": task_id},
-        )
-    if review.get("verdict") != "REWORK" and (audit is None or audit.get("verdict") != "REWORK"):
-        raise LifecycleError(
-            "task-rework-verdict-required",
-            "review or implementation audit must have a REWORK verdict",
-        )
-    requested = _normalize_finding_ids(finding_ids)
-    available = set()
-    if review.get("verdict") == "REWORK":
-        available.update(open_finding_ids(review))
-    if audit is not None and audit.get("verdict") == "REWORK":
-        available.update(open_finding_ids(audit))
-    missing = sorted(set(requested).difference(available))
-    omitted = sorted(available.difference(requested))
-    if missing or omitted:
-        raise LifecycleError(
-            "task-rework-finding-mismatch",
-            "finding IDs must exactly match the open findings in the REWORK evidence",
-            {"missing": missing, "omitted": omitted, "available": sorted(available)},
-        )
+        return status(state_path)
+    root = package_root(state_path, state)
     from agent_lifecycle.workflow.source_worktree import archive_attempt_source
 
     source_event, expected_journal = archive_attempt_source(root, state, task)
@@ -605,6 +593,8 @@ def rework_task(
             },
         }
     )
+    if uses_reference_storage(state) and "resultChangeSetEvidence" in task:
+        task["attemptHistory"][-1]["resultChangeSetEvidence"] = task["resultChangeSetEvidence"]
     task["remediationFindingIds"] = requested
     clear_active_attempt_references(task)
     task.pop("sourceWorktreeBinding", None)
@@ -790,10 +780,84 @@ def _mark_task_accepted(
         state["phase"] = "RUNNING" if ready_tasks(state) else "FINAL_AUDIT"
 
 
-def _require_rework_budget(state: dict[str, Any], task: dict[str, Any]) -> None:
+def _rework_evidence(
+    state_path: Path,
+    state: dict[str, Any],
+    task: dict[str, Any],
+    review_path: str,
+    implementation_audit_path: str | None,
+    finding_ids: list[str],
+    record_only: bool,
+) -> tuple[dict[str, Any], dict[str, Any] | None, list[str]]:
+    task_id = task["id"]
+    validate_attempt_history(state_path, state, task)
+    root = package_root(state_path, state)
+    result = _read_committed_result(root, task)
+    validate_task_result(
+        state,
+        task,
+        result,
+        task["result"],
+        repository_root=root,
+        require_freshness=task_result_freshness_required(state),
+        allow_non_accepting_outcome=has_current_workflow_semantics(state),
+    )
+    expected_review_path = artifact_path(task, "review", int(task["attempt"]))
+    if normalize_repo_path(review_path) != expected_review_path:
+        raise LifecycleError("artifact-path-mismatch", "task review path does not match frozen template")
+    review = read_json_object(root / expected_review_path, label="task review")
+    review_identity = artifact_identity(root, expected_review_path, review)
+    validate_task_rework_review(state, task, review, result=result)
+    if record_only and review.get("verdict") != "REWORK":
+        raise LifecycleError("task-rework-verdict-required", "Recording rework requires a REWORK review")
+    required_audit = task_implementation_audit_required(state_path, state, task)
+    audit_identity: dict[str, Any] | None = None
+    audit: dict[str, Any] | None = None
+    if implementation_audit_path is not None:
+        audit_identity, audit = validate_task_implementation_audit_for_rework(
+            state_path,
+            state,
+            task,
+            implementation_audit_path,
+        )
+    elif required_audit:
+        raise LifecycleError(
+            "implementation-audit-required",
+            "task rework requires the configured implementation audit report",
+            {"taskId": task_id},
+        )
+    if review.get("verdict") != "REWORK" and (audit is None or audit.get("verdict") != "REWORK"):
+        raise LifecycleError(
+            "task-rework-verdict-required",
+            "review or implementation audit must have a REWORK verdict",
+        )
+    available = set()
+    if review.get("verdict") == "REWORK":
+        available.update(open_finding_ids(review))
+    if audit is not None and (record_only or audit.get("verdict") == "REWORK"):
+        available.update(open_finding_ids(audit))
+    requested = _normalize_finding_ids(sorted(available) if record_only and not finding_ids else finding_ids)
+    missing = sorted(set(requested).difference(available))
+    omitted = sorted(available.difference(requested))
+    if missing or omitted:
+        raise LifecycleError(
+            "task-rework-finding-mismatch",
+            "finding IDs must exactly match the open findings in the REWORK evidence",
+            {"missing": missing, "omitted": omitted, "available": sorted(available)},
+        )
+    return review_identity, audit_identity, requested
+
+
+def _rework_disposition(state: dict[str, Any], task: dict[str, Any], record_only: bool) -> str | None:
+    if record_only and (
+        not has_current_workflow_semantics(state) or state.get("schemaVersion") == REVIEWER_REQUIRED_STATE
+    ):
+        raise LifecycleError("task-rework-record-unsupported", "Recording requires a workflow that can adopt a plan")
     budgets = state.get("budgets", {}) if isinstance(state.get("budgets"), dict) else {}
     mode = budgets.get("remediationMode", "off")
     max_attempts = budgets.get("maxTaskAttempts", 1)
+    if record_only and mode == "off":
+        return "task-remediation-disabled"
     if mode not in {"ask", "bounded-auto"}:
         raise LifecycleError("task-remediation-disabled", "the frozen plan does not enable task remediation")
     if not isinstance(max_attempts, int) or isinstance(max_attempts, bool) or not 2 <= max_attempts <= 10:
@@ -802,11 +866,16 @@ def _require_rework_budget(state: dict[str, Any], task: dict[str, Any]) -> None:
     if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
         raise LifecycleError("task-attempt-history-invalid", "task attempt number is invalid")
     if attempt >= max_attempts:
+        if record_only:
+            return "task-attempt-budget-exhausted"
         raise LifecycleError(
             "task-attempt-budget-exhausted",
             "task has no remaining remediation attempt",
             {"attempt": task.get("attempt"), "maxTaskAttempts": max_attempts},
         )
+    if record_only:
+        raise LifecycleError("task-remediation-available", "Use the authorized remediation route")
+    return None
 
 
 def _require_no_active_sibling(state: dict[str, Any], task_id: str) -> None:

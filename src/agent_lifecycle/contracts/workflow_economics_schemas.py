@@ -342,6 +342,8 @@ def validate_cumulative_session_usage(
     blockers: list[dict[str, str]] = []
     if not _session_shape(receipt):
         return {"status": "FAIL", "blockers": [{"code": "session-usage-invalid"}]}
+    normalized = _session_usage(receipt["usage"])
+    missing = sorted(key for key in SESSION_COUNTERS if normalized[key] is None)
     if any(receipt[key] != binding.get(key) for key in SESSION_BINDINGS):
         blockers.append({"code": "session-usage-binding-mismatch"})
     proof = qualification if isinstance(qualification, dict) else {}
@@ -353,12 +355,29 @@ def validate_cumulative_session_usage(
         and all(proof.get(key) == binding.get(key) for key in SESSION_BINDINGS)
     ):
         blockers.append({"code": "session-usage-provenance-unavailable"})
+    blockers.extend(_session_counter_blockers(receipt, previous, limits))
+    result = {
+        "status": "FAIL" if blockers else "PASS",
+        "blockers": blockers,
+        "receiptDigest": receipt["receiptDigest"],
+        "usage": normalized,
+        "basis": "CUMULATIVE_PROVIDER_SESSION",
+        "authorityClaimed": False,
+        "productionPromotionClaimed": False,
+    }
+    if missing:
+        result["warnings"] = [{"code": "session-usage-unavailable", "fields": missing}]
+    return result
+
+
+def _session_counter_blockers(
+    receipt: dict[str, Any], previous: dict[str, Any] | None, limits: dict[str, int] | None
+) -> list[dict[str, str]]:
+    blockers = []
     if previous is not None:
         if not _session_shape(previous) or any(previous[key] != receipt[key] for key in SESSION_BINDINGS):
             blockers.append({"code": "session-usage-previous-binding-invalid"})
-        elif receipt["sequence"] <= previous["sequence"] or any(
-            receipt["usage"][key] < previous["usage"][key] for key in SESSION_COUNTERS
-        ):
+        elif not _session_progresses(previous, receipt):
             blockers.append({"code": "session-usage-reset-or-decrease"})
     if limits is not None:
         if (
@@ -368,17 +387,46 @@ def validate_cumulative_session_usage(
             or any(type(value) is not int or not 0 <= value <= MAX_SESSION_COUNTER for value in limits.values())
         ):
             blockers.append({"code": "session-usage-limit-invalid"})
-        elif any(receipt["usage"][key] > limit for key, limit in limits.items()):
+        elif not _session_usage_fits(receipt["usage"], limits):
             blockers.append({"code": "session-usage-budget-exceeded"})
-    return {
-        "status": "FAIL" if blockers else "PASS",
-        "blockers": blockers,
-        "receiptDigest": receipt["receiptDigest"],
-        "usage": dict(receipt["usage"]),
-        "basis": "CUMULATIVE_PROVIDER_SESSION",
-        "authorityClaimed": False,
-        "productionPromotionClaimed": False,
-    }
+    return blockers
+
+
+def _session_progresses(previous: dict[str, Any], current: dict[str, Any]) -> bool:
+    if current["sequence"] <= previous["sequence"]:
+        return False
+    for key, before in previous["usage"].items():
+        after = current["usage"].get(key)
+        if before is not None and (after is None or after < before):
+            return False
+    return True
+
+
+def _session_usage(usage: dict[str, Any]) -> dict[str, Any]:
+    return {key: usage.get(key) for key in SESSION_COUNTERS}
+
+
+def _session_usage_fits(usage: dict[str, Any], limits: dict[str, int] | None = None) -> bool:
+    """Intersect feasible counter ranges without recording inferred measurements."""
+    bounds = {}
+    for key in SESSION_COUNTERS:
+        cap = (limits or {}).get(key, MAX_SESSION_COUNTER)
+        value = usage.get(key)
+        if value is not None and value > cap:
+            return False
+        bounds[key] = (0, cap) if value is None else (value, value)
+    # Each sum becomes an operand of the next check. Its full feasible range
+    # matters when a provider reports the total but omits the cache split.
+    for left, right, combined in (
+        ("cachedInputTokens", "nonCachedInputTokens", "inputTokens"),
+        ("inputTokens", "outputTokens", "totalTokens"),
+    ):
+        low = max(bounds[combined][0], bounds[left][0] + bounds[right][0])
+        high = min(bounds[combined][1], bounds[left][1] + bounds[right][1])
+        if low > high:
+            return False
+        bounds[combined] = (low, high)
+    return True
 
 
 def _session_shape(value: Any) -> bool:
@@ -411,15 +459,15 @@ def _session_shape(value: Any) -> bool:
         or type(value["sequence"]) is not int
         or not 0 <= value["sequence"] <= MAX_SESSION_COUNTER
         or not isinstance(usage, dict)
-        or set(usage) != set(SESSION_COUNTERS)
-        or any(type(item) is not int or not 0 <= item <= MAX_SESSION_COUNTER for item in usage.values())
+        or not set(usage) <= set(SESSION_COUNTERS)
+        or any(
+            item is not None and (type(item) is not int or not 0 <= item <= MAX_SESSION_COUNTER)
+            for item in usage.values()
+        )
     ):
         return False
-    return (
-        usage["cachedInputTokens"] + usage["nonCachedInputTokens"] == usage["inputTokens"]
-        and usage["inputTokens"] + usage["outputTokens"] == usage["totalTokens"]
-        and value["receiptDigest"]
-        == canonical_digest({key: item for key, item in value.items() if key != "receiptDigest"})
+    return _session_usage_fits(usage) and value["receiptDigest"] == canonical_digest(
+        {key: item for key, item in value.items() if key != "receiptDigest"}
     )
 
 
@@ -508,9 +556,9 @@ WORKFLOW_ECONOMICS_SCHEMAS[SESSION_USAGE_SCHEMA] = open_object_schema(
     properties={
         "usage": {
             "type": "object",
-            "required": list(SESSION_COUNTERS),
             "properties": {
-                key: {"type": "integer", "minimum": 0, "maximum": MAX_SESSION_COUNTER} for key in SESSION_COUNTERS
+                key: {"type": ["integer", "null"], "minimum": 0, "maximum": MAX_SESSION_COUNTER}
+                for key in SESSION_COUNTERS
             },
             "additionalProperties": False,
         },

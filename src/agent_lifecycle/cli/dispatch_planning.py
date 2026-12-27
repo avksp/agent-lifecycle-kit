@@ -44,6 +44,7 @@ from agent_lifecycle.planning import (
     validate_plan_manifest,
     validate_repository_references,
 )
+from agent_lifecycle.planning.manifest_contract import remediation_policy_summary
 from agent_lifecycle.planning.verification import (
     build_plan_verification,
     load_verification_inputs,
@@ -133,6 +134,8 @@ def _dispatch_plan(args: argparse.Namespace) -> dict[str, Any]:
             owner=args.owner,
             base_ref=args.base_ref,
             base_sha=args.base_sha,
+            remediation_mode=args.remediation_mode,
+            max_task_attempts=args.max_task_attempts,
         )
     if args.plan_command == "package-profiles":
         return compact_package_profiles()
@@ -290,12 +293,53 @@ def _check_plan(args: argparse.Namespace) -> dict[str, Any]:
                 exc.code, exc.message, {**exc.details, **_completeness_projection(validation)}
             ) from None
         raise
+    policy = remediation_policy_summary(manifest)
+    if policy.get("remediationMode") in ("ask", "bounded-auto"):
+        warning = _evidence_path_warning(manifest, policy["maxTaskAttempts"])
+        if warning:
+            policy["warning"] = warning
     return {
         "schemaVersion": "agent-plan-check.v1",
+        "remediationPolicy": policy,
         "manifest": result,
         "lock": verify_plan_lock(manifest, lock) if lock else None,
         **_completeness_projection(result["completeness"]),
     }
+
+
+def _evidence_path_warning(manifest: dict[str, Any], attempts: int) -> dict[str, Any] | None:
+    """Show the first potential collision, including on case-insensitive filesystems."""
+    acceptance = manifest.get("acceptance")
+    entries = acceptance.get("evidence") if isinstance(acceptance, dict) else None
+    if not isinstance(entries, list):
+        return None
+    paths = {
+        entry["id"]: entry["artifactPath"]
+        for entry in entries
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str) and isinstance(entry.get("artifactPath"), str)
+    }
+    seen: dict[str, dict[str, Any]] = {}
+    for task in manifest["workstreams"]:
+        ids = task.get("evidenceIds")
+        if not isinstance(ids, list):
+            continue
+        for key in ids:
+            template = paths.get(key) if isinstance(key, str) else None
+            if not template:
+                continue
+            for attempt in range(1, attempts + 1):
+                path = template.replace("{attempt}", str(attempt)).casefold()
+                current = {"taskId": task["id"], "evidenceId": key, "attempt": attempt}
+                if path in seen:
+                    return {
+                        "code": "evidence-path-collision",
+                        "first": seen[path],
+                        "second": current,
+                        "hint": "Use distinct paths per task and evidence ID, with an attempt-{attempt}/ directory. "
+                        "Paths are compared without regard to case.",
+                    }
+                seen[path] = current
+    return None
 
 
 def _completeness_projection(validation: dict[str, Any]) -> dict[str, Any]:

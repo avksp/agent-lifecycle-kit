@@ -442,7 +442,7 @@ def _validate_nested(manifest: dict[str, Any], blockers: list[dict[str, Any]]) -
             _object_keys(criterion, _CRITERION, f"acceptanceCriteria[{index}]", blockers)
     _object_keys(manifest.get("validation"), _VALIDATION, "validation", blockers)
     _validate_validation_ladder_contract(manifest.get("validation"), blockers)
-    orchestration = manifest.get("orchestration")
+    orchestration = manifest.get("orchestration", {})
     _object_keys(orchestration, _ORCHESTRATION, "orchestration", blockers)
     _validate_remediation_policy(orchestration, blockers)
     implementation_audit = manifest.get("implementationAudit")
@@ -524,12 +524,10 @@ def _validate_immutable_input_policy(manifest: dict[str, Any], blockers: list[di
 
 
 def _validate_remediation_policy(value: Any, blockers: list[dict[str, Any]]) -> None:
-    if value is None:
-        return
     if not isinstance(value, dict):
+        if value is None:
+            blockers.append(_blocker("plan-orchestration-invalid", "orchestration must be an object"))
         return
-    mode = value.get("remediationMode", "off")
-    attempts = value.get("maxTaskAttempts", 1)
     review_rounds = value.get("maxPlanReviewRounds", 1)
     if not isinstance(review_rounds, int) or isinstance(review_rounds, bool) or not 1 <= review_rounds <= 10:
         blockers.append(
@@ -538,7 +536,38 @@ def _validate_remediation_policy(value: Any, blockers: list[dict[str, Any]]) -> 
                 "orchestration.maxPlanReviewRounds must be an integer from 1 through 10",
             )
         )
-    if mode not in {"off", "ask", "bounded-auto"}:
+    _validate_task_remediation(value, blockers)
+
+
+def remediation_policy_summary(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Describe plan intent only, including on blocked workflow receipts."""
+    policy = manifest.get("orchestration", {})
+    blockers: list[dict[str, Any]] = []
+    if isinstance(policy, dict):
+        _validate_task_remediation(policy, blockers)
+    else:
+        blockers.append(_blocker("plan-orchestration-invalid", "orchestration must be an object"))
+    if blockers:
+        return {"status": "INVALID", "blockers": blockers, "authorityClaimed": False}
+    mode = policy.get("remediationMode", "off")
+    result = {
+        "remediationMode": mode,
+        "maxTaskAttempts": policy.get("maxTaskAttempts", 1),
+        "remediationModeSource": "manifest" if "remediationMode" in policy else "default",
+        "maxTaskAttemptsSource": "manifest" if "maxTaskAttempts" in policy else "default",
+        "onRework": "plan-amendment" if mode == "off" else "task-review-apply",
+        "onExhaustion": "plan-amendment",
+        "authorityClaimed": False,
+    }
+    if "remediationMode" not in policy:
+        result["hint"] = "For bounded-auto, explicitly set remediationMode and maxTaskAttempts (2-10) before freeze."
+    return result
+
+
+def _validate_task_remediation(value: dict[str, Any], blockers: list[dict[str, Any]]) -> None:
+    mode = value.get("remediationMode", "off")
+    attempts = value.get("maxTaskAttempts", 1)
+    if mode not in ("off", "ask", "bounded-auto"):
         blockers.append(
             _blocker(
                 "plan-remediation-mode-invalid",

@@ -7,9 +7,27 @@ from datetime import datetime
 from pathlib import Path
 
 try:
-    from .helpers import *  # noqa: F401,F403
+    from .helpers import (
+        LifecycleError,
+        _model_usage_receipt,
+        _result,
+        _write_state,
+        canonical_digest,
+        commit_task_result,
+        start_task,
+        write_json_create,
+    )
 except ImportError:
-    from helpers import *  # type: ignore  # noqa: F401,F403
+    from helpers import (
+        LifecycleError,
+        _model_usage_receipt,
+        _result,
+        _write_state,
+        canonical_digest,
+        commit_task_result,
+        start_task,
+        write_json_create,
+    )
 
 
 class RiskExecutionGateTests(unittest.TestCase):
@@ -68,6 +86,61 @@ class RiskExecutionGateTests(unittest.TestCase):
 
                 self.assertEqual(raised.exception.code, expected_code)
                 self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["tasks"][0]["status"], "RUNNING")
+
+    def test_subscription_still_requires_risk_invocation_count(self) -> None:
+        for counters in ({}, {"invocations": None}):
+            with self.subTest(counters=counters), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state_path, profile, result_path, usage_path = _started_risk_attempt(root)
+                receipt = _model_usage_receipt(profile["modelRoute"])
+                receipt["usage"] = counters
+                write_json_create(root / usage_path, receipt)
+                before = state_path.read_bytes()
+                with self.assertRaises(LifecycleError) as raised:
+                    commit_task_result(
+                        state_path,
+                        task_id="WS-01",
+                        operation_id="result-op",
+                        expected_revision=2,
+                        source_revision="source",
+                        result_path=result_path,
+                        model_usage_receipt_path=usage_path,
+                        reason="done",
+                    )
+                self.assertEqual(raised.exception.code, "risk-usage-invocations-missing")
+                self.assertEqual(state_path.read_bytes(), before)
+
+    def test_attested_subscription_result_with_missing_counters_preserves_known_usage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path, profile, result_path, usage_path = _started_risk_attempt(root)
+            receipt = _model_usage_receipt(profile["modelRoute"])
+            receipt["usage"] = {"invocations": 1, "billableTokens": None}
+            write_json_create(root / usage_path, receipt)
+            commit_task_result(
+                state_path,
+                task_id="WS-01",
+                operation_id="result-op",
+                expected_revision=2,
+                source_revision="source",
+                result_path=result_path,
+                model_usage_receipt_path=usage_path,
+                reason="done",
+            )
+            task = json.loads(state_path.read_text(encoding="utf-8"))["tasks"][0]
+            self.assertEqual(task["status"], "VERIFYING")
+            stored = task["modelUsageReceipt"]
+            self.assertEqual(stored["usage"], receipt["usage"])
+            self.assertIn("billableTokens", stored["validation"]["warnings"][0]["fields"])
+            checks = {c["id"]: c["status"] for c in stored["riskValidation"]["checks"]}
+            self.assertEqual(
+                checks,
+                {
+                    "risk-cap-invocations": "PASS",
+                    "risk-cap-wallSeconds": "UNAVAILABLE",
+                    "risk-cap-billableTokens": "UNAVAILABLE",
+                },
+            )
 
     def test_valid_attested_usage_records_risk_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

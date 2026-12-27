@@ -461,7 +461,7 @@ class LinkedAttemptTests(unittest.TestCase):
                     path.write_bytes(original)
         self.assertEqual(load_state(self.path), state)
 
-    def test_interrupted_linked_review_preserves_attempt_and_requires_known_usage(self):
+    def test_interrupted_linked_review_preserves_attempt_with_or_without_token_telemetry(self):
         for known in (False, True):
             with self.subTest(known=known):
                 self._prepare()
@@ -497,7 +497,6 @@ class LinkedAttemptTests(unittest.TestCase):
                 self.assertEqual(code, 0, payload)
                 paused = load_state(self.path)
                 self.assertEqual(paused["phase"], "BLOCKED")
-                before = self.path.read_bytes(), journal.read_bytes()
                 code, payload = _run_cli(
                     [
                         "workflow",
@@ -509,14 +508,13 @@ class LinkedAttemptTests(unittest.TestCase):
                         "4",
                     ]
                 )
+                self.assertEqual(code, 0, payload)
                 if known:
-                    self.assertEqual(code, 0, payload)
+                    self.assertNotIn("usageWarning", payload)
                 else:
-                    self.assertNotEqual(code, 0)
-                    self.assertEqual(payload["code"], "review-recovery-budget-unavailable")
-                    self.assertEqual((self.path.read_bytes(), journal.read_bytes()), before)
+                    self.assertEqual(payload["usageWarning"]["taskIds"], [task["id"]])
                 final = load_state(self.path)
-                self.assertEqual(final["phase"], "RUNNING" if known else "BLOCKED")
+                self.assertEqual(final["phase"], "RUNNING")
                 self.assertEqual(final["tasks"][0], task)
                 self.assertEqual(final["runDeadlineAt"], state["runDeadlineAt"])
                 self.assertEqual(final["authorization"], state["authorization"])
@@ -524,4 +522,4 @@ class LinkedAttemptTests(unittest.TestCase):
                 events = [event["eventType"] for event in read_events(journal)]
                 self.assertEqual(events.count("task-started"), 1)
                 self.assertEqual(events.count("task-result-committed"), 1)
-                self.assertEqual(events.count("run-resolved"), int(known))
+                self.assertEqual(events.count("run-resolved"), 1)

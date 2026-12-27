@@ -1192,7 +1192,7 @@ class ReviewMeshResultImportTests(unittest.TestCase):
                     if allowed:
                         result = import_review_mesh_result(profile=profile, assignment=assignment, reviewer_output=raw)
                         self.assertTrue(result["liveCallsStarted"])
-                        self.assertEqual(validate_review_mesh_result(result, profile=profile)["status"], "FAIL")
+                        self.assertEqual(validate_review_mesh_result(result, profile=profile)["status"], "PASS")
                     else:
                         with self.assertRaises(LifecycleError):
                             import_review_mesh_result(profile=profile, assignment=assignment, reviewer_output=raw)
@@ -1222,12 +1222,12 @@ class ReviewMeshResultImportTests(unittest.TestCase):
                 result = import_review_mesh_result(profile=profile, assignment=assignment, reviewer_output=raw)
                 self.assertEqual(result["budgetUsage"], raw["budgetUsage"])
                 validation = validate_review_mesh_result(result, profile=profile)
-                self.assertEqual(validation["status"], "FAIL")
-                self.assertEqual({b["code"] for b in validation["blockers"]}, {"review-mesh-result-usage-unavailable"})
+                self.assertEqual(validation["status"], "PASS")
+                self.assertEqual(validation["blockers"], [])
                 raw["budgetUsage"][field] += 1
                 overrun = import_review_mesh_result(profile=profile, assignment=assignment, reviewer_output=raw)
                 validation = validate_review_mesh_result(overrun, profile=profile)
-                self.assertEqual({b["code"] for b in validation["blockers"]}, {"review-mesh-result-usage-unavailable"})
+                self.assertEqual(validation["blockers"], [])
                 self.assertEqual(overrun["warnings"], validation["warnings"])
                 self.assertEqual(overrun["warnings"][0]["field"], field)
                 self.assertEqual(overrun["warnings"][0]["excess"], 1)
@@ -1366,6 +1366,12 @@ class ReviewMeshResultImportTests(unittest.TestCase):
         self.assertIsNone(result["independentEvidence"])
         self.assertFalse(result["roundParticipation"]["eligible"])
         self.assertEqual(validate_review_mesh_result(result, profile=profile)["status"], "FAIL")
+        raw = _raw_output()
+        raw.pop("budgetUsage")
+        missing = import_review_mesh_result(profile=profile, assignment=assignment, reviewer_output=raw)
+        self.assertEqual(missing["independence"], result["independence"])
+        self.assertEqual(missing["roundParticipation"], result["roundParticipation"])
+        self.assertEqual(validate_review_mesh_result(missing, profile=profile)["status"], "FAIL")
         # An estimate overrun neither hides findings nor establishes independence.
         raw = _raw_output()
         raw["budgetUsage"]["inputTokens"] = profile["budgetCap"]["maxInputTokens"] + 1
@@ -1445,7 +1451,7 @@ class ReviewMeshResultImportTests(unittest.TestCase):
                     profile=profile, assignment=assignment, reviewer_output={**_raw_output(), **bindings}
                 )
 
-    def test_import_unknown_usage_stays_null_and_fails_native_validation(self) -> None:
+    def test_import_unknown_usage_stays_null_and_warns_without_changing_verdict(self) -> None:
         profile, assignment = _profile_and_assignment()
         for usage in [None, {}, {"inputTokens": 0}, {"inputTokens": None, "invocations": 1}]:
             raw = _raw_output()
@@ -1458,11 +1464,17 @@ class ReviewMeshResultImportTests(unittest.TestCase):
                     result["budgetUsage"], {key: (usage or {}).get(key) for key in _raw_output()["budgetUsage"]}
                 )
                 self.assertEqual(result["budgetUsageStatus"], "UNAVAILABLE")
-                self.assertIsNone(result["crossCheckReceipt"])
+                self.assertEqual(result["crossCheckReceipt"]["budgetUsage"], result["budgetUsage"])
                 self.assertEqual(result["findings"], raw["findings"])
                 validation = validate_review_mesh_result(result, profile=profile)
-                self.assertEqual(validation["status"], "FAIL")
-                self.assertIn("review-mesh-result-usage-unavailable", {b["code"] for b in validation["blockers"]})
+                self.assertEqual(validation["status"], "PASS")
+                self.assertEqual(result["status"], raw["status"])
+                self.assertFalse(result["roundParticipation"]["eligible"])
+                self.assertEqual(validation["warnings"][-1]["code"], "cross-check-budget-usage-unavailable")
+                self.assertEqual(
+                    validation["warnings"][-1]["fields"],
+                    sorted(k for k, v in result["budgetUsage"].items() if v is None),
+                )
                 # Relabeling or deleting the unknown marker never makes null a measured zero.
                 for marker in [None, "OBSERVED"]:
                     forged = deepcopy(result)
@@ -1472,6 +1484,17 @@ class ReviewMeshResultImportTests(unittest.TestCase):
                         forged["budgetUsageStatus"] = marker
                     forged["resultDigest"] = canonical_digest({k: v for k, v in forged.items() if k != "resultDigest"})
                     self.assertEqual(validate_review_mesh_result(forged, profile=profile)["status"], "FAIL")
+
+    def test_missing_usage_preserves_pass_and_requires_matching_cross_check(self) -> None:
+        profile, assignment = _profile_and_assignment()
+        raw = {"status": "PASS", "findings": [], "schemaVersion": "reviewer-output.test"}
+        result = import_review_mesh_result(profile=profile, assignment=assignment, reviewer_output=raw)
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(validate_review_mesh_result(result, profile=profile)["status"], "PASS")
+        self.assertFalse(result["roundParticipation"]["eligible"])
+        result["crossCheckReceipt"] = None
+        result["resultDigest"] = canonical_digest({k: v for k, v in result.items() if k != "resultDigest"})
+        self.assertEqual(validate_review_mesh_result(result, profile=profile)["status"], "FAIL")
 
     def test_import_observed_zero_remains_distinct_from_unknown(self) -> None:
         profile, assignment = _profile_and_assignment()

@@ -7,7 +7,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
-from agent_lifecycle.contracts import canonical_digest  # noqa: E402
+from agent_lifecycle.contracts import LifecycleError, canonical_digest  # noqa: E402
 from agent_lifecycle.host_protocol import NormalizedUsage, build_model_usage_sidecar  # noqa: E402
 from agent_lifecycle.model_routing import validate_usage_receipt  # noqa: E402
 
@@ -19,6 +19,34 @@ class ModelUsageReceiptTests(unittest.TestCase):
         result = validate_usage_receipt(receipt, route_decision=decision, budget_targets=_budget_targets())
         self.assertEqual(result["schemaVersion"], "agent-lifecycle-model-usage-validation.v1")
         self.assertEqual(result["status"], "PASS")
+
+    def test_attested_partial_usage_warns_without_certifying_cap_conformance(self) -> None:
+        decision = _decision()
+        for usage in ({}, {"inputTokens": 0, "billableTokens": None, "toolCalls": 1}):
+            with self.subTest(usage=usage):
+                receipt = _receipt(decision)
+                receipt["usage"] = dict(usage)
+                validation = validate_usage_receipt(receipt, route_decision=decision, budget_targets=_budget_targets())
+                self.assertEqual(validation["status"], "PASS", validation)
+                self.assertEqual(receipt["usage"], usage)
+                self.assertEqual(validation["receiptDigest"], canonical_digest(receipt))
+                missing = validation["warnings"][0]["fields"]
+                self.assertIn("billableTokens", missing)
+                self.assertEqual("inputTokens" in missing, "inputTokens" not in usage)
+                check = next(c for c in validation["checks"] if c["id"] == "route-max-billable-tokens")
+                self.assertEqual((check["status"], check["value"]), ("UNAVAILABLE", None))
+                receipt["attestation"]["status"] = "MISSING"
+                self.assertEqual(validate_usage_receipt(receipt, route_decision=decision)["status"], "FAIL")
+
+    def test_partial_usage_does_not_hide_malformed_or_exhausted_metrics(self) -> None:
+        decision = _decision()
+        receipt = _receipt(decision)
+        for value in (-1, "1", True, 3.5):
+            with self.subTest(value=value), self.assertRaises(LifecycleError):
+                receipt["usage"] = {"inputTokens": value}
+                validate_usage_receipt(receipt, route_decision=decision)
+        receipt["usage"] = {"billableTokens": 999999}
+        self.assertEqual(validate_usage_receipt(receipt, route_decision=decision)["status"], "FAIL")
 
     def test_unattested_receipt_fails_validation(self) -> None:
         decision = _decision()

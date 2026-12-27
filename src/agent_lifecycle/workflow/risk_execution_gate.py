@@ -187,6 +187,14 @@ def clear_task_risk_profile(task: dict[str, Any]) -> None:
         task.pop("attemptModelRoute", None)
 
 
+def _risk_cap_status(value: Any, limit: Any) -> str:
+    if type(limit) is not int or limit < 0:
+        return "FAIL"
+    if value is None:
+        return "UNAVAILABLE"
+    return "PASS" if type(value) is int and 0 <= value <= limit else "FAIL"
+
+
 def validate_attempt_risk_usage(
     task: dict[str, Any],
     receipt: dict[str, Any],
@@ -235,6 +243,10 @@ def validate_attempt_risk_usage(
             ],
         }
         return {**body, "validationDigest": canonical_digest(body)}
+    return _validate_host_risk_usage(binding, receipt)
+
+
+def _validate_host_risk_usage(binding: dict[str, Any], receipt: dict[str, Any]) -> dict[str, Any]:
     usage = receipt.get("usage")
     if not isinstance(usage, dict):
         raise LifecycleError("risk-usage-missing", "risk-aware task requires usage metrics")
@@ -259,10 +271,8 @@ def validate_attempt_risk_usage(
     checks: list[dict[str, Any]] = []
     for metric, value in metrics.items():
         limit = caps.get(cap_fields[metric])
-        passed = isinstance(value, int) and not isinstance(value, bool) and isinstance(limit, int) and value <= limit
-        checks.append(
-            {"id": f"risk-cap-{metric}", "status": "PASS" if passed else "FAIL", "value": value, "limit": limit}
-        )
+        status = _risk_cap_status(value, limit)
+        checks.append({"id": "risk-cap-" + metric, "status": status, "value": value, "limit": limit})
     if any(item["status"] == "FAIL" for item in checks):
         raise LifecycleError("risk-usage-cap-exceeded", "risk-aware usage exceeded its bound caps", {"checks": checks})
     body = {

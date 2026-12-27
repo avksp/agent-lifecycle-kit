@@ -6,8 +6,19 @@ from pathlib import Path
 from typing import Any
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest
-from agent_lifecycle.contracts.implementation_audit_validation import IMPLEMENTATION_AUDIT_SCHEMA
-from agent_lifecycle.workflow.artifacts import artifact_path, require_artifact_identity
+from agent_lifecycle.contracts.canonical import sha256_hex
+from agent_lifecycle.contracts.evidence_receipt_schemas import load_evidence_receipt_bytes
+from agent_lifecycle.contracts.implementation_audit_validation import (
+    IMPLEMENTATION_AUDIT_SCHEMA,
+    validate_implementation_audit_report,
+)
+from agent_lifecycle.contracts.paths import read_stable_repository_file
+from agent_lifecycle.workflow.artifacts import (
+    artifact_path,
+    evidence_artifact_path,
+    read_attempt_history,
+    require_artifact_identity,
+)
 
 
 def verified_runtime_paths(
@@ -123,12 +134,7 @@ def verified_audit_path(
     report = require_artifact_identity(root, identity, label="implementation audit")
     if report.get("schemaVersion") != IMPLEMENTATION_AUDIT_SCHEMA:
         return set()
-    for key, expected in (("review", review), ("result", task.get("result"))):
-        item = report.get(key)
-        if not isinstance(item, dict) or not isinstance(expected, dict):
-            raise LifecycleError("runtime-binding-mismatch", "Missing audit subject")
-        if any(item.get(field) != expected[field] for field in ("path", "sha256", "bytes")):
-            raise LifecycleError("runtime-binding-mismatch", "Current task differs from the implementation audit")
+    _require_audit_subject(report, task, review)
     path = identity["path"]
     observed = {entry["path"] for entry in entries} - {path}
     audited = report["result"].get("changedFiles")
@@ -137,3 +143,110 @@ def verified_audit_path(
     if len(audited) != len(observed) or set(audited) != observed:
         raise LifecycleError("runtime-binding-mismatch", "Changed files differ from the implementation audit")
     return {path}
+
+
+def _require_audit_subject(report: dict[str, Any], task: dict[str, Any], review: dict[str, Any] | None) -> None:
+    for key, expected in (("review", review), ("result", task.get("result"))):
+        item = report.get(key)
+        if not isinstance(item, dict) or not isinstance(expected, dict):
+            raise LifecycleError("runtime-binding-mismatch", "Missing audit subject")
+        if any(item.get(field) != expected[field] for field in ("path", "sha256", "bytes")):
+            raise LifecycleError("runtime-binding-mismatch", "Current task differs from the implementation audit")
+
+
+def verified_attempt_paths(
+    root: Path,
+    state_path: Path,
+    state: dict[str, Any],
+    task: dict[str, Any],
+    candidates: set[str],
+    manifest: dict[str, Any],
+) -> set[str]:
+    """Classify retained attempts of this task only, without replaying their decisions."""
+    verified: set[str] = set()
+    for entry, result, review, report in read_attempt_history(state_path, state, task):
+        attempt = entry["attempt"]
+        if attempt >= task["attempt"]:
+            continue
+        for role, value in (("result", result), ("review", review)):
+            if (
+                entry[role]["path"] != artifact_path(task, role, attempt)
+                or any(value.get(key) != entry[key] for key in ("attempt", "runId", "taskId", "planDigest"))
+                or value.get("taskPacketHash") != task["packet"]["sha256"]
+            ):
+                raise LifecycleError("runtime-binding-mismatch", "Archived attempt does not match its task packet")
+        if (
+            result.get("sourceRevision") != entry["sourceRevision"]
+            or review.get("resultHash") != entry["result"]["sha256"]
+        ):
+            raise LifecycleError("runtime-binding-mismatch", "Archived attempt result differs from its review")
+        verified.update((entry["result"]["path"], entry["review"]["path"]))
+        if report is None or report.get("schemaVersion") != IMPLEMENTATION_AUDIT_SCHEMA:
+            continue
+        identity = entry["implementationAuditReport"]
+        check = validate_implementation_audit_report(report, state=state, task={"id": task["id"], "attempt": attempt})
+        if (
+            check["status"] != "PASS"
+            or identity.get("validation") != {"status": "PASS", "validationDigest": check["validationDigest"]}
+            or identity.get("reportDigest") != report["reportDigest"]
+        ):
+            raise LifecycleError("runtime-binding-mismatch", "Archived audit validation differs")
+        _require_audit_subject(report, entry, entry["review"])
+        verified.add(identity["path"])
+        verified.update(_verified_attempt_evidence(root, manifest, task, attempt, report))
+    return candidates & verified
+
+
+def _verified_attempt_evidence(
+    root: Path,
+    manifest: dict[str, Any],
+    task: dict[str, Any],
+    attempt: int,
+    report: dict[str, Any],
+) -> set[str]:
+    """Recognize archived receipt bytes, never satisfy the current evidence gate."""
+    entries = manifest.get("acceptance", {}).get("evidence", [])
+    verified: set[str] = set()
+    evidence = report.get("evidence")
+    supplied = evidence.get("suppliedEvidence") if isinstance(evidence, dict) else None
+    if not isinstance(supplied, list):
+        return verified
+    for item in supplied:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+            continue
+        path = item.get("path")
+        key = item.get("evidenceId")
+        if item.get("validationStatus") != "PASS" or key not in task.get("evidenceIds", []):
+            continue
+        matching = [e for e in entries if e.get("id") == key and isinstance(e.get("validation"), dict)]
+        if len(matching) != 1 or path != evidence_artifact_path(matching[0].get("artifactPath"), attempt):
+            continue
+        raw = read_stable_repository_file(root, path, max_bytes=262_144, label="archived receipt")
+        if len(raw) != item.get("bytes") or sha256_hex(raw) != item.get("sha256"):
+            raise LifecycleError("archived-artifact-changed", "Archived evidence differs from its audit")
+        receipt = load_evidence_receipt_bytes(raw)
+        _require_receipt_binding(receipt, item, report)
+        verified.add(path)
+    return verified
+
+
+def _require_receipt_binding(receipt: dict[str, Any], item: dict[str, Any], report: dict[str, Any]) -> None:
+    subject = receipt["subject"]
+    snapshot = report["result"].get("changeSetEvidence")
+    binding = {
+        "taskId": report["taskId"],
+        "attempt": report["attempt"],
+        "resultDigest": report["result"]["sha256"],
+        "snapshotHash": snapshot.get("snapshotHash") if isinstance(snapshot, dict) else None,
+    }
+    if (
+        receipt["evidenceId"] != item["evidenceId"]
+        or receipt["receiptDigest"] != item.get("receiptDigest")
+        or subject["scope"] != "TASK"
+        or subject["taskBindings"] != [binding]
+        or any(
+            subject[key] != report[key]
+            for key in ("runId", "packageId", "planDigest", "planRevision", "sourceRevision")
+        )
+    ):
+        raise LifecycleError("runtime-binding-mismatch", "Historical receipt differs from the archived task")

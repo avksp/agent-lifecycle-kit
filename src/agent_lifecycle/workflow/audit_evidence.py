@@ -22,7 +22,7 @@ from agent_lifecycle.contracts.evidence_receipt_schemas import (
 )
 from agent_lifecycle.contracts.paths import normalize_repo_path, read_stable_repository_file
 from agent_lifecycle.quality.validation_ladder import require_release_full_validation_receipt
-from agent_lifecycle.workflow.artifacts import artifact_identity, require_artifact_identity
+from agent_lifecycle.workflow.artifacts import artifact_identity, evidence_artifact_path, require_artifact_identity
 from agent_lifecycle.workflow.source_worktree import capture_attempt_product, hold_attempt_source_worktree
 
 
@@ -69,13 +69,7 @@ def _log_paths(entries: list[Any], required: list[str], attempt: Any) -> dict[st
         if not isinstance(item, dict) or item.get("id") not in required:
             continue
         key = item["id"]
-        path = item.get("artifactPath")
-        if not isinstance(path, str):
-            raise LifecycleError("evidence-contract-invalid", "required log has no artifactPath")
-        if "{attempt}" in path:
-            if type(attempt) is not int or attempt < 1:
-                raise LifecycleError("evidence-contract-invalid", "log requires a current attempt")
-            path = path.replace("{attempt}", str(attempt))
+        path = evidence_artifact_path(item.get("artifactPath"), attempt)
         rel = normalize_repo_path(path, label="evidence log")
         if key in paths.values() or rel in paths:
             raise LifecycleError("evidence-id-duplicate", "required log ID or path is duplicated")
@@ -173,7 +167,11 @@ def _validate_typed_task_evidence(
             raise LifecycleError("evidence-id-duplicate", "receipt evidence ID is duplicated")
         seen.add(evidence_id)
         entry = descriptor_by_id.get(evidence_id)
-        if evidence_id not in required or entry is None or rel != entry.get("artifactPath"):
+        if (
+            evidence_id not in required
+            or entry is None
+            or rel != evidence_artifact_path(entry.get("artifactPath"), task.get("attempt"))
+        ):
             raise LifecycleError("evidence-contract-invalid", "receipt path or ID is not required by the task")
         descriptor = validate_expected_evidence(entry.get("validation"))
         if descriptor["scope"] != "TASK":

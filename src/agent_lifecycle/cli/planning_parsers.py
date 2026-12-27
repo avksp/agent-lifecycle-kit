@@ -21,6 +21,18 @@ def _add_plan_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPar
     scaffold.add_argument("--owner", required=True)
     scaffold.add_argument("--base-ref", required=True)
     scaffold.add_argument("--base-sha", required=True)
+    scaffold.add_argument(
+        "--remediation-mode",
+        choices=["off", "ask", "bounded-auto"],
+        default="off",
+        help="task remediation mode",
+    )
+    scaffold.add_argument(
+        "--max-task-attempts",
+        type=int,
+        default=1,
+        help="maximum attempts per task, including the first attempt",
+    )
     compact = plan_sub.add_parser("compact-compile", help="create a canonical DRAFT from bounded compact input")
     compact.add_argument("--input", required=True)
     compact.add_argument("--out", required=True)

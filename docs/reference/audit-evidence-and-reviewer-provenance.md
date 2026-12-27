@@ -112,12 +112,10 @@ secret and local-path redaction policy. Import never grants independence or quor
 cannot claim `PASS`. A failed command remains in the output and makes the result
 `FAIL`, including when the enclosing input claims `PASS`; `WAIVED` is rejected.
 
-Each omitted or null resource measurement stays null in `budgetUsage`. Such a
-result has `budgetUsageStatus: UNAVAILABLE`, no `crossCheckReceipt`, and no round
-participation. Findings remain readable, but the normal result validator returns
-FAIL for unavailable usage, so the candidate cannot authorize work. Explicit
-measured zeros remain zero and retain the ordinary numeric receipt. No unknown
-measurement is replaced with zero, and import does not release financial holds.
+Missing measurements remain `null` in both `budgetUsage` and `crossCheckReceipt`.
+For `budgetUsageStatus: UNAVAILABLE` the validator lists missing fields in a
+warning. Measured zeros, the verdict and independence requirements are preserved.
+Import alone grants no round participation and releases no financial holds.
 
 Review Mesh profile permissions must agree with the nested cross-check profile, and an assignment cap must match its bound profile. Repaired digests do not override those joins. Result import rejects secret-bearing or local-path dictionary keys instead of renaming them and risking collisions. Bound assignment metadata containing secrets or local paths is refused before emission; import never redacts and re-signs that authority. Safe finding fields, unavailable usage and original inputs retain their existing semantics.
 

@@ -60,6 +60,8 @@ def s2_scaffold(
     owner: str,
     base_ref: str,
     base_sha: str,
+    remediation_mode: str = "off",
+    max_task_attempts: int = 1,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Return five authoring inputs, with one illustrative R/AC/EV chain."""
     documents = {
@@ -71,10 +73,15 @@ def s2_scaffold(
         ),
         "review-request.md": (
             "# Independent review request\n\n"
+            f"Check remediationMode={remediation_mode}, maxTaskAttempts={max_task_attempts} (including the first) "
+            "against the manifest. Changes to write scope or limits require a plan amendment.\n"
             "Review the specification and plan before freeze. Confirm ownership, scope, checks and evidence.\n"
         ),
     }
     package_id = plan_root.rsplit("/", 1)[-1]
+    evidence_artifact_path = f"{artifact_root}/evidence.json"
+    if remediation_mode in {"ask", "bounded-auto"}:
+        evidence_artifact_path = f"{artifact_root}/attempt-{{attempt}}/evidence.json"
     manifest = {
         "schemaVersion": "agent-plan-manifest.v1",
         "status": "DRAFT",
@@ -121,7 +128,7 @@ def s2_scaffold(
             "evidence": [
                 {
                     "id": "EV-01",
-                    "artifactPath": f"{artifact_root}/evidence.json",
+                    "artifactPath": evidence_artifact_path,
                     "description": "ALK_FILL_EVIDENCE",
                     "required": True,
                 }
@@ -144,7 +151,12 @@ def s2_scaffold(
         "finalAuditGates": ["[AC-01|EV-01] ALK_FILL_ACCEPTANCE"],
         "releaseImpact": "ALK_FILL_RELEASE_IMPACT",
         "implementationAudit": {"required": True, "finalRequired": True},
-        "orchestration": {"startMode": "approval-required", "maxParallelTasks": 1},
+        "orchestration": {
+            "startMode": "approval-required",
+            "maxParallelTasks": 1,
+            "remediationMode": remediation_mode,
+            "maxTaskAttempts": max_task_attempts,
+        },
         "budgets": {"maxInvocations": 12, "maxWallSeconds": 3600},
         "contextLimits": {"targetTokens": 4096},
         "forbiddenWrites": [".git", ".alk"],

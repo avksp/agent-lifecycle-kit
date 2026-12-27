@@ -22,6 +22,24 @@ except ImportError:
 
 
 class CliPlanCompletenessTests(unittest.TestCase):
+    def test_legacy_invalid_remediation_policy_is_advisory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = _manifest("S2")
+            self.assertNotEqual(manifest.get("schemaVersion"), "agent-plan-manifest.v1")
+            manifest.setdefault("orchestration", {}).update(remediationMode="ask", maxTaskAttempts=1)
+            path = Path(tmp) / "plan.manifest.json"
+            original = json.dumps(manifest).encode()
+            path.write_bytes(original)
+            code, result = _run_cli(["plan", "check", "--manifest", str(path), "--require-completeness"])
+            self.assertEqual(code, 0, result)
+            self.assertEqual(path.read_bytes(), original)
+            summary = result["remediationPolicy"]
+            self.assertEqual(summary["status"], "INVALID")
+            self.assertEqual(summary["blockers"][0]["code"], "plan-remediation-attempt-budget-too-low")
+            self.assertFalse(summary["authorityClaimed"])
+            self.assertNotIn("onRework", summary)
+            self.assertNotIn("onExhaustion", summary)
+
     def test_plan_completeness_check_cli_writes_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -36,6 +36,7 @@ def apply_task_review_outcome(
     finding_ids: list[str] | None = None,
     implementation_audit_path: str | None = None,
     reason: str,
+    record_rework_only: bool = False,
 ) -> dict[str, Any]:
     """Apply exactly one independently reviewed task outcome."""
 
@@ -64,6 +65,8 @@ def apply_task_review_outcome(
         allow_non_accepting_outcome=True,
     )
     verdict = validate_task_outcome_review(state, task, review, result=result)
+    if record_rework_only and verdict != "REWORK":
+        raise LifecycleError("task-rework-verdict-required", "Recording rework requires a REWORK review")
     if verdict == "ACCEPTED":
         return accept_task(
             state_path,
@@ -85,6 +88,7 @@ def apply_task_review_outcome(
             finding_ids=finding_ids or [],
             implementation_audit_path=implementation_audit_path,
             reason=reason,
+            record_rework_only=record_rework_only,
         )
     expected_phase = "RUNNING" if has_current_workflow_semantics(state) else "STEP_REVIEW"
     if state.get("phase") != expected_phase:

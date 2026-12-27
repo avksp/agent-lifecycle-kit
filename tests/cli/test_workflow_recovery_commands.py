@@ -302,27 +302,61 @@ class TechnicalReviewRecoveryTests(unittest.TestCase):
             self.assertEqual(payload["code"], "review-recovery-deadline-expired")
             self.assertEqual((path.read_bytes(), (root / "events.jsonl").read_bytes()), before)
 
-    def test_unknown_usage_is_not_zero_and_run_capacity_is_enforced(self) -> None:
+    def test_missing_tokens_warn_without_changing_usage_or_attempt(self) -> None:
         from agent_lifecycle.workflow.state import load_state, write_state_replace
 
-        for variant, expected in (
-            ("unknown", "review-recovery-budget-unavailable"),
-            ("run-cap", "review-recovery-budget-exhausted"),
-        ):
+        for variant in ("absent", "null", "zero"):
             with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
                 path, _ = self.fixture(Path(tmp))
                 state = load_state(path)
-                if variant == "unknown":
-                    state["tasks"][0]["usageTotals"].pop("reportedTokens")
+                task = state["tasks"][0]
+                totals = task["usageTotals"]
+                if variant == "absent":
+                    totals.pop("reportedTokens")
                 else:
-                    state["budgets"]["maxReportedTokensPerRun"] = 17
+                    totals["reportedTokens"] = None if variant == "null" else 0
+                state["budgets"]["maxReportedTokensPerRun"] = 17
                 write_state_replace(path, state)
                 self.pause(path)
-                before = path.read_bytes(), (Path(tmp) / "events.jsonl").read_bytes()
                 code, payload = self.resume(path)
-                self.assertNotEqual(code, 0)
-                self.assertEqual(payload["code"], expected)
-                self.assertEqual((path.read_bytes(), (Path(tmp) / "events.jsonl").read_bytes()), before)
+                self.assertEqual(code, 0, payload)
+                if variant == "zero":
+                    self.assertNotIn("usageWarning", payload)
+                else:
+                    self.assertEqual(
+                        payload["usageWarning"],
+                        {"code": "review-token-usage-unavailable", "reportedTokens": None, "taskIds": [task["id"]]},
+                    )
+                self.assertEqual(load_state(path)["tasks"][0], task)
+
+    def test_known_run_capacity_is_enforced(self) -> None:
+        from agent_lifecycle.workflow.state import load_state, write_state_replace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path, _ = self.fixture(Path(tmp))
+            state = load_state(path)
+            state["budgets"]["maxReportedTokensPerRun"] = 17
+            write_state_replace(path, state)
+            self.pause(path)
+            journal = Path(tmp) / "events.jsonl"
+            before = path.read_bytes(), journal.read_bytes()
+            code, payload = self.resume(path)
+            self.assertNotEqual(code, 0)
+            self.assertEqual(payload["code"], "review-recovery-budget-exhausted")
+            self.assertEqual((path.read_bytes(), journal.read_bytes()), before)
+
+    def test_missing_tokens_do_not_hide_known_subtotal_or_invalid_counts(self) -> None:
+        from agent_lifecycle.contracts import LifecycleError
+        from agent_lifecycle.workflow.run_transitions import _require_review_capacity
+
+        task = {"id": "review", "attempt": 1}
+        sibling = {"id": "other", "attempt": 1, "usageTotals": {"reportedTokens": 16}}
+        state = {"tasks": [task, sibling], "budgets": {"maxReportedTokensPerRun": 17}}
+        _require_review_capacity(state, task)
+        for value in (17, False, -1, "5", float("inf"), float("nan")):
+            with self.subTest(value=value), self.assertRaises(LifecycleError):
+                sibling["usageTotals"]["reportedTokens"] = value
+                _require_review_capacity(state, task)
 
     def test_semantic_rework_cannot_be_relabelled_as_technical_interruption(self) -> None:
         from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_json_object, write_json_create

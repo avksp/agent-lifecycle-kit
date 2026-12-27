@@ -422,6 +422,7 @@ def _dispatch_workflow_task(args: argparse.Namespace, state_path: Path) -> dict[
             finding_ids=args.finding_id,
             implementation_audit_path=args.implementation_audit,
             reason=args.reason,
+            record_rework_only=args.record_rework_only,
         )
         maybe_emit_workflow_progress_hook(args, command="workflow task-review-apply", state_path=state_path)
         return payload

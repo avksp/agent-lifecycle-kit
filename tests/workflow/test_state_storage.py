@@ -832,6 +832,52 @@ class StateStorageTests(unittest.TestCase):
         self.assertEqual(reference["lineage"]["planDigest"], "2" * 64)
         self.assertEqual(reference["lineage"]["sourceRevision"], "source")
 
+    def test_archived_change_set_keeps_its_owning_plan_across_adoption(self):
+        state = state_fixture()
+        task = state["tasks"][0]
+        task["attempt"] = task["ownershipReceipt"]["attempt"] = 2
+        entry = {
+            "schemaVersion": "agent-task-attempt-history-entry.v1",
+            "runId": "run",
+            "packageId": "package",
+            "taskId": "T",
+            "attempt": 1,
+            "planRevision": 2,
+            "planDigest": "2" * 64,
+            "sourceRevision": "source",
+            "resultChangeSetEvidence": deepcopy(task["resultChangeSetEvidence"]),
+        }
+        task["attemptHistory"] = [entry]
+        first = self.prepared(state)
+        persist_storage(self.root, first)
+        later = deepcopy(first.state)
+        later.update(planRevision=3, planDigest="3" * 64, sourceRevision="new")
+        later["tasks"][0]["adoptedFromPlanRevision"] = 2
+        archived = later["tasks"][0]["attemptHistory"][0]
+        original = deepcopy(archived["resultChangeSetEvidence"])
+        second = prepare_storage(later)
+        persist_storage(self.root, second)
+        self.assertEqual(second.state["tasks"][0]["attemptHistory"][0]["resultChangeSetEvidence"], original)
+        self.assertEqual(original["lineage"]["attempt"], 1)
+        for key, wrong in (
+            ("planDigest", "3" * 64),
+            ("planRevision", 3),
+            ("planRevision", 2.0),
+            ("planRevision", True),
+            ("attempt", True),
+            ("attempt", 1.0),
+            ("sourceRevision", "new"),
+            ("taskId", "other"),
+            ("packageId", "other"),
+            ("runId", "other"),
+            ("attempt", 2),
+        ):
+            with self.subTest(key=key, value=wrong):
+                changed = deepcopy(later)
+                changed["tasks"][0]["attemptHistory"][0][key] = wrong
+                with self.assertRaises(LifecycleError):
+                    prepare_storage(changed)
+
     def test_unreachable_prepared_objects_never_publish(self):
         prepared = self.prepared()
         data = b'{"unused":true}\n'
