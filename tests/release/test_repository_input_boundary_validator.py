@@ -101,13 +101,28 @@ class RepositoryInputBoundaryValidatorTests(unittest.TestCase):
     def test_removed_backend_protections_fail_for_specific_reasons_with_markers_retained(self):
         source = (ROOT / "src/agent_lifecycle/contracts/authority_io.py").read_text()
         for old, new, reason in (
+            (
+                "_open_authority_leaf(parent, leaf, before_path)",
+                "other()",
+                "open_authority_read:missing-call:_open_authority_leaf",
+            ),
+            (
+                "before_path = parent.stat_child(leaf)",
+                "before_path = other()",
+                "open_authority_read:missing-call:parent.stat_child",
+            ),
+            (
+                "before_path = parent.stat_child(leaf)",
+                "before_path = parent.stat_child(other)",
+                "open_authority_read:missing-leaf-stat",
+            ),
             ("os.O_NOFOLLOW", "0", "_Directory.open_child:missing-primitive:os.O_NOFOLLOW"),
             ("stat.S_ISREG(info.st_mode)", "True", "_require_regular:missing-call:stat.S_ISREG"),
             ('"st_mtime_ns"', '"REMOVED"', "_same_identity:missing-primitive:st_mtime_ns"),
             (
                 "_same_identity(before_path, before, content=True)",
                 "pass",
-                "open_authority_read:missing-descriptor-binding:before_path/before",
+                "_open_authority_leaf:missing-descriptor-binding:before_path/before",
             ),
         ):
             with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:

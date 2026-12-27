@@ -248,8 +248,8 @@ _FACADE_CALLS = {
     "write_json_replace_private": {_BACKEND + "replace_authority_bytes"},
 }
 _BACKEND_CALLS = {
-    "open_authority_read": {
-        "_parent",
+    "open_authority_read": {"_parent", "parent.stat_child", "_open_authority_leaf"},
+    "_open_authority_leaf": {
         "_require_regular",
         "_same_identity",
         "os.fdopen",
@@ -311,7 +311,13 @@ def _authority_checks(package_root: Path, backend_path: Path | None = None) -> d
                     present.update(n.value for n in nodes if isinstance(n, ast.Constant) and isinstance(n.value, str))
                     present.update(n.arg for n in nodes if isinstance(n, ast.keyword))
                     errors.extend(f"{function}:missing-primitive:{s}" for s in sorted(symbols - present))
-                reader = declarations.get("open_authority_read")
+                opener = declarations.get("open_authority_read")
+                if opener and not any(
+                    isinstance(node, ast.Assign) and ast.unparse(node) == "before_path = parent.stat_child(leaf)"
+                    for node in _live_nodes(opener)
+                ):
+                    errors.append("open_authority_read:missing-leaf-stat")
+                reader = declarations.get("_open_authority_leaf")
                 bindings = (
                     {
                         tuple(ast.unparse(a) for a in n.args)
@@ -327,7 +333,7 @@ def _authority_checks(package_root: Path, backend_path: Path | None = None) -> d
                     ("before", "parent.stat_child(leaf)"),
                 ):
                     if pair not in bindings:
-                        errors.append("open_authority_read:missing-descriptor-binding:" + "/".join(pair))
+                        errors.append("_open_authority_leaf:missing-descriptor-binding:" + "/".join(pair))
         except (SyntaxError, RecursionError):
             errors.append("unresolved-delegation")
         if label == "backend" and path.absolute() != (package_root / "contracts/authority_io.py").absolute():
