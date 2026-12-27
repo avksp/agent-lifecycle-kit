@@ -6,10 +6,12 @@ import hashlib
 import os
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import Protocol
 
+from agent_lifecycle.changesets.git import resolve_revision
 from agent_lifecycle.changesets.git_io import run_bounded_command
 from agent_lifecycle.contracts import LifecycleError
 from agent_lifecycle.contracts.authority_io import hold_authority_directory, open_authority_read
@@ -17,6 +19,7 @@ from agent_lifecycle.contracts.authority_io import hold_authority_directory, ope
 MAX_GIT_META_FILE_BYTES = 4 * 1024 * 1024
 MAX_GIT_DIRECTORY_REFERENCE_BYTES = 64 * 1024
 _UNAVAILABLE = "git-meta-pins-unavailable"
+_LINKED_SOURCE_UNAVAILABLE = "git-source-worktree-unavailable"
 
 # Repository-local files that shape what Git reports. A pin is the SHA-256 of
 # the file bytes or ``None`` when the file is absent.
@@ -28,6 +31,112 @@ class _HeldDirectory(Protocol):
     def path(self) -> Path: ...
 
     def stat_child(self, name: str) -> os.stat_result: ...
+
+
+@dataclass(frozen=True)
+class LinkedGitSource:
+    root: Path
+    git_directory: Path
+    common_directory: Path
+    root_identity: tuple[int, int]
+    git_directory_identity: tuple[int, int]
+    common_directory_identity: tuple[int, int]
+    baseline: str
+    head: str
+
+
+@contextmanager
+def hold_linked_git_source(controller_root: Path, source_root: Path, baseline: str) -> Iterator[LinkedGitSource]:
+    """Hold a registered sibling worktree through the caller's Git reads."""
+
+    with ExitStack() as stack:
+        try:
+            controller = stack.enter_context(hold_authority_directory(controller_root, root=controller_root))
+            source = stack.enter_context(hold_authority_directory(source_root, root=source_root))
+            controller_git, controller_common = stack.enter_context(_hold_git_directories(controller))
+            source_git, source_common = stack.enter_context(_hold_git_directories(source))
+            _require_distinct_linked_source(
+                controller, controller_git, controller_common, source, source_git, source_common
+            )
+            _require_git_directories(stack, controller.path, controller_git, controller_common)
+            _require_git_directories(stack, source.path, source_git, source_common)
+            _require_git_toplevel(stack, controller)
+            _require_git_toplevel(stack, source)
+            _require_source_baseline(controller.path, source.path, baseline)
+            head = resolve_revision(source.path, "HEAD", label="linked source HEAD")
+            identity = LinkedGitSource(
+                source.path,
+                source_git.path,
+                source_common.path,
+                _directory_identity(source),
+                _directory_identity(source_git),
+                _directory_identity(source_common),
+                baseline,
+                head,
+            )
+        except (LifecycleError, OSError, UnicodeError) as exc:
+            if isinstance(exc, LifecycleError) and exc.code == _LINKED_SOURCE_UNAVAILABLE:
+                raise
+            raise LifecycleError(_LINKED_SOURCE_UNAVAILABLE, "the linked source could not be verified") from exc
+
+        try:
+            yield identity
+        except BaseException as reader_error:
+            # Tell the guards to finish their own checks without interpreting the caller's error.
+            try:
+                stack.close()
+            except BaseException as guard_error:
+                raise reader_error from guard_error
+            raise
+
+        if resolve_revision(source.path, "HEAD", label="linked source HEAD") != head:
+            raise LifecycleError(_LINKED_SOURCE_UNAVAILABLE, "linked source HEAD changed during capture")
+
+
+def _require_distinct_linked_source(
+    controller: _HeldDirectory,
+    controller_git: _HeldDirectory,
+    controller_common: _HeldDirectory,
+    source: _HeldDirectory,
+    source_git: _HeldDirectory,
+    source_common: _HeldDirectory,
+) -> None:
+    if (
+        _same_identity(controller.stat_child("."), source.stat_child("."))
+        or _same_identity(controller_git.stat_child("."), source_git.stat_child("."))
+        or _same_identity(source_git.stat_child("."), source_common.stat_child("."))
+        or not _same_identity(controller_common.stat_child("."), source_common.stat_child("."))
+    ):
+        raise LifecycleError(_LINKED_SOURCE_UNAVAILABLE, "source must be a distinct linked worktree of the controller")
+
+
+def _require_git_toplevel(stack: ExitStack, root: _HeldDirectory) -> None:
+    completed = run_bounded_command(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=root.path,
+        timeout_seconds=10.0,
+        max_stdout_bytes=MAX_GIT_DIRECTORY_REFERENCE_BYTES,
+        isolate_git_environment=True,
+    )
+    if completed.returncode != 0:
+        raise LifecycleError(_LINKED_SOURCE_UNAVAILABLE, "Git did not identify a source toplevel")
+    reported = _reference_path(root.path, completed.stdout.removesuffix(b"\n"))
+    observed = _hold_observed_directory(stack, root, reported)
+    if not _same_identity(root.stat_child("."), observed.stat_child(".")):
+        raise LifecycleError(_LINKED_SOURCE_UNAVAILABLE, "Git toplevel disagrees with the held checkout")
+
+
+def _require_source_baseline(controller: Path, source: Path, baseline: str) -> None:
+    if (
+        resolve_revision(controller, baseline, label="controller baseline") != baseline
+        or resolve_revision(source, baseline, label="linked source baseline") != baseline
+    ):
+        raise LifecycleError(_LINKED_SOURCE_UNAVAILABLE, "linked source does not share the frozen baseline")
+
+
+def _directory_identity(directory: _HeldDirectory) -> tuple[int, int]:
+    info = directory.stat_child(".")
+    return info.st_dev, info.st_ino
 
 
 def capture_git_meta_pins(repository_root: Path) -> dict[str, str | None]:

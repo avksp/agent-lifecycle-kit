@@ -6,7 +6,7 @@ import hashlib
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_json_object
 from agent_lifecycle.contracts.canonical import load_json_object
@@ -249,8 +249,8 @@ def _historical_receipt(root: Path, identity: Any, schema: str) -> dict[str, Any
 
 
 def _require_current_predecessor(
-    root: Path, state: dict[str, Any], previous: dict[str, Any], latest: dict[str, Any] | None
-) -> None:
+    state: dict[str, Any], previous: dict[str, Any], latest: dict[str, Any] | None
+) -> dict[str, Any]:
     grant = state["authorization"]
     if (
         latest is None
@@ -266,6 +266,13 @@ def _require_current_predecessor(
         }
     ):
         raise LifecycleError(_RETAINED_RESULT_ERROR, "The latest execution grant differs from its consuming operation")
+    return latest
+
+
+def _require_predecessor_signature(
+    root: Path, state: dict[str, Any], previous: dict[str, Any], latest: dict[str, Any]
+) -> None:
+    grant = state["authorization"]
     policy = state.get("operatorSignaturePolicy")
     if isinstance(policy, dict) and policy["mode"] == "required":
         path = grant["authorizationReceipt"]["path"] + ".operator-signature.json"
@@ -288,14 +295,16 @@ def _read_operator_envelope(root: Path, path: str) -> tuple[dict[str, Any], dict
     return signed, {"path": path, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
-def verify_retained_result_registration(
-    state_path: Path,
-    state: dict[str, Any],
-    task: dict[str, Any],
-    *,
-    receipt_path: str,
-    bindings: dict[str, Any],
-) -> tuple[dict[str, Any], Callable[[], None]]:
+class _RegistrationInputs(NamedTuple):
+    receipt: dict[str, Any]
+    identity: dict[str, Any]
+    previous: dict[str, Any]
+    used_ids: set[str]
+    latest: dict[str, Any]
+
+
+def read_registration_inputs(state_path: Path, state: dict[str, Any], receipt_path: str) -> _RegistrationInputs:
+    """Check authorization history before preparing a retained product snapshot."""
     root = package_root(state_path, state)
     grant = require_consumed_execution_grant(state, failure_code=_RETAINED_RESULT_ERROR)
     previous_identity, previous = _read_consumed_receipt(root, grant, _RETAINED_RESULT_ERROR)
@@ -305,10 +314,28 @@ def verify_retained_result_registration(
     receipt = read_json_object(root / path, label="retained result authorization")
     identity = artifact_identity(root, path, receipt)
     used_ids, latest = _authorization_history(state_path, state)
+    if isinstance(receipt.get("authorizationId"), str) and receipt["authorizationId"] in used_ids:
+        raise LifecycleError("authorization-receipt-replayed", "Authorization identity was already consumed")
+    latest = _require_current_predecessor(state, previous, latest)
+    return _RegistrationInputs(receipt, identity, previous, used_ids, latest)
+
+
+def verify_retained_result_registration(
+    state_path: Path,
+    state: dict[str, Any],
+    task: dict[str, Any],
+    *,
+    inputs: _RegistrationInputs,
+    bindings: dict[str, Any],
+) -> tuple[dict[str, Any], Callable[[], None]]:
+    root = package_root(state_path, state)
+    receipt, identity, previous, used_ids, latest = inputs
+    path = identity["path"]
     signed_bindings = validate_retained_result_authorization(
         receipt, state=state, previous_receipt=previous, bindings=bindings, used_authorization_ids=used_ids
     )
-    _require_current_predecessor(root, state, previous, latest)
+
+    _require_predecessor_signature(root, state, previous, latest)
 
     def require_windows(observed_at: str) -> None:
         now = datetime.fromisoformat(observed_at)
@@ -337,7 +364,8 @@ def verify_retained_result_registration(
         require_artifact_identity(root, identity, label="retained result authorization")
         if _authorization_history(state_path, state) != (used_ids, latest):
             raise LifecycleError(_RETAINED_RESULT_ERROR, "Authorization history changed before registration")
-        _require_current_predecessor(root, state, previous, latest)
+        _require_current_predecessor(state, previous, latest)
+        _require_predecessor_signature(root, state, previous, latest)
         signed, artifact = _read_operator_envelope(root, signature_path)
         if artifact != signed_artifact:
             raise LifecycleError("retained-result-evidence-changed", "Registration signature changed")

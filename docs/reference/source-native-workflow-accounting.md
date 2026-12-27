@@ -70,6 +70,15 @@ Journal. Its qualifier is a trusted in-process source port, not reviewer output
 or a CLI policy file. Refresh grant, applicability, provider restrictions and
 progress through their existing validators; do not manufacture qualification.
 
+For an interrupted review, keep the task paused until the prior request and
+its cost are reconciled. A journal snapshot can show `READY` after an import
+even when the process admission check returns `PREPARATION_HISTORY_UNAVAILABLE`.
+That check requires a native `OPEN` record with zero opening balances and a
+complete operation history. Preserve the original journal and outstanding holds.
+Do not start an empty journal to obtain admission. The host must supply
+`preparation` to `run_external_job` for this check. Neither `workflow resolve`
+nor the standalone `adapter external-job run` command supplies that binding.
+
 An operation's existing attribution field stores bounded preparation metadata
 **before that operation is authorized and bound**. It records stable goal/phase,
 source, quantity, charged-work upper bound and semantic round. No table, store,

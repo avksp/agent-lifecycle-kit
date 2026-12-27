@@ -141,14 +141,15 @@ def validate_task_implementation_audit_artifact(
         validate_implementation_audit_report,
     )
 
+    origin, owner = typed_audit_execution(root, state, task, report, identity)
     validation = validate_implementation_audit_report(
         report,
-        state=state,
-        task=task,
+        state=origin,
+        task=owner,
         report_identity=identity,
     )
     require_implementation_audit_accepted(validation, report)
-    current_paths = _revalidate_task_evidence_report(state_path, state, task, report)
+    current_paths = _revalidate_task_evidence_report(state_path, state, task, report, (origin, owner))
     _validate_security_verification_artifact(state_path, state, task, report)
     if verified_evidence is not None:
         verified_evidence.update(current_paths)
@@ -278,18 +279,85 @@ def missing_required_implementation_audits(state_path: Path, state: dict[str, An
     return missing
 
 
+def _has_typed_receipts(report: dict[str, Any]) -> bool:
+    evidence = report.get("evidence")
+    supplied = evidence.get("suppliedEvidence") if isinstance(evidence, dict) else None
+    return isinstance(supplied, list) and any(isinstance(item, dict) and "evidenceId" in item for item in supplied)
+
+
+def typed_audit_execution(
+    root: Path, state: dict[str, Any], task: dict[str, Any], report: dict[str, Any], identity: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Bind preserved typed reports to the plan under which the task actually ran."""
+    from agent_lifecycle.workflow._review_journal import hold_review_journal
+    from agent_lifecycle.workflow.source_worktree import _execution_context
+
+    if task.get("planCompatibilityReceipt") is None or not _has_typed_receipts(report):
+        return state, task
+    journal = root / normalize_repo_path(state["eventLog"], label="eventLog")
+    with hold_review_journal(root, journal, state) as (events, _):
+        origin, owner, _ = _execution_context(root, state, task, events)
+    accepted = owner.get("implementationAuditReport")
+    if not isinstance(accepted, dict) or any(accepted.get(key) != identity[key] for key in ("path", "bytes", "sha256")):
+        raise LifecycleError("evidence-contract-invalid", "Historical audit differs from the accepted report")
+    return origin, owner
+
+
+def _historical_product(
+    root: Path,
+    state: dict[str, Any],
+    task: dict[str, Any],
+    origin: dict[str, Any],
+    owner: dict[str, Any],
+    result: dict[str, Any],
+    entries: list[Any],
+) -> dict[str, Any]:
+    from agent_lifecycle.changesets import require_current_task_change_set
+    from agent_lifecycle.workflow.audit_evidence import _typed_descriptors
+    from agent_lifecycle.workflow.plan_ownership import _verified_inventory
+    from agent_lifecycle.workflow.reviews import _validate_item_dispositions, _validate_task_result_body
+    from agent_lifecycle.workflow.source_worktree import capture_task_product
+
+    if not origin.get("manifestPath") or not isinstance(origin.get("packetSet"), dict):
+        raise LifecycleError("evidence-contract-invalid", "Original task plan unavailable")
+    manifest, _ = _verified_inventory(root, origin, origin["packetSet"])
+    required = owner["evidenceIds"]
+    prior = _typed_descriptors(manifest["acceptance"].get("evidence", []), required)
+    current = _typed_descriptors(entries, required)
+    if any(key not in prior or prior[key] != current.get(key) for key in required):
+        raise LifecycleError("evidence-contract-invalid", "Accepted evidence requirements changed")
+    _validate_task_result_body(origin, owner, result, allow_non_accepting_outcome=False)
+    _validate_item_dispositions(origin, owner, result, root)
+    snapshot = capture_task_product(root, state, task)
+    require_current_task_change_set(result, snapshot)
+    return snapshot
+
+
+def _supplied_paths(evidence_summary: dict[str, Any]) -> list[str]:
+    paths = evidence_summary.get("suppliedEvidence")
+    if not isinstance(paths, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("path"), str) for item in paths
+    ):
+        raise LifecycleError("evidence-contract-invalid", "audit evidence paths are invalid")
+    return [item["path"] for item in paths]
+
+
 def _revalidate_task_evidence_report(
     state_path: Path,
     state: dict[str, Any],
     task: dict[str, Any],
     report: dict[str, Any],
+    execution: tuple[dict[str, Any], dict[str, Any]] | None = None,
 ) -> set[str]:
+    origin, owner = execution or (state, task)
     manifest = load_state_manifest(state_path, state)
     if manifest is None:
         raise LifecycleError("evidence-contract-invalid", "current plan manifest is unavailable")
     acceptance = manifest.get("acceptance")
     entries = acceptance.get("evidence", []) if isinstance(acceptance, dict) else []
     typed = has_typed_evidence(entries)
+    if origin is not state and not typed:
+        raise LifecycleError("evidence-contract-invalid", "Adopted plan lacks typed evidence")
     if not typed and not has_task_log_paths(entries, task.get("evidenceIds", [])):
         return set()
     if manifest.get("status") != "FROZEN" or canonical_digest(manifest) != state.get("planDigest"):
@@ -307,20 +375,16 @@ def _revalidate_task_evidence_report(
     from agent_lifecycle.workflow.reviews import validate_task_result
 
     snapshot = None
-    if typed:
+    if origin is not state:
+        snapshot = _historical_product(root, state, task, origin, owner, result, entries)
+    elif typed:
         snapshot = validate_task_result(state, task, result, identity, repository_root=root, require_freshness=True)
-    paths = evidence_summary.get("suppliedEvidence")
-    if not isinstance(paths, list) or any(
-        not isinstance(item, dict) or not isinstance(item.get("path"), str) for item in paths
-    ):
-        raise LifecycleError("evidence-contract-invalid", "audit evidence paths are invalid")
-    current = validate_task_evidence_paths(
-        root, manifest, state, task, identity, snapshot, [item["path"] for item in paths]
-    )
+    paths = _supplied_paths(evidence_summary)
+    current = validate_task_evidence_paths(root, manifest, state, task, identity, snapshot, paths, execution=origin)
     if current["missingEvidenceIds"] or current != evidence_summary:
         raise LifecycleError("evidence-contract-invalid", "audit evidence summary is stale or incomplete")
     # Worker logs remain within worker write scope, even after a successful audit.
-    return {item["path"] for item in current["suppliedEvidence"]} if typed else set()
+    return set(paths) if typed else set()
 
 
 def _accepted_final_typed_tasks(state: dict[str, Any], frozen: dict[Any, Any], typed_ids: set[str]) -> dict[Any, Any]:
@@ -349,6 +413,34 @@ def _accepted_final_typed_tasks(state: dict[str, Any], frozen: dict[Any, Any], t
     return expected
 
 
+def _final_typed_ids(state_path: Path, state: dict[str, Any], selected: dict[str, Any]) -> set[str]:
+    """Keep accepted typed reports in scope even when a successor drops their descriptors."""
+    acceptance = selected.get("acceptance")
+    entries = acceptance.get("evidence") if isinstance(acceptance, dict) else None
+    entries = entries if isinstance(entries, list) else []
+    typed_ids = {
+        item["id"]
+        for item in entries
+        if isinstance(item, dict)
+        and isinstance(item.get("id"), str)
+        and isinstance(item.get("validation"), dict)
+        and validate_expected_evidence(item["validation"])["scope"] == "TASK"
+    }
+    for task in state.get("tasks", []):
+        if task.get("status") != "ACCEPTED" or not task.get("planCompatibilityReceipt"):
+            continue
+        accepted = task.get("implementationAuditReport")
+        if isinstance(accepted, dict) and not typed_ids.intersection(task.get("evidenceIds", [])):
+            from agent_lifecycle.workflow.artifacts import require_artifact_identity
+
+            report = require_artifact_identity(
+                package_root(state_path, state), accepted, label="accepted implementation audit"
+            )
+            if _has_typed_receipts(report):
+                raise LifecycleError("evidence-contract-invalid", "Adopted plan lacks accepted typed evidence")
+    return typed_ids
+
+
 def validate_final_task_evidence_reports(
     state_path: Path,
     state: dict[str, Any],
@@ -360,18 +452,7 @@ def validate_final_task_evidence_reports(
     selected = manifest if manifest is not None else load_state_manifest(state_path, state)
     if selected is None:
         raise LifecycleError("evidence-contract-invalid", "final audit plan manifest is unavailable")
-    acceptance = selected.get("acceptance")
-    entries = acceptance.get("evidence") if isinstance(acceptance, dict) else None
-    if not isinstance(entries, list):
-        return
-    typed_ids = {
-        item["id"]
-        for item in entries
-        if isinstance(item, dict)
-        and isinstance(item.get("id"), str)
-        and isinstance(item.get("validation"), dict)
-        and validate_expected_evidence(item["validation"])["scope"] == "TASK"
-    }
+    typed_ids = _final_typed_ids(state_path, state, selected)
     if not typed_ids:
         return
     if selected.get("status") != "FROZEN" or canonical_digest(selected) != state.get("planDigest"):

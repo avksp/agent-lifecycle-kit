@@ -47,9 +47,10 @@ from agent_lifecycle.workflow import (
     start_task,
     validate_budget_exceeded_policy,
 )
-from agent_lifecycle.workflow.artifacts import build_current_task_change_set, package_root
+from agent_lifecycle.workflow.artifacts import package_root
 from agent_lifecycle.workflow.closing_window import operator_claim_refusal
 from agent_lifecycle.workflow.initialization import initialize_compiled_workflow, project_workflow_initialization
+from agent_lifecycle.workflow.source_worktree import build_current_task_change_set
 from agent_lifecycle.workflow.state import load_state
 from agent_lifecycle.workflow.storage import task_evidence
 from agent_lifecycle.workflow.task_transitions import register_retained_result
@@ -317,6 +318,7 @@ def _dispatch_workflow_task(args: argparse.Namespace, state_path: Path) -> dict[
             operation_id=args.operation_id,
             expected_revision=args.expected_revision,
             source_revision=args.source_revision,
+            source_worktree=Path(args.source_worktree) if args.source_worktree is not None else None,
             risk_profile_path=args.risk_profile,
             strategy_path=args.strategy,
             strategy_inputs=_strategy_inputs(args),

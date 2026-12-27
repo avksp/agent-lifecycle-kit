@@ -14,11 +14,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_lifecycle.changesets.git_io import run_bounded_command
-from agent_lifecycle.changesets.git_meta import MAX_GIT_DIRECTORY_REFERENCE_BYTES
+from agent_lifecycle.changesets.git_meta import MAX_GIT_DIRECTORY_REFERENCE_BYTES, hold_linked_git_source
 from agent_lifecycle.contracts import LifecycleError, canonical_bytes, write_json_create
 from agent_lifecycle.contracts.authority_io import open_authority_read
 from agent_lifecycle.contracts.operator_signature_schemas import operator_authority_marker
 from agent_lifecycle.workflow import commit_task_result, rework_task, start_task
+from agent_lifecycle.workflow.task_snapshots import capture_linked_task_product
 from tests.cli.helpers import _run_cli
 from tests.contracts.test_operator_signature import policy
 from tests.workflow.helpers import _fresh_result, _result, _review, _write_state
@@ -28,6 +29,71 @@ REVIEW_PATH = "work/WS-01/attempt-1/task-review.json"
 
 
 class GitMetaPinCommitTests(unittest.TestCase):
+    def test_linked_snapshot_counts_ignored_files_before_scoping_to_task_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            controller, source, baseline = _linked_checkout(Path(tmp).resolve())
+            (source / ".gitignore").write_bytes(b"*.out\n")
+            (source / "src/product.out").write_bytes(b"worker")
+            (controller / "src/product.out").write_bytes(b"controller")
+            with hold_linked_git_source(controller, source, baseline) as identity:
+                with (
+                    patch("agent_lifecycle.changesets.snapshot.MAX_CHANGED_FILES", 1),
+                    self.assertRaises(LifecycleError) as refusal,
+                ):
+                    capture_linked_task_product(identity, ["src"])
+                self.assertEqual(refusal.exception.code, "task-snapshot-file-limit")
+                snapshot = capture_linked_task_product(identity, ["src"])
+            self.assertEqual(snapshot["allChangedFiles"], [".gitignore", "src/product.out"])
+            self.assertEqual(snapshot["changedFiles"], ["src/product.out"])
+            self.assertEqual(snapshot["entries"][0]["sha256"], hashlib.sha256(b"worker").hexdigest())
+
+    def test_linked_source_holds_distinct_checkout_at_the_shared_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            controller, source, baseline = _linked_checkout(Path(tmp).resolve())
+            with hold_linked_git_source(controller, source, baseline) as identity:
+                self.assertEqual(identity.root, source)
+                self.assertEqual((identity.baseline, identity.head), (baseline, baseline))
+                self.assertEqual(identity.common_directory, controller / ".git")
+                self.assertNotEqual(identity.git_directory, identity.common_directory)
+                self.assertNotEqual(identity.root_identity, identity.git_directory_identity)
+
+            (source / "src/example.py").write_bytes(b"value = 20\n")
+            _git(source, "commit", "-qam", "worker change")
+            with hold_linked_git_source(controller, source, baseline) as identity:
+                self.assertEqual(identity.baseline, baseline)
+                self.assertEqual(identity.head, _git(source, "rev-parse", "HEAD"))
+                self.assertNotEqual(identity.head, baseline)
+
+    def test_linked_source_refuses_an_unrelated_checkout_or_the_controller_itself(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp).resolve()
+            controller, _, baseline = _linked_checkout(parent)
+            foreign = parent / "foreign"
+            foreign.mkdir()
+            _init_git(foreign)
+            for repository in (controller, foreign):
+                with self.subTest(repository=repository.name):
+                    with (
+                        self.assertRaises(LifecycleError) as caught,
+                        hold_linked_git_source(controller, repository, baseline),
+                    ):
+                        self.fail("source must be refused before capture")
+                    self.assertEqual(caught.exception.code, "git-source-worktree-unavailable")
+
+    def test_linked_source_propagates_the_callers_validation_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            controller, source, baseline = _linked_checkout(Path(tmp).resolve())
+            errors = (
+                LifecycleError("fixture-validation-invalid", "fixture evidence failed validation"),
+                FileNotFoundError("fixture input is missing"),
+                OSError("fixture reading failed"),
+            )
+            for error in errors:
+                with self.subTest(error=type(error).__name__):
+                    with self.assertRaises(type(error)) as caught, hold_linked_git_source(controller, source, baseline):
+                        raise error
+                    self.assertIs(caught.exception, error)
+
     def test_native_linked_start_and_result_refuse_a_copy_and_accept_the_registered_checkout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             parent = Path(tmp).resolve()

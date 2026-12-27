@@ -46,11 +46,14 @@ def _descriptor():
     return descriptor
 
 
-def _write_receipts(root, state, task, snapshot):
-    subject = _expected_task_evidence_subject(root, state, task, task["result"], snapshot, _descriptor())
+def _write_receipts(root, state, task, snapshot, *, product=None, descriptor=None):
+    subject = _expected_task_evidence_subject(
+        product or root, state, task, task["result"], snapshot, descriptor or _descriptor()
+    )
     command_digest = canonical_digest("python3 -m unittest")
-    raw = (root / "src/file0.py").read_bytes()
-    ref = {"path": "src/file0.py", "sha256": sha256_hex(raw), "bytes": len(raw)}
+    log_path = "src/example.py" if product else "src/file0.py"
+    raw = (root / log_path).read_bytes()
+    ref = {"path": log_path, "sha256": sha256_hex(raw), "bytes": len(raw)}
     receipt = {
         "schemaVersion": "agent-evidence-receipt.v1",
         "subject": subject,

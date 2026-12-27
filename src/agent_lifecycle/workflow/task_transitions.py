@@ -10,6 +10,7 @@ from typing import Any
 from typing import cast as _validated_cast
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_json_object
+from agent_lifecycle.contracts.authority_io import AuthorityAppendInput
 from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES, load_json_object
 from agent_lifecycle.contracts.operator_signature_schemas import require_operator_authority
 from agent_lifecycle.contracts.paths import normalize_repo_path, read_stable_repository_file
@@ -33,7 +34,7 @@ from agent_lifecycle.workflow.artifacts import (
     require_artifact_identity,
     validate_attempt_history,
 )
-from agent_lifecycle.workflow.authorization import verify_retained_result_registration
+from agent_lifecycle.workflow.authorization import read_registration_inputs, verify_retained_result_registration
 from agent_lifecycle.workflow.gates import record_gate_receipts, validate_controller_gates
 from agent_lifecycle.workflow.implementation_audit_gate import (
     task_implementation_audit_required,
@@ -57,6 +58,7 @@ from agent_lifecycle.workflow.reviews import (
 )
 from agent_lifecycle.workflow.risk_execution_gate import validate_attempt_risk_usage
 from agent_lifecycle.workflow.selectors import find_task, ready_tasks, unlock_ready_tasks
+from agent_lifecycle.workflow.source_worktree import hold_product_root
 from agent_lifecycle.workflow.state import (
     GIT_META_PINS_FIELD,
     deadline_after,
@@ -94,8 +96,8 @@ def commit_task_result(
     budget_targets_path: str | None = None,
     reason: str,
 ) -> dict[str, Any]:
-    state = _mutable_state(state_path, operation_id, expected_revision)
-    payload, _ = _prepare_task_result(
+    state = load_for_update(state_path, operation_id=operation_id, expected_revision=expected_revision)
+    payload, _, journal = _prepare_task_result(
         state_path,
         state,
         task_id=task_id,
@@ -106,7 +108,14 @@ def commit_task_result(
         budget_targets_path=budget_targets_path,
         reason=reason,
     )
-    commit_state(state_path, state, operation_id=operation_id, event_type="task-result-committed", payload=payload)
+    commit_state(
+        state_path,
+        state,
+        operation_id=operation_id,
+        event_type="task-result-committed",
+        payload=payload,
+        expected_journal=journal,
+    )
     return status(state_path)
 
 
@@ -156,8 +165,9 @@ def register_retained_result(
         "reason": reason,
         "retained": True,
     }
+    registration_inputs = read_registration_inputs(state_path, state, registration_receipt_path)
     proposed = deepcopy(state)
-    payload, evidence = _prepare_task_result(state_path, proposed, **inputs)
+    payload, evidence, journal = _prepare_task_result(state_path, proposed, **inputs)
     bindings = {
         "operationId": operation_id,
         "taskId": task_id,
@@ -168,10 +178,11 @@ def register_retained_result(
         "evidenceDigest": canonical_digest(evidence),
     }
     registration, recheck_authorization = verify_retained_result_registration(
-        state_path, state, task, receipt_path=registration_receipt_path, bindings=bindings
+        state_path, state, task, inputs=registration_inputs, bindings=bindings
     )
     rechecked = deepcopy(state)
-    if _prepare_task_result(state_path, rechecked, **inputs) != (payload, evidence) or proposed != rechecked:
+    checked_payload, checked_evidence, _ = _prepare_task_result(state_path, rechecked, **inputs)
+    if checked_payload != payload or checked_evidence != evidence or proposed != rechecked:
         raise LifecycleError("retained-result-evidence-changed", "Prepared result or required evidence changed")
     root = package_root(state_path, state)
     for identity in (payload["result"], payload["modelUsageReceipt"], *evidence["controllerGateReceipts"]):
@@ -188,6 +199,7 @@ def register_retained_result(
         proposed,
         operation_id=operation_id,
         event_type="task-result-committed",
+        expected_journal=journal,
         payload={**payload, "retainedResultRegistration": {**registration, "evidence": evidence}},
     )
     return status(state_path)
@@ -254,7 +266,7 @@ def _prepare_task_result(
     budget_targets_path: str | None,
     reason: str,
     retained: bool = False,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, Any], dict[str, Any], AuthorityAppendInput | None]:
     if state["phase"] != "RUNNING":
         raise LifecycleError("invalid-phase", "task result requires RUNNING phase")
     if state.get("sourceRevision") != source_revision:
@@ -263,7 +275,7 @@ def _prepare_task_result(
     if task.get("status") != "RUNNING":
         raise LifecycleError("invalid-task-status", f"task {task_id} is not RUNNING")
     validate_attempt_history(state_path, state, task)
-    _require_current_a5_admission(state_path, state, task, operation_id, retained=retained)
+    journal = _require_current_a5_admission(state_path, state, task, operation_id, retained=retained)
     gate_receipts = validate_controller_gates(
         state_path,
         state,
@@ -288,7 +300,7 @@ def _prepare_task_result(
         require_freshness=retained or task_result_freshness_required(state),
         allow_non_accepting_outcome=has_current_workflow_semantics(state),
     )
-    if retained or isinstance(state.get("writePolicy"), dict):
+    if "sourceWorktreeBinding" not in task and (retained or isinstance(state.get("writePolicy"), dict)):
         _validate_task_write_scope(
             state,
             task,
@@ -372,14 +384,15 @@ def _prepare_task_result(
         "reason": reason,
     }
     if not retained:
-        return payload, {}
-    return payload, {
+        return payload, {}, journal
+    evidence = {
         "changeSetDigest": canonical_digest(result["changeSet"]),
         "controllerGateReceipts": gate_receipts,
         "modelUsageReceipt": model_usage_identity,
         "budgetTargets": budget_targets_identity,
         "lifecycleControlPostActionDigest": control_post_action["gateDigest"] if control_post_action else None,
     }
+    return payload, evidence, journal
 
 
 @workflow_transaction
@@ -393,7 +406,7 @@ def accept_task(
     implementation_audit_path: str | None = None,
     reason: str,
 ) -> dict[str, Any]:
-    state = _mutable_state(state_path, operation_id, expected_revision)
+    state = load_for_update(state_path, operation_id=operation_id, expected_revision=expected_revision)
     expected_phase = "RUNNING" if has_current_workflow_semantics(state) else "STEP_REVIEW"
     if state["phase"] != expected_phase:
         raise LifecycleError("invalid-phase", "task acceptance requires STEP_REVIEW phase")
@@ -404,7 +417,7 @@ def accept_task(
     if task.get("status") != "VERIFYING":
         raise LifecycleError("invalid-task-status", f"task {task_id} is not VERIFYING")
     validate_attempt_history(state_path, state, task)
-    _require_current_a5_admission(state_path, state, task, operation_id)
+    journal = _require_current_a5_admission(state_path, state, task, operation_id)
     gate_receipts = validate_controller_gates(
         state_path,
         state,
@@ -440,18 +453,19 @@ def accept_task(
         implementation_audit_path=implementation_audit_path,
         verified_evidence=verified_evidence,
     )
-    ownership_receipt = _validate_task_write_scope(
-        state,
-        task,
-        result,
-        changed_files=ownership_paths,
-        state_path=state_path,
-        audit_identity=implementation_audit,
-        review_identity=identity,
-        verified_evidence=verified_evidence,
-        include_plan_scope=freshness is not None,
-        repository_root=root,
-    )
+    with hold_product_root(root, state, task) as product_root:
+        ownership_receipt = _validate_task_write_scope(
+            state,
+            task,
+            result,
+            changed_files=ownership_paths,
+            state_path=state_path,
+            audit_identity=implementation_audit,
+            review_identity=identity,
+            verified_evidence=verified_evidence,
+            include_plan_scope=freshness is not None,
+            repository_root=product_root,
+        )
     _require_control_task_acceptance(state, task)
     record_gate_receipts(task, gate_receipts)
     task["ownershipReceipt"] = ownership_receipt
@@ -474,6 +488,7 @@ def accept_task(
         state,
         operation_id=operation_id,
         event_type="task-accepted",
+        expected_journal=journal,
         persist_artifacts=tuple(registry.persist for registry in prepared_registries),
         payload={"taskId": task_id, "attempt": task["attempt"], "review": task["review"], "reason": reason},
     )
@@ -495,7 +510,7 @@ def rework_task(
 ) -> dict[str, Any]:
     """Archive a verified attempt and authorize its next remediation attempt."""
 
-    state = _mutable_state(state_path, operation_id, expected_revision)
+    state = load_for_update(state_path, operation_id=operation_id, expected_revision=expected_revision)
     expected_phase = "RUNNING" if has_current_workflow_semantics(state) else "STEP_REVIEW"
     if state.get("phase") != expected_phase:
         raise LifecycleError("invalid-phase", "task rework requires STEP_REVIEW phase")
@@ -559,6 +574,9 @@ def rework_task(
             "finding IDs must exactly match the open findings in the REWORK evidence",
             {"missing": missing, "omitted": omitted, "available": sorted(available)},
         )
+    from agent_lifecycle.workflow.source_worktree import archive_attempt_source
+
+    source_event, expected_journal = archive_attempt_source(root, state, task)
     _validated_cast(list[dict[str, Any]], task.setdefault("attemptHistory", [])).append(
         {
             "schemaVersion": "agent-task-attempt-history-entry.v1",
@@ -576,13 +594,20 @@ def rework_task(
             "archivedAt": now_iso(),
             **{
                 key: deepcopy(task[key])
-                for key in ("attemptStartedAt", "attemptDeadlineAt", "usageIterations", "usageTotals")
+                for key in (
+                    "attemptStartedAt",
+                    "attemptDeadlineAt",
+                    "usageIterations",
+                    "usageTotals",
+                    "sourceWorktreeBinding",
+                )
                 if key in task
             },
         }
     )
     task["remediationFindingIds"] = requested
     clear_active_attempt_references(task)
+    task.pop("sourceWorktreeBinding", None)
     task["status"] = "REWORK"
     task["lastReason"] = reason
     if not has_current_workflow_semantics(state):
@@ -592,7 +617,9 @@ def rework_task(
         state,
         operation_id=operation_id,
         event_type="task-rework-requested",
+        expected_journal=expected_journal,
         payload={
+            **source_event,
             "taskId": task_id,
             "attempt": task["attempt"],
             "findingIds": requested,
@@ -626,10 +653,6 @@ def _validate_implementation_audit(
     )
 
 
-def _mutable_state(state_path: Path, operation_id: str, expected_revision: int) -> dict[str, Any]:
-    return load_for_update(state_path, operation_id=operation_id, expected_revision=expected_revision)
-
-
 def _require_current_a5_admission(
     state_path: Path,
     state: dict[str, Any],
@@ -637,7 +660,8 @@ def _require_current_a5_admission(
     operation_id: str,
     *,
     retained: bool = False,
-) -> None:
+) -> AuthorityAppendInput | None:
+    from agent_lifecycle.workflow._review_journal import hold_review_journal
     from agent_lifecycle.workflow.events import event_log_path, read_events
     from agent_lifecycle.workflow.immutable_input import (
         is_unadopted_ordinary_context,
@@ -648,12 +672,18 @@ def _require_current_a5_admission(
     if is_unadopted_ordinary_context(state, task):
         if retained:
             raise LifecycleError("a5-context-invalid", "Registration requires an adopted frozen plan")
-        return
+        return None
     root = package_root(state_path, state)
     manifest, lock, verification = _current_plan_envelope(root, state)
     if verification.get("manifestHash") != state["planDigest"] or lock.get("manifestHash") != state["planDigest"]:
         raise LifecycleError("a5-context-invalid", "A5 consumer plan identity is not verified")
-    events = list(read_events(event_log_path(state_path, state)))
+    path = event_log_path(state_path, state)
+    journal = None
+    if "sourceWorktreeBinding" in task:
+        with hold_review_journal(root, path, state) as (records, journal):
+            events = list(records.values())
+    else:
+        events = list(read_events(path))
     if retained:
         events = _retained_registration_events(root, state, manifest, verification, events, operation_id)
     registry = (
@@ -680,6 +710,7 @@ def _require_current_a5_admission(
     )
     if retained:
         _require_original_wall_caps(state, task, manifest, events)
+    return journal
 
 
 def _retained_registration_events(

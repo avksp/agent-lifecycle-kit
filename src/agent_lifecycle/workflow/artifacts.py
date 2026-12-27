@@ -226,45 +226,6 @@ def validate_attempt_history(state_path: Path, state: dict[str, Any], task: dict
         previous_attempt = attempt
 
 
-def build_current_task_change_set(
-    state_path: Path,
-    *,
-    task_id: str,
-) -> dict[str, Any]:
-    """Build read-only change-set evidence for the current task attempt."""
-
-    from agent_lifecycle.changesets import capture_task_change_set
-    from agent_lifecycle.workflow.selectors import find_task
-    from agent_lifecycle.workflow.state import load_state
-
-    state = load_state(state_path)
-    task = find_task(state, task_id)
-    if task.get("status") != "RUNNING":
-        raise LifecycleError("invalid-task-status", f"task {task_id} is not RUNNING")
-    evidence = capture_task_change_set(
-        package_root(state_path, state),
-        baseline=str(state.get("sourceRevision") or ""),
-        write_paths=[path for path in task.get("writes", []) if isinstance(path, str)],
-    )
-    return {
-        **evidence,
-        "runId": state.get("runId"),
-        "packageId": state.get("packageId"),
-        "taskId": task_id,
-        "attempt": task.get("attempt"),
-        "planDigest": state.get("planDigest"),
-        "sourceRevision": state.get("sourceRevision"),
-        "readOnly": True,
-        "stateWritten": False,
-        "modelCallsStarted": False,
-        "productionPromotionClaimed": False,
-        "claim": {
-            "schemaVersion": "agent-task-change-set-claim.v1",
-            **{key: evidence[key] for key in ("provider", "baselineSha", "fileSetHash", "diffHash", "snapshotHash")},
-        },
-    }
-
-
 def next_available_attempt(
     state_path: Path,
     state: dict[str, Any],

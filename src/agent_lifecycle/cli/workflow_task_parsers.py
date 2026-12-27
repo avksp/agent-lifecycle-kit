@@ -39,6 +39,7 @@ def add_workflow_task_parsers(
     workflow_task.add_argument("--expected-revision", required=True, type=int)
     workflow_task.add_argument("--source-revision", required=True)
     workflow_task.add_argument("--risk-profile")
+    workflow_task.add_argument("--source-worktree", help="Linked source checkout path relative to the workflow package")
     add_strategy_adoption_args(workflow_task)
     workflow_task.add_argument("--reason", required=True)
     workflow_result = workflow_sub.add_parser("task-result")

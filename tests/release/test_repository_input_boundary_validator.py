@@ -107,6 +107,11 @@ class RepositoryInputBoundaryValidatorTests(unittest.TestCase):
                 "open_authority_read:missing-call:_open_authority_leaf",
             ),
             (
+                "_open_authority_leaf(parent, leaf, expected_entry)",
+                "other()",
+                "read_held_authority_bytes:missing-call:_open_authority_leaf",
+            ),
+            (
                 "before_path = parent.stat_child(leaf)",
                 "before_path = other()",
                 "open_authority_read:missing-call:parent.stat_child",
@@ -133,6 +138,23 @@ class RepositoryInputBoundaryValidatorTests(unittest.TestCase):
                 backend = next(c for c in checks if c["id"] == "authority-backend")
                 self.assertEqual(backend["status"], "FAIL")
                 self.assertIn(reason, backend["errors"])
+
+    def test_each_bounded_reader_requires_all_three_steps(self):
+        source = (ROOT / "src/agent_lifecycle/contracts/authority_io.py").read_text()
+        for reader in ("read_authority_bytes", "read_held_authority_bytes"):
+            prefix, marker, rest = source.partition(f"def {reader}(")
+            body, end, suffix = rest.partition("\ndef ")
+            for step in ("_require_authority_read_cap", "_read_authority_stream", "_require_authority_read_size"):
+                with self.subTest(reader=reader, step=step), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    self.copy_authority_sources(root)
+                    self.assertEqual(body.count(step), 1)
+                    changed = prefix + marker + body.replace(step, "other") + end + suffix
+                    (root / "contracts/authority_io.py").write_text(changed)
+                    checks = _authority_checks(root)["checks"]
+                    backend = next(c for c in checks if c["id"] == "authority-backend")
+                    self.assertEqual(backend["status"], "FAIL")
+                    self.assertIn(f"{reader}:missing-call:{step}", backend["errors"])
 
     def test_marker_only_backend_cannot_earn_a_pass(self):
         with tempfile.TemporaryDirectory() as directory:

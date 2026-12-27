@@ -90,14 +90,8 @@ def validate_final_audit_outcome_report(
     return {**body, "validationDigest": canonical_digest(body)}
 
 
-def validate_implementation_audit_report(
-    report: dict[str, Any],
-    *,
-    state: dict[str, Any] | None = None,
-    task: dict[str, Any] | None = None,
-    report_identity: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    _ = report_identity
+def implementation_audit_envelope_blockers(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Check the report itself before the caller applies its plan lineage rules."""
     blockers: list[dict[str, Any]] = []
     if report.get("schemaVersion") != IMPLEMENTATION_AUDIT_SCHEMA:
         blockers.append(
@@ -141,6 +135,19 @@ def validate_implementation_audit_report(
     auditor = report.get("auditor")
     if not isinstance(auditor, dict) or auditor.get("independent") is not True:
         blockers.append({"code": "implementation-audit-auditor", "message": "auditor must be independent"})
+    return blockers
+
+
+def validate_implementation_audit_report(
+    report: dict[str, Any],
+    *,
+    state: dict[str, Any] | None = None,
+    task: dict[str, Any] | None = None,
+    report_identity: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    _ = report_identity
+    blockers = implementation_audit_envelope_blockers(report)
+    verdict = report.get("verdict")
     if state is not None:
         _check_expected(
             report,
@@ -278,6 +285,7 @@ def _has_open_blocking_findings(payload: dict[str, Any]) -> bool:
 __all__ = [
     "FINAL_IMPLEMENTATION_AUDIT_SCHEMA",
     "IMPLEMENTATION_AUDIT_SCHEMA",
+    "implementation_audit_envelope_blockers",
     "require_implementation_audit_accepted",
     "require_implementation_audit_rework",
     "validate_final_implementation_audit",

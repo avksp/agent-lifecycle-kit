@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 from agent_lifecycle.changesets.git_io import run_bounded_command
@@ -10,64 +11,62 @@ from agent_lifecycle.contracts.paths import normalize_git_revision, normalize_re
 
 MAX_GIT_OUTPUT_BYTES = 16 * 1024 * 1024
 GIT_TIMEOUT_SECONDS = 30.0
+_WORKTREE_GIT = ("git", "--git-dir=.git", "--work-tree=.")
+
+
+@dataclass(frozen=True)
+class GitPathInventory:
+    tracked: tuple[str, ...]
+    untracked: tuple[str, ...]
+
+
+def changed_path_inventory(cwd: Path, *, base: str | None = None) -> GitPathInventory:
+    """Inventory changed paths from the repository root, including Git-ignored paths."""
+    tracked, untracked = _collect_changed_paths(cwd, base=base, authoritative=True)
+    untracked_paths = set(untracked)
+    untracked_paths.difference_update(tracked)
+    return GitPathInventory(tuple(_normalized_sorted(tracked)), tuple(_normalized_sorted(untracked_paths)))
 
 
 def changed_files(cwd: Path, *, base: str | None = None) -> list[str]:
-    paths: set[str] = set()
+    """List changed paths using Git's standard untracked ignore rules."""
+    tracked, untracked = _collect_changed_paths(cwd, base=base, authoritative=False)
+    tracked.update(untracked)
+    return _normalized_sorted(tracked)
+
+
+def _collect_changed_paths(cwd: Path, *, base: str | None, authoritative: bool) -> tuple[set[str], list[str]]:
+    git_argv = _WORKTREE_GIT if authoritative else ("git",)
+    diff = [*git_argv, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z"]
     if base is not None:
-        revision = _resolve_revision(cwd, base, label="base")
-        paths.update(
-            _git_paths(
-                cwd,
-                [
-                    "git",
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-renames",
-                    "--name-only",
-                    "-z",
-                    "--end-of-options",
-                    revision,
-                    "--",
-                ],
-            )
-        )
+        revision = _resolve_revision(cwd, base, label="base", git_argv=git_argv)
+        tracked = set(_git_paths(cwd, [*diff, "--end-of-options", revision, "--"]))
     else:
-        paths.update(
-            _git_paths(
-                cwd,
-                ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", "--"],
-            )
-        )
-        paths.update(
-            _git_paths(
-                cwd,
-                [
-                    "git",
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-renames",
-                    "--name-only",
-                    "-z",
-                    "--cached",
-                    "--",
-                ],
-            )
-        )
-    paths.update(_git_paths(cwd, ["git", "ls-files", "--others", "--exclude-standard", "-z"]))
-    return sorted(normalize_repo_path(path) for path in paths if path)
+        tracked = set(_git_paths(cwd, [*diff, "--"]))
+        tracked.update(_git_paths(cwd, [*diff, "--cached", "--"]))
+    others = [*git_argv, "ls-files", "--others"]
+    if not authoritative:
+        others.append("--exclude-standard")
+    return tracked, _git_paths(cwd, [*others, "-z"])
+
+
+def _normalized_sorted(paths: set[str]) -> list[str]:
+    return sorted(normalize_repo_path(path) for path in paths)
 
 
 def resolve_revision(cwd: Path, revision: str, *, label: str = "revision") -> str:
+    return _resolve_revision(cwd, revision, label=label, git_argv=("git",))
+
+
+def _resolve_revision(cwd: Path, revision: str, *, label: str, git_argv: tuple[str, ...]) -> str:
     value = normalize_git_revision(revision, label=label)
     try:
         completed = run_bounded_command(
-            ["git", "rev-parse", "--verify", "--end-of-options", f"{value}^{{commit}}"],
+            [*git_argv, "rev-parse", "--verify", "--end-of-options", f"{value}^{{commit}}"],
             cwd=cwd,
             timeout_seconds=GIT_TIMEOUT_SECONDS,
             max_stdout_bytes=128,
+            isolate_git_environment=True,
         )
     except (OSError, LifecycleError) as exc:
         raise LifecycleError("invalid-git-revision", f"{label}: revision cannot be resolved") from exc
@@ -81,12 +80,6 @@ def resolve_revision(cwd: Path, revision: str, *, label: str = "revision") -> st
     if any(char not in "0123456789abcdef" for char in value):
         raise LifecycleError("invalid-git-revision", f"{label}: revision cannot be resolved")
     return value
-
-
-def _resolve_revision(cwd: Path, revision: str, *, label: str = "revision") -> str:
-    """Keep the established repository-input boundary marker."""
-
-    return resolve_revision(cwd, revision, label=label)
 
 
 def _git_path_failure(exc: LifecycleError) -> LifecycleError:
@@ -115,6 +108,7 @@ def _git_paths(cwd: Path, argv: list[str]) -> list[str]:
             cwd=cwd,
             timeout_seconds=GIT_TIMEOUT_SECONDS,
             max_stdout_bytes=MAX_GIT_OUTPUT_BYTES,
+            isolate_git_environment=True,
         )
     except LifecycleError as exc:
         raise _git_path_failure(exc) from exc
@@ -133,4 +127,4 @@ def _git_paths(cwd: Path, argv: list[str]) -> list[str]:
     return paths
 
 
-__all__ = ["changed_files", "resolve_revision"]
+__all__ = ["GitPathInventory", "changed_files", "changed_path_inventory", "resolve_revision"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 from typing import cast as _validated_cast
 
@@ -208,7 +209,14 @@ def original_legacy_plan_from_history(
     task: dict[str, Any],
     events: list[dict[str, Any]],
 ) -> str:
-    """Follow verified native compatible adoptions back to the execution plan."""
+    return original_task_from_history(state, task, events)[0]["planDigest"]
+
+
+def original_task_from_history(
+    state: dict[str, Any], task: dict[str, Any], events: list[dict[str, Any]], *, root: Path | None = None
+) -> tuple[dict[str, Any], dict[str, Any], int | None]:
+    """Resolve the accepted execution and the first adoption that carried it forward."""
+    cutoff = None
     current, current_task = state, task
     seen = set()
     while current_task.get("planCompatibilityReceipt") is not None:
@@ -236,21 +244,30 @@ def original_legacy_plan_from_history(
             or operation.get("stateRevision") != event.get("stateRevision")
         ):
             raise LifecycleError("a5-context-invalid", "Legacy compatibility lacks its native operation")
-        candidates = _legacy_snapshot_candidates(state, task, receipt, current_task)
+        revision = event.get("stateRevision")
+        if type(revision) is not int or (cutoff is not None and revision >= cutoff):
+            raise LifecycleError("a5-context-invalid", "Compatibility adoptions are out of order")
+        cutoff = revision
+        candidates = _legacy_snapshot_candidates(state, task, receipt, current_task, root=root)
         if len(candidates) != 1:
             raise LifecycleError("a5-context-invalid", "Legacy accepted task lineage is missing or ambiguous")
         current, current_task = candidates[0]
-    return current["planDigest"]
+    return current, current_task, cutoff
 
 
 def _legacy_snapshot_candidates(
-    state: dict[str, Any], task: dict[str, Any], receipt: dict[str, Any], current_task: dict[str, Any]
+    state: dict[str, Any],
+    task: dict[str, Any],
+    receipt: dict[str, Any],
+    current_task: dict[str, Any],
+    *,
+    root: Path | None = None,
 ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     from agent_lifecycle.planning.task_compatibility import task_contracts_compatible
 
     snapshots = [
         snapshot
-        for snapshot in historical_snapshots(state)
+        for snapshot in historical_snapshots(state, root=root)
         if {key: snapshot.get(key) for key in ("runId", "packageId", "planRevision", "planDigest", "sourceRevision")}
         == receipt.get("previousPlan")
     ]

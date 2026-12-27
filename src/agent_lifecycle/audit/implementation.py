@@ -8,15 +8,24 @@ from typing import Any
 from typing import cast as _validated_cast
 
 from agent_lifecycle.audit.ownership import build_ownership_report_from_manifest, ownership_summary, report_has_category
-from agent_lifecycle.changesets import capture_task_change_set
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_json_object
 from agent_lifecycle.contracts.authority_text import require_review_text
+from agent_lifecycle.contracts.implementation_audit_validation import (
+    FINAL_IMPLEMENTATION_AUDIT_SCHEMA,
+    IMPLEMENTATION_AUDIT_SCHEMA,
+    implementation_audit_envelope_blockers,
+)
+from agent_lifecycle.contracts.implementation_audit_validation import (
+    require_implementation_audit_accepted as require_implementation_audit_accepted,
+)
+from agent_lifecycle.contracts.implementation_audit_validation import (
+    validate_final_implementation_audit as validate_final_contract,
+)
 from agent_lifecycle.contracts.paths import normalize_repo_path
 from agent_lifecycle.contracts.review_remedy_schemas import remedy_policy
 from agent_lifecycle.contracts.review_verdict import (
     BLOCKING_REVIEW_SEVERITIES,
     REVIEW_SEVERITY_RANK,
-    open_blocking_finding_ids,
 )
 from agent_lifecycle.planning.task_compatibility import (
     validate_task_plan_compatibility_receipt,
@@ -26,6 +35,7 @@ from agent_lifecycle.review_mesh.remediation import evidence_values, load_remedy
 from agent_lifecycle.workflow.artifacts import artifact_identity, package_root, require_artifact_identity
 from agent_lifecycle.workflow.implementation_audit_gate import (
     implementation_audit_reviewer_admission,
+    typed_audit_execution,
     validate_final_task_evidence_reports,
     validate_task_evidence_paths,
 )
@@ -39,10 +49,8 @@ from agent_lifecycle.workflow.reviews import (
 )
 from agent_lifecycle.workflow.sandbox_policy import validate_task_sandbox_evidence
 from agent_lifecycle.workflow.selectors import find_task
+from agent_lifecycle.workflow.source_worktree import capture_task_product, hold_product_root
 from agent_lifecycle.workflow.state import load_state
-
-IMPLEMENTATION_AUDIT_SCHEMA = "agent-implementation-audit-report.v1"
-FINAL_IMPLEMENTATION_AUDIT_SCHEMA = "agent-final-implementation-audit.v1"
 
 
 def _implementation_external_receipts(
@@ -304,10 +312,11 @@ def _resolve_current_ownership(
             message="caller-supplied changed paths do not match the current repository snapshot",
             context={"expected": changed, "actual": supplied},
         )
-    ownership = build_ownership_report_from_manifest(
-        manifest, changed, manifest_path=manifest_path, base=base, repository_root=root, managed=managed
-    )
-    if snapshot_evidence and not blockers:
+    with hold_product_root(root, state, task) as product_root:
+        ownership = build_ownership_report_from_manifest(
+            manifest, changed, manifest_path=manifest_path, base=base, repository_root=product_root, managed=managed
+        )
+    if snapshot_evidence and not blockers and "sourceWorktreeBinding" not in task:
         _capture(
             "ownership",
             findings,
@@ -344,16 +353,12 @@ def validate_implementation_audit_report(
     report_identity: dict[str, Any] | None = None,
     reviewer_admission: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    blockers: list[dict[str, Any]] = []
     compatibility_validation: dict[str, Any] | None = None
     require_review_text(report)
     if reviewer_admission is None or reviewer_admission.get("reportDigest") != canonical_digest(report):
         require_supported_review_provenance(report, native_phase="implementation-audit")
-    _collect_implementation_audit_envelope_blockers(report, blockers)
+    blockers = implementation_audit_envelope_blockers(report)
     verdict = report.get("verdict")
-    auditor = report.get("auditor")
-    if not isinstance(auditor, dict) or auditor.get("independent") is not True:
-        blockers.append({"code": "implementation-audit-auditor", "message": "auditor must be independent"})
     if state is not None:
         expected = {
             "runId": state.get("runId"),
@@ -394,57 +399,6 @@ def validate_implementation_audit_report(
         "planCompatibility": compatibility_validation,
     }
     return {**body, "validationDigest": canonical_digest(body)}
-
-
-def _collect_implementation_audit_envelope_blockers(report: dict[str, Any], blockers: list[dict[str, Any]]) -> None:
-    if report.get("schemaVersion") != IMPLEMENTATION_AUDIT_SCHEMA:
-        blockers.append(
-            {"code": "implementation-audit-schema", "message": "unsupported implementation audit schemaVersion"}
-        )
-    body = {key: value for key, value in report.items() if key != "reportDigest"}
-    if report.get("reportDigest") != canonical_digest(body):
-        blockers.append({"code": "implementation-audit-digest", "message": "reportDigest does not match report body"})
-    if report.get("productionPromotionClaimed") is not False:
-        blockers.append(
-            {
-                "code": "implementation-audit-production-claim",
-                "message": "implementation audit must not claim production promotion",
-            }
-        )
-    if report.get("status") not in {"PASS", "FAIL"}:
-        blockers.append({"code": "implementation-audit-status", "message": "status must be PASS or FAIL"})
-    verdict = report.get("verdict")
-    if verdict not in {"ACCEPTED", "REWORK", "CONTRACT_CHANGE", "BLOCKED"}:
-        blockers.append({"code": "implementation-audit-verdict", "message": "verdict is unsupported"})
-    if report.get("status") == "PASS" and verdict != "ACCEPTED":
-        blockers.append(
-            {"code": "implementation-audit-status-verdict", "message": "PASS status requires ACCEPTED verdict"}
-        )
-    if report.get("status") == "FAIL" and verdict == "ACCEPTED":
-        blockers.append(
-            {"code": "implementation-audit-status-verdict", "message": "ACCEPTED verdict requires PASS status"}
-        )
-    if report.get("status") == "PASS" and _has_blockers(report):
-        blockers.append(
-            {"code": "implementation-audit-open-blockers", "message": "PASS report must not contain blockers"}
-        )
-    if report.get("status") == "PASS" and _has_open_blocking_findings(report):
-        blockers.append(
-            {
-                "code": "implementation-audit-open-findings",
-                "message": "PASS report must not contain open Medium or higher findings",
-            }
-        )
-
-
-def require_implementation_audit_accepted(validation: dict[str, Any], report: dict[str, Any]) -> dict[str, Any]:
-    if validation.get("status") != "PASS" or report.get("verdict") != "ACCEPTED" or report.get("status") != "PASS":
-        raise LifecycleError(
-            "implementation-audit-not-accepted",
-            "implementation audit report is not accepted",
-            {"validation": validation, "verdict": report.get("verdict")},
-        )
-    return validation
 
 
 def build_final_implementation_audit(
@@ -540,10 +494,11 @@ def _final_task_audit_entry(
     task = find_task(state, str(report.get("taskId"))) if isinstance(report.get("taskId"), str) else None
     identity = artifact_identity(root, rel, report)
     admission = implementation_audit_reviewer_admission(state_path, state, task, report) if task else None
+    origin, owner = typed_audit_execution(root, state, task, report, identity) if task else (state, task)
     validation = validate_implementation_audit_report(
         report,
-        state=state,
-        task=task,
+        state=origin,
+        task=owner,
         report_identity=identity,
         reviewer_admission=admission,
     )
@@ -564,64 +519,7 @@ def validate_final_implementation_audit(
 ) -> dict[str, Any]:
     require_review_text(audit)
     require_supported_review_provenance(audit, native_phase="final-audit")
-    blockers: list[dict[str, Any]] = []
-    if audit.get("schemaVersion") != FINAL_IMPLEMENTATION_AUDIT_SCHEMA:
-        blockers.append(
-            {
-                "code": "final-implementation-audit-schema",
-                "message": "unsupported final implementation audit schemaVersion",
-            }
-        )
-    body = {key: value for key, value in audit.items() if key != "auditDigest"}
-    if audit.get("auditDigest") != canonical_digest(body):
-        blockers.append(
-            {"code": "final-implementation-audit-digest", "message": "auditDigest does not match audit body"}
-        )
-    if audit.get("status") != "PASS":
-        blockers.append(
-            {"code": "final-implementation-audit-status", "message": "final implementation audit status must be PASS"}
-        )
-    if audit.get("status") == "PASS" and _has_blockers(audit):
-        blockers.append(
-            {
-                "code": "final-implementation-audit-open-blockers",
-                "message": "PASS final implementation audit must not contain blockers",
-            }
-        )
-    if audit.get("status") == "PASS" and _has_open_blocking_findings(audit):
-        blockers.append(
-            {
-                "code": "final-implementation-audit-open-findings",
-                "message": "PASS final implementation audit must not contain open Medium or higher findings",
-            }
-        )
-    if audit.get("productionPromotionClaimed") is not False:
-        blockers.append(
-            {
-                "code": "final-implementation-audit-production-claim",
-                "message": "audit must not claim production promotion",
-            }
-        )
-    if state is not None:
-        _check_expected(
-            audit,
-            {
-                "runId": state.get("runId"),
-                "packageId": state.get("packageId"),
-                "planRevision": state.get("planRevision"),
-                "planDigest": state.get("planDigest"),
-                "sourceRevision": state.get("sourceRevision"),
-            },
-            blockers,
-            prefix="final-implementation-audit",
-        )
-    body = {
-        "schemaVersion": "agent-final-implementation-audit-validation.v1",
-        "status": "PASS" if not blockers else "FAIL",
-        "blockers": blockers,
-        "auditDigest": audit.get("auditDigest"),
-    }
-    return {**body, "validationDigest": canonical_digest(body)}
+    return validate_final_contract(audit, state=state)
 
 
 def _validate_state(state: dict[str, Any], manifest: dict[str, Any], *, expected_revision: int | None) -> None:
@@ -668,11 +566,7 @@ def _managed_result(state: dict[str, Any], result: dict[str, Any]) -> bool:
 
 
 def _observed_paths(root: Path, state: dict[str, Any], task: dict[str, Any]) -> list[str]:
-    snapshot = capture_task_change_set(
-        root,
-        baseline=str(state.get("sourceRevision") or ""),
-        write_paths=[path for path in task.get("writes", []) if isinstance(path, str)],
-    )
+    snapshot = capture_task_product(root, state, task)
     return snapshot["allChangedFiles"]
 
 
@@ -847,16 +741,6 @@ def _coverage_summary(task: dict[str, Any], result: dict[str, Any], review: dict
 
 def blockers_for_categories(report: dict[str, Any], categories: set[str]) -> list[dict[str, Any]]:
     return [entry for entry in report.get("entries", []) if entry.get("category") in categories]
-
-
-def _has_blockers(payload: dict[str, Any]) -> bool:
-    blockers = payload.get("blockers")
-    return isinstance(blockers, list) and len(blockers) > 0
-
-
-def _has_open_blocking_findings(payload: dict[str, Any]) -> bool:
-    findings = payload.get("findings")
-    return isinstance(findings, list) and bool(open_blocking_finding_ids(findings))
 
 
 def _add_finding(

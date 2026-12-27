@@ -13,6 +13,11 @@ from typing import Any
 from agent_lifecycle.changesets.git import GIT_TIMEOUT_SECONDS, changed_files, resolve_revision
 from agent_lifecycle.changesets.git_io import BoundedProcess, run_bounded_command
 from agent_lifecycle.contracts import LifecycleError, canonical_digest
+from agent_lifecycle.contracts.authority_io import (
+    AuthorityDescendantMissing,
+    hold_authority_parent,
+    read_held_authority_bytes,
+)
 from agent_lifecycle.contracts.ownership_paths import (
     is_under_authority_path,
     normalize_authority_path,
@@ -28,14 +33,9 @@ MAX_GIT_OBJECT_BYTES = MAX_FILE_BYTES
 
 def task_changed_paths(root: Path, *, baseline: str) -> list[str]:
     """Bound the shared Git inventory before matching task ownership."""
-    all_changed = changed_files(root, base=baseline)
-    if len(all_changed) > MAX_CHANGED_FILES:
-        raise LifecycleError(
-            "task-snapshot-file-limit",
-            "changed file count exceeds the task snapshot limit",
-            {"count": len(all_changed), "maxFiles": MAX_CHANGED_FILES},
-        )
-    return all_changed
+    paths = changed_files(root, base=baseline)
+    require_changed_file_limit(len(paths))
+    return paths
 
 
 def capture_task_change_set(
@@ -48,13 +48,38 @@ def capture_task_change_set(
 
     root = repository_root.resolve()
     baseline_sha = resolve_revision(root, baseline, label="task result baseline")
+    return capture_selected_task_change_set(root, baseline_sha, write_paths, changed_files(root, base=baseline_sha))
+
+
+def capture_selected_task_change_set(
+    root: Path,
+    baseline_sha: str,
+    write_paths: list[str],
+    all_changed: list[str],
+    *,
+    expected_root_identity: tuple[int, int] | None = None,
+) -> dict[str, Any]:
+    """Hash an inventory selected by the owning entry point."""
+
     authority = [normalize_authority_path(path, label="task write path") for path in write_paths]
-    all_changed = task_changed_paths(root, baseline=baseline_sha)
-    all_changed = observed_authority_paths(all_changed, operation_root=root)
+    require_changed_file_limit(len(all_changed))
+    all_changed = observed_authority_paths(
+        all_changed,
+        operation_root=root,
+        expected_root_identity=expected_root_identity,
+    )
     scoped = [
         path
         for path in all_changed
-        if any(is_under_authority_path(path, prefix, operation_root=root) for prefix in authority)
+        if any(
+            is_under_authority_path(
+                path,
+                prefix,
+                operation_root=root,
+                expected_root_identity=expected_root_identity,
+            )
+            for prefix in authority
+        )
     ]
     transitions: list[dict[str, Any]] = []
     current_entries: list[dict[str, Any]] = []
@@ -63,7 +88,11 @@ def capture_task_change_set(
     for path in scoped:
         normalized = normalize_repo_path(path, label="changed file")
         before = baselines[normalized]
-        current = _current_entry(root, normalized)
+        current = (
+            _current_entry(root, normalized)
+            if expected_root_identity is None
+            else read_bound_product_entry(root, normalized, expected_root_identity)
+        )
         total_bytes += int(before.get("bytes", 0)) + int(current.get("bytes", 0))
         if total_bytes > MAX_TOTAL_BYTES:
             raise LifecycleError(
@@ -90,6 +119,15 @@ def capture_task_change_set(
         "repositoryChangedFileCount": len(all_changed),
         "contentBytes": total_bytes,
     }
+
+
+def require_changed_file_limit(count: int) -> None:
+    if count > MAX_CHANGED_FILES:
+        raise LifecycleError(
+            "task-snapshot-file-limit",
+            "changed file count exceeds the task snapshot limit",
+            {"count": count, "maxFiles": MAX_CHANGED_FILES},
+        )
 
 
 def require_current_task_change_set(
@@ -211,6 +249,7 @@ def _read_baseline_blobs(root: Path, objects: dict[str, tuple[str, str, int]]) -
             deadline=time.monotonic() + GIT_TIMEOUT_SECONDS,
             max_stdout_bytes=MAX_TOTAL_BYTES + 257 * len(objects),
             writable=True,
+            isolate_git_environment=True,
         ) as transport:
             for path, (mode, object_id, size) in objects.items():
                 transport.write_request(object_id.encode("ascii") + b"\n")
@@ -295,6 +334,52 @@ def _current_entry(root: Path, path: str) -> dict[str, Any]:
     }
 
 
+def read_bound_product_entry(
+    root: Path,
+    path: str,
+    expected_root_identity: tuple[int, int],
+    *,
+    contained_symlinks: bool = False,
+) -> dict[str, Any]:
+    """Read an entry only through a directory descended from the verified source."""
+
+    try:
+        with hold_authority_parent(
+            root / path,
+            root=root,
+            expected_authority_identity=expected_root_identity,
+        ) as (parent, leaf):
+            try:
+                before = parent.stat_child(leaf)
+            except FileNotFoundError:
+                return {"kind": "missing", "mode": None, "sha256": None, "bytes": 0}
+            try:
+                if stat.S_ISLNK(before.st_mode):
+                    directory_path = parent.path / leaf
+                    target = os.readlink(leaf, dir_fd=parent.fd) if parent.fd is not None else directory_path.readlink()
+                    if contained_symlinks and not directory_path.resolve(strict=True).is_relative_to(root):
+                        raise LifecycleError("evidence-subject-mismatch", "source symlink escapes repository")
+                    data = os.fsencode(Path(target))
+                    kind, mode = "symlink", "120000"
+                elif stat.S_ISREG(before.st_mode):
+                    data = read_held_authority_bytes(parent, leaf, before, max_bytes=MAX_FILE_BYTES)
+                    kind, mode = "file", "100755" if before.st_mode & stat.S_IXUSR else "100644"
+                else:
+                    raise LifecycleError(
+                        "task-snapshot-unsupported-entry", "changed path is not a regular file or symlink"
+                    )
+                after = parent.stat_child(leaf)
+            except OSError as exc:
+                raise LifecycleError("task-snapshot-read-race", "changed file changed during snapshot") from exc
+            if _stat_identity(before) != _stat_identity(after):
+                raise LifecycleError("task-snapshot-read-race", "changed file changed during snapshot")
+            return {"kind": kind, "mode": mode, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+    except AuthorityDescendantMissing:
+        return {"kind": "missing", "mode": None, "sha256": None, "bytes": 0}
+    except FileNotFoundError as exc:
+        raise LifecycleError("task-snapshot-read-race", "Source authority changed during snapshot") from exc
+
+
 def _git_bytes(root: Path, argv: list[str], *, max_bytes: int, label: str) -> bytes:
     try:
         completed = run_bounded_command(
@@ -302,6 +387,7 @@ def _git_bytes(root: Path, argv: list[str], *, max_bytes: int, label: str) -> by
             cwd=root,
             timeout_seconds=GIT_TIMEOUT_SECONDS,
             max_stdout_bytes=max_bytes,
+            isolate_git_environment=True,
         )
     except LifecycleError as exc:
         code = "task-snapshot-byte-limit" if exc.code == "bounded-process-output-limit" else "task-snapshot-git-failed"
