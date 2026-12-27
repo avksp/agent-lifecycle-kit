@@ -6,7 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from tools.live_hosts import gemini_cli_harness, kimi_code_harness, qwen_code_harness
+from agent_lifecycle.contracts import LifecycleError
+from tools.live_hosts import gemini_cli_harness, kimi_code_harness, opencode_harness, qwen_code_harness
 from tools.live_hosts.common import BudgetPolicy, BudgetTracker, CommandResult, HarnessError
 
 HOSTS = (gemini_cli_harness, kimi_code_harness, qwen_code_harness)
@@ -67,7 +68,45 @@ class LiveProcessCaptureTests(unittest.TestCase):
             with self.subTest(text=text):
                 self._check_failed_call(text)
 
-    def _check_failed_call(self, text: str | None) -> None:
+    def test_terminal_must_be_unique_and_last(self) -> None:
+        end = '{"type":"result","usage":{"input_tokens":1,"contextBytes":64}}'
+        for middle in ("", '{"type":"message"}\n'):
+            text = end + "\n" + middle + end
+            for host in HOSTS:
+                with self.subTest(host=host.HOST, middle=middle), self.assertRaises(LifecycleError):
+                    host._USAGE_NORMALIZER.parse_usage(text, direct_receipt=True)
+            self._check_failed_call(text)
+
+    def test_live_limits_include_partial_counts_and_elapsed_time(self) -> None:
+        for key in ("input_tokens", "output_tokens"):
+            text = json.dumps({"type": "result", "usage": {key: 20, "contextBytes": 64}})
+            self._check_failed_call(text, budget=True)
+            for host in HOSTS:
+                policy = BudgetPolicy(mode="subscription", max_invocations=3, max_billable_tokens=25)
+                tracker = BudgetTracker(invocations=1, billable_tokens=5)
+                usage = host._usage_or_block(CommandResult(0, text, "", 0.25), policy, [], "partial")
+                self.assertNotIn("billableTokens", usage.to_calibration_usage())
+                tracker.record(usage, policy)
+                self.assertEqual(tracker.billable_tokens, 25)
+                with self.assertRaises(HarnessError):
+                    policy.require_before_invocation(tracker)
+        self._check_failed_call(
+            '{"type":"result","duration_ms":100,"usage":{"input_tokens":1,"contextBytes":64}}',
+            budget=True, elapsed=10,
+        )
+
+    def test_opencode_rejects_invalid_capture(self) -> None:
+        for stream in ("stdout", "stderr"):
+            payload = b'{"tokens":5,"label":"X"}'
+            stdout = payload.replace(b"X", bytes([255])) if stream == "stdout" else payload
+            stderr = bytes([255]) if stream == "stderr" else b""
+            script = f"import os; os.write(1, {stdout!r}); os.write(2, {stderr!r})"
+            result = opencode_harness.run_command_capture([sys.executable, "-c", script])
+            self.assertTrue(result.process_started)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+
+    def _check_failed_call(self, text: str | None, *, budget: bool = False, elapsed: float = 0.25) -> None:
         core = Path(__file__).resolve().parents[2] / "conformance/core"
         for host, binary in zip(HOSTS, ("gemini", "kimi", "qwen"), strict=True):
             for calibration in (False, True):
@@ -82,11 +121,11 @@ class LiveProcessCaptureTests(unittest.TestCase):
                         "receipt_path": root / "receipt.json",
                         "diagnostic_dir": root / "diagnostics",
                         "budget_policy": BudgetPolicy(
-                            mode="subscription", max_invocations=100, max_billable_tokens=10000
+                            mode="subscription", max_invocations=100, max_billable_tokens=16, max_wall_seconds=5
                         ),
                     }
                     if text is not None:
-                        runner = Mock(return_value=CommandResult(0, text, "", 0.25))
+                        runner = Mock(return_value=CommandResult(0, text, "", elapsed))
                         options["runner"] = runner
                     if calibration:
                         report = host.run_live_calibration(
@@ -98,7 +137,8 @@ class LiveProcessCaptureTests(unittest.TestCase):
                     else:
                         report = host.run_live_host_receipt(baseline_path=core / "adapter-baseline.v1.json", **options)
                     self.assertEqual(report["status"], "FAIL")
-                    self.assertIn(f"{host.HOST}-live-invocation-failed", {b["code"] for b in report["blockers"]})
+                    code = "BLOCKED_BUDGET_EXHAUSTED" if budget else f"{host.HOST}-live-invocation-failed"
+                    self.assertIn(code, {b["code"] for b in report["blockers"]})
                     self.assertIs(report["liveCallsStarted"], text is not None)
                     if text is not None:
                         runner.assert_called_once()

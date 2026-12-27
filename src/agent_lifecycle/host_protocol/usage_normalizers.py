@@ -226,8 +226,10 @@ def parse_stream_json_usage(
     counters: dict[str, int] = {}
     snapshot: dict[str, int] = {}
     final: dict[str, int] = {}
-    for event in events:
+    for index, event in enumerate(events):
         kind = _checked_event_type(event, result_types)
+        if kind in result_types and index != len(events) - 1:
+            raise LifecycleError("usage-terminal-result-invalid", "unexpected event after terminal result")
         identity = _session_id(event, identity)
         tool_calls += _tool_call_count(event)
         if direct_receipt:

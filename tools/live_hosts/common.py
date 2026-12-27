@@ -6,7 +6,7 @@ import re
 import shlex
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Protocol
 
@@ -203,7 +203,12 @@ def stream_usage_or_block(
             "message": f"{label} did not expose cost accounting for USD budget reconciliation",
         })
         return None
-    return usage
+    # Apply measured lower bounds to live budgets without inventing missing receipt fields.
+    return replace(
+        usage,
+        billable_tokens=max(usage.billable_tokens, usage.input_tokens + usage.output_tokens),
+        wall_seconds=max(usage.wall_seconds, result.wall_seconds),
+    )
 
 
 @dataclass

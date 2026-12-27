@@ -607,12 +607,13 @@ def run_command_capture(
             command, cwd=cwd or Path.cwd(), timeout_seconds=timeout_seconds,
             max_stdout_bytes=8388608, max_stderr_bytes=65536, on_started=mark_started,
         )
-    except (LifecycleError, OSError) as error:
+        stdout = result.stdout.decode("utf-8")
+        stderr = result.stderr.decode("utf-8")
+    except (LifecycleError, OSError, UnicodeDecodeError) as error:
         code = error.code if isinstance(error, LifecycleError) else "opencode-command-io-error"
         return CommandResult(-1, "", code, round(time.monotonic() - started, 3), process_started=process_started)
     return CommandResult(
-        result.returncode, result.stdout.decode("utf-8", errors="replace"),
-        result.stderr.decode("utf-8", errors="replace"), round(time.monotonic() - started, 3),
+        result.returncode, stdout, stderr, round(time.monotonic() - started, 3),
         process_started=process_started,
     )
 
