@@ -104,9 +104,17 @@ def load_for_update(
 
 
 def _require_current_operation(
-    state_path: Path, state: dict[str, Any], operation_id: str, expected_revision: int
+    state_path: Path, state: dict[str, Any], operation_id: str, expected_revision: int, *, cancelling: bool = False
 ) -> None:
     last_event, operation_recorded = _scan_journal(event_log_path(state_path, state), operation_id)
+    # A new run starts at revision one before its first journal entry.
+    event_revision = last_event["stateRevision"] if last_event is not None else None
+    if cancelling and (event_revision if event_revision is not None else 1) < state["stateRevision"]:
+        raise LifecycleError(
+            "workflow-split-brain",
+            "workflow event log is behind state",
+            {"stateRevision": state["stateRevision"], "eventRevision": event_revision},
+        )
     if last_event is not None and last_event["stateRevision"] > state["stateRevision"]:
         raise LifecycleError(
             "workflow-split-brain",
@@ -146,7 +154,9 @@ def commit_state(
     expected_journal: AuthorityAppendInput | None = None,
 ) -> None:
     current = load_state(state_path)
-    _require_current_operation(state_path, current, operation_id, state["stateRevision"])
+    _require_current_operation(
+        state_path, current, operation_id, state["stateRevision"], cancelling=event_type == "run-cancelled"
+    )
     if event_type != "workflow-state-migrated" or state["phase"] != current["phase"]:
         require_not_cancelled(current)
     operation = StorageOperation.current()

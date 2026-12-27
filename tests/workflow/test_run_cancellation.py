@@ -238,6 +238,34 @@ class WorkflowCancellationTests(unittest.TestCase):
                     self.assertEqual(current["tasks"][0][field], before["tasks"][0][field])
             self.assertEqual(inventory(root / "work"), original_receipts)
 
+    def test_cancel_requires_current_journal_after_initial_revision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = _write_state(root, phase="RUNNING")
+            start_task(
+                path,
+                task_id="WS-01",
+                operation_id="start",
+                expected_revision=1,
+                source_revision="source",
+                reason="Begin attempt",
+            )
+            journal = root / "events.jsonl"
+            prior = journal.read_bytes()
+            block_run(path, operation_id="pause", expected_revision=2, blocker_code="operator-pause", reason="Wait")
+            for revision, contents in ((2, prior), (None, b""), (None, None)):
+                with self.subTest(event_revision=revision, missing=contents is None):
+                    if contents is None:
+                        journal.unlink()
+                    else:
+                        journal.write_bytes(contents)
+                    before = inventory(root)
+                    with self.assertRaises(LifecycleError) as refused:
+                        cancel_run(path, operation_id="cancel", expected_revision=3, reason="Stop")
+                    self.assertEqual(refused.exception.code, "workflow-split-brain")
+                    self.assertEqual(refused.exception.details, {"stateRevision": 3, "eventRevision": revision})
+                    self.assertEqual(inventory(root), before)
+
     def test_legacy_journal_operation_collision_refuses_before_writing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
