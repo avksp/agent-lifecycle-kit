@@ -38,7 +38,11 @@ from agent_lifecycle.planning.task_compatibility import (
 from agent_lifecycle.planning.validation import validate_plan_manifest
 from agent_lifecycle.review_mesh.remediation import native_remedy_context
 from agent_lifecycle.specification import validate_completion_check
-from agent_lifecycle.workflow.adoption_paths import default_artifacts, registered_outputs, require_available_revision_paths
+from agent_lifecycle.workflow.adoption_paths import (
+    default_artifacts,
+    registered_outputs,
+    require_available_revision_paths,
+)
 from agent_lifecycle.workflow.artifacts import (
     artifact_identity,
     package_root,
