@@ -153,7 +153,7 @@ class LinkedAttemptTests(unittest.TestCase):
                 capture_attempt_product(self.root, state, observed)
             self.assertEqual(refusal.exception.code, "git-source-binding-mismatch")
 
-    def _accepted_typed(self, *, adopted=False):
+    def _typed_audit(self, *, adopted=False, rework=False):
         descriptor = _descriptor()
         descriptor["components"][0]["oraclePaths"] = ["src/example.py"]
         self._prepare(descriptor, adopted=adopted)
@@ -162,6 +162,11 @@ class LinkedAttemptTests(unittest.TestCase):
             review["acceptanceChecks"] = [
                 dict(review["acceptanceChecks"][0], acceptanceId=key) for key in ("AC-01", "AC-02")
             ]
+        if rework:
+            review.update(
+                verdict="REWORK",
+                findings=[{"id": "F1", "severity": "HIGH", "status": "open", "message": "revise implementation"}],
+            )
         rp = "work/WS-01/attempt-1/task-review.json"
         write_json_create(self.root / rp, review)
         state = load_state(self.path)
@@ -176,9 +181,49 @@ class LinkedAttemptTests(unittest.TestCase):
             result_path="work/WS-01/attempt-1/task-result.json",
             review_path=rp,
         )
-        self.assertEqual(audit["status"], "PASS", audit["blockers"])
+        if rework:
+            self.assertEqual(audit["verdict"], "REWORK", audit["blockers"])
+        else:
+            self.assertEqual(audit["status"], "PASS", audit["blockers"])
         self.assertEqual([item["path"] for item in audit["ownership"]["report"]["entries"]], ["src/example.py"])
         write_json_create(self.root / "work/audit.json", audit)
+        return rp, audit
+
+    def test_restart_rechecks_archived_controller_receipts(self):
+        rp, audit = self._typed_audit(rework=True)
+        rework_task(
+            self.path,
+            **self.args,
+            review_path=rp,
+            implementation_audit_path="work/audit.json",
+            finding_ids=sorted({"F1"} | {f["id"] for f in audit["findings"]}),
+            operation_id="revise",
+            expected_revision=3,
+        )
+        receipt = self.root / audit["evidence"]["suppliedEvidence"][0]["path"]
+        original = receipt.read_bytes()
+        journal = self.root / "events.jsonl"
+        before = self.path.read_bytes(), journal.read_bytes()
+        second = self.worker.with_name("second")
+        _git(self.root, "worktree", "add", "-q", "--detach", str(second), self.revision)
+
+        def restart():
+            start_task(self.path, **self.args, operation_id="restart", expected_revision=4, source_worktree=second)
+
+        receipt.write_bytes(original + b" ")
+        with self.assertRaises(LifecycleError) as changed:
+            restart()
+        self.assertEqual(changed.exception.code, "archived-artifact-changed")
+        receipt.unlink()
+        with self.assertRaises(LifecycleError):
+            restart()
+        self.assertEqual((self.path.read_bytes(), journal.read_bytes()), before)
+        receipt.write_bytes(original)
+        restart()
+        self.assertEqual(load_state(self.path)["tasks"][0]["attempt"], 2)
+
+    def _accepted_typed(self, *, adopted=False):
+        rp, _ = self._typed_audit(adopted=adopted)
         accept_task(
             self.path,
             task_id="WS-01",

@@ -6,16 +6,15 @@ from pathlib import Path
 from typing import Any
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest
-from agent_lifecycle.contracts.canonical import sha256_hex
 from agent_lifecycle.contracts.evidence_receipt_schemas import load_evidence_receipt_bytes
 from agent_lifecycle.contracts.implementation_audit_validation import (
     IMPLEMENTATION_AUDIT_SCHEMA,
     validate_implementation_audit_report,
 )
-from agent_lifecycle.contracts.paths import read_stable_repository_file
 from agent_lifecycle.workflow.artifacts import (
     artifact_path,
     evidence_artifact_path,
+    read_archived_receipt,
     read_attempt_history,
     require_artifact_identity,
 )
@@ -221,10 +220,7 @@ def _verified_attempt_evidence(
         matching = [e for e in entries if e.get("id") == key and isinstance(e.get("validation"), dict)]
         if len(matching) != 1 or path != evidence_artifact_path(matching[0].get("artifactPath"), attempt):
             continue
-        raw = read_stable_repository_file(root, path, max_bytes=262_144, label="archived receipt")
-        if len(raw) != item.get("bytes") or sha256_hex(raw) != item.get("sha256"):
-            raise LifecycleError("archived-artifact-changed", "Archived evidence differs from its audit")
-        receipt = load_evidence_receipt_bytes(raw)
+        receipt = load_evidence_receipt_bytes(read_archived_receipt(root, item))
         _require_receipt_binding(receipt, item, report)
         verified.add(path)
     return verified

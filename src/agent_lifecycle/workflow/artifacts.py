@@ -7,12 +7,13 @@ from typing import Any
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest
 from agent_lifecycle.contracts.authority_io import read_authority_bytes
-from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES, canonical_bytes, load_json_object
+from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES, canonical_bytes, load_json_object, sha256_hex
 from agent_lifecycle.contracts.finding_check_schemas import (
     build_finding_check_evidence,
     validate_finding_check_evidence,
 )
-from agent_lifecycle.contracts.paths import normalize_repo_path
+from agent_lifecycle.contracts.implementation_audit_validation import IMPLEMENTATION_AUDIT_SCHEMA
+from agent_lifecycle.contracts.paths import normalize_repo_path, read_stable_repository_file
 from agent_lifecycle.contracts.workflow_state_authority import workflow_package_root as package_root
 
 STRUCTURED_RESULT_ARTIFACT_SCHEMA = "agent-workflow-structured-result-artifact.v1"
@@ -175,7 +176,31 @@ def require_artifact_identity(root: Path, identity: dict[str, Any], *, label: st
 
 
 def validate_attempt_history(state_path: Path, state: dict[str, Any], task: dict[str, Any]) -> None:
-    read_attempt_history(state_path, state, task)
+    for entry, _, _, report in read_attempt_history(state_path, state, task):
+        # A linked worker's file inventory never includes receipts held by the controller.
+        if (
+            ("sourceWorktreeBinding" not in entry and "sourceWorktreeBinding" not in task)
+            or not report
+            or report.get("schemaVersion") != IMPLEMENTATION_AUDIT_SCHEMA
+        ):
+            continue
+        evidence = report.get("evidence")
+        supplied = evidence.get("suppliedEvidence") if isinstance(evidence, dict) else None
+        if not isinstance(supplied, list):
+            continue
+        root = package_root(state_path, state)
+        for item in supplied:
+            if isinstance(item, dict) and item.get("validationStatus") == "PASS" and item.get("receiptDigest"):
+                read_archived_receipt(root, item)
+
+
+def read_archived_receipt(root: Path, item: dict[str, Any]) -> bytes:
+    """Compare the controller's receipt to the archived audit, without admitting new evidence."""
+    path = normalize_repo_path(item.get("path", ""))
+    raw = read_stable_repository_file(root, path, max_bytes=262_144, label="archived receipt")
+    if len(raw) != item.get("bytes") or sha256_hex(raw) != item.get("sha256"):
+        raise LifecycleError("archived-artifact-changed", "Archived evidence differs from its audit")
+    return raw
 
 
 def read_attempt_history(
