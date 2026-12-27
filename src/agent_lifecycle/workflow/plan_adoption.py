@@ -38,7 +38,7 @@ from agent_lifecycle.planning.task_compatibility import (
 from agent_lifecycle.planning.validation import validate_plan_manifest
 from agent_lifecycle.review_mesh.remediation import native_remedy_context
 from agent_lifecycle.specification import validate_completion_check
-from agent_lifecycle.workflow.adoption_paths import require_available_revision_paths
+from agent_lifecycle.workflow.adoption_paths import registered_outputs, require_available_revision_paths
 from agent_lifecycle.workflow.artifacts import (
     artifact_identity,
     package_root,
@@ -802,12 +802,15 @@ def _replace_plan_state(
     budgets = dict(manifest.get("orchestration", {}))
     limit = task_attempt_limit(budgets)
     # A typed plan hold can only proceed through another adoption, never task start.
-    if not incompatibilities or not has_current_workflow_semantics(state):
-        require_available_revision_paths(state, tasks, root, limit)
+    check_paths = not incompatibilities or not has_current_workflow_semantics(state)
+    # Read reference-backed history before appending the new in-memory snapshot.
+    retained = registered_outputs(state, root) if check_paths else set()
     _set_adopted_plan_clock(state_path, state, start_mode, budgets)
 
     _archive_prior_snapshot(state)
-    retain_unapplied_rework(root, state, tasks)
+    observed = retain_unapplied_rework(root, state, tasks)
+    if check_paths:
+        require_available_revision_paths(retained | observed, tasks, limit)
     try:
         state["manifestPath"] = manifest_path.resolve().relative_to(root.resolve()).as_posix()
     except ValueError as exc:

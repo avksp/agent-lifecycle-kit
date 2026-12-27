@@ -86,3 +86,34 @@ class PriorReworkTests(unittest.TestCase):
                 plan_adoption.retain_unapplied_rework(root, original, [{"id": "WS-01"}])
             self.assertEqual(caught.exception.code, "task-review-lineage-mismatch")
             self.assertNotIn("unappliedRework", original["priorSnapshots"][-1]["tasks"][0])
+
+    def test_newly_observed_rework_reserves_review_path_during_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            root = Path.cwd()
+            path, _, _, _, name, _, rev = _audit_inputs(self, root, False, typed=True, visible_state=4)
+            review = json.loads((root / name).read_bytes())
+            finding = {"id": "F1", "status": "open", "severity": "HIGH", "message": "correct result"}
+            review.update(verdict="REWORK", findings=[finding])
+            (root / name).write_bytes(canonical_bytes(review) + b"\n")
+            before = {p: p.read_bytes() for p in (path, root / name, root / "events.jsonl")}
+            state = load_state(path)
+            paths = dict(state["tasks"][0]["artifactPaths"], result="fresh/{attempt}/result.json")
+            task = {"id": "WS-01", "attempt": 0, "artifactPaths": paths}
+            with self.assertRaises(LifecycleError) as caught:
+                plan_adoption._replace_plan_state(
+                    state,
+                    state_path=path,
+                    manifest_path=root / "plan.json",
+                    manifest={},
+                    digest="0" * 64,
+                    revision=2,
+                    root=root,
+                    source_revision=rev,
+                    start_mode="auto-after-freeze",
+                    authorized_by="tester",
+                    packet_set={},
+                    tasks=[task],
+                )
+            self.assertEqual(caught.exception.code, "plan-artifact-history-conflict")
+            self.assertEqual(caught.exception.details["paths"], [name])
+            self.assertEqual({p: p.read_bytes() for p in before}, before)

@@ -11,23 +11,20 @@ from agent_lifecycle.contracts.workflow_state_authority import historical_snapsh
 from agent_lifecycle.workflow.artifacts import artifact_path
 
 
-def _registered_outputs(state: dict[str, Any], root: Path) -> set[str]:
+def registered_outputs(state: dict[str, Any], root: Path) -> set[str]:
     paths: set[str] = set()
     for snapshot in chain((state,), historical_snapshots(state, root=root)):
         for task in snapshot.get("tasks", []):
             for attempt in chain((task,), task.get("attemptHistory", [])):
-                for role in ("result", "review", "implementationAuditReport"):
+                for role in ("result", "review", "implementationAuditReport", "unappliedRework"):
                     identity = attempt.get(role)
                     if isinstance(identity, dict) and isinstance(identity.get("path"), str):
                         paths.add(identity["path"])
     return paths
 
 
-def require_available_revision_paths(
-    state: dict[str, Any], tasks: list[dict[str, Any]], root: Path, limit: int
-) -> None:
+def require_available_revision_paths(retained: set[str], tasks: list[dict[str, Any]], limit: int) -> None:
     """Keep the existing skip-to-next-attempt behavior when a slot is available."""
-    retained = _registered_outputs(state, root)
     if not retained:
         return
     for task in tasks:

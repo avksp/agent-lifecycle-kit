@@ -34,8 +34,9 @@ def _observe(root: Path, state: dict[str, Any], task: dict[str, Any]) -> dict[st
     return {**artifact_identity(root, path, review), "findingIds": sorted(blocking)}
 
 
-def retain_unapplied_rework(root: Path, state: dict[str, Any], tasks: list[dict[str, Any]]) -> None:
+def retain_unapplied_rework(root: Path, state: dict[str, Any], tasks: list[dict[str, Any]]) -> set[str]:
     """Carry unresolved IDs into the successor while leaving original task status intact."""
+    observed: set[str] = set()
     targets = {task["id"]: task for task in tasks}
     for old in state["priorSnapshots"][-1]["tasks"]:
         if old.get("status") == "ACCEPTED":
@@ -44,6 +45,7 @@ def retain_unapplied_rework(root: Path, state: dict[str, Any], tasks: list[dict[
         observation = _observe(root, state, old)
         if observation is not None:
             old["unappliedRework"] = observation
+            observed.add(observation["path"])
             pending.update(observation["findingIds"])
         if not pending:
             continue
@@ -52,3 +54,4 @@ def retain_unapplied_rework(root: Path, state: dict[str, Any], tasks: list[dict[
             raise LifecycleError("prior-rework-unresolved", "Replacement plan omits a task with unresolved rework")
         target["priorReworkFindingIds"] = sorted(pending)
         target["remediationFindingIds"] = sorted(pending.union(target.get("remediationFindingIds", [])))
+    return observed

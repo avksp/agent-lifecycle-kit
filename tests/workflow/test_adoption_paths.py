@@ -43,7 +43,7 @@ class AdoptionPathsTest(unittest.TestCase):
                 self.assertEqual({p: p.read_bytes() for p in root.rglob("*") if p.is_file()}, before)
 
     def test_older_snapshot_matches_across_tasks_roles_and_attempt_history(self):
-        from agent_lifecycle.workflow.adoption_paths import require_available_revision_paths
+        from agent_lifecycle.workflow.adoption_paths import registered_outputs, require_available_revision_paths
 
         paths = {"result": "out/{attempt}/result.json", "review": "out/{attempt}/review.json"}
         task = {"id": "WS-02", "status": "PENDING", "artifactPaths": paths}
@@ -52,11 +52,27 @@ class AdoptionPathsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             with self.assertRaises(LifecycleError) as caught:
-                require_available_revision_paths(state, [task], root, 1)
+                require_available_revision_paths(registered_outputs(state, root), [task], 1)
             self.assertEqual(caught.exception.code, "plan-artifact-history-conflict")
-            require_available_revision_paths(state, [task], root, 2)
-            require_available_revision_paths(state, [dict(task, status="ACCEPTED")], root, 1)
+            require_available_revision_paths(registered_outputs(state, root), [task], 2)
+            require_available_revision_paths(registered_outputs(state, root), [dict(task, status="ACCEPTED")], 1)
             state["tasks"] = [{"id": "WS-03", "review": {"path": "out/2/result.json"}}]
             with self.assertRaises(LifecycleError) as both:
-                require_available_revision_paths(state, [task], root, 2)
+                require_available_revision_paths(registered_outputs(state, root), [task], 2)
             self.assertEqual(sorted(both.exception.details["paths"]), ["out/1/review.json", "out/2/result.json"])
+
+    def test_archived_unapplied_review_reserves_only_the_occupied_attempt(self):
+        from agent_lifecycle.workflow.adoption_paths import registered_outputs, require_available_revision_paths
+
+        prior = {"unappliedRework": {"path": "out/1/review.json"}}
+        state = {"tasks": [], "priorSnapshots": [{"tasks": [prior]}]}
+        task = {
+            "id": "WS-02",
+            "artifactPaths": {"result": "new/{attempt}/result.json", "review": "out/{attempt}/review.json"},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            retained = registered_outputs(state, Path(tmp))
+            with self.assertRaises(LifecycleError) as caught:
+                require_available_revision_paths(retained, [task], 1)
+            self.assertEqual(caught.exception.code, "plan-artifact-history-conflict")
+            require_available_revision_paths(retained, [task], 2)
