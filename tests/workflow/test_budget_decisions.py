@@ -76,9 +76,60 @@ class WorkflowBudgetDecisionTests(unittest.TestCase):
                 self.assertEqual(decision["priorRouteDecisionDigest"], route["decisionDigest"])
                 self.assertEqual(decision["usageReceiptDigest"], canonical_digest(receipt))
 
+    def test_unavailable_auto_action_refuses_before_recording_a_pause(self) -> None:
+        for version in (WORKFLOW_STATE_V3, WORKFLOW_STATE_V7):
+            for critical, forbid, code in (
+                (False, True, "budget-cap-enforcement-unavailable"),
+                (True, True, "budget-cap-enforcement-unavailable"),
+                (True, False, "budget-critical-downgrade"),
+            ):
+                with self.subTest(v=version, critical=critical, forbid=forbid), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    state = _write_state(root, phase="RUNNING", schema_version=version)
+                    route = _model_route()
+                    policy = _budget_policy(mode="auto")
+                    policy["forbidDowngradeForCriticalReview"] = forbid
+                    policy["allowedActions"] = ["reroute-cheaper", "continue-same-route", "abort"]
+                    if critical:
+                        route.update(criticalReview=True, modelClass="strong-reasoning")
+                    else:
+                        policy["defaultAutoAction"] = "continue-same-route"
+                    _set_task_model_route(state, route)
+                    start_task(state, task_id="WS-01", operation_id="start-op", expected_revision=1,
+                               source_revision="source", reason="launch")
+                    receipt = _model_usage_receipt(route)
+                    receipt["usage"]["billableTokens"] = route["maxBillableTokens"] + 1
+                    usage = "work/WS-01/attempt-1/model-usage-receipt.json"
+                    write_json_create(root / usage, receipt)
+                    write_json_create(root / "policy.json", policy)
+                    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+                    with self.assertRaises(LifecycleError) as caught:
+                        pause_for_budget_decision(
+                            state, task_id="WS-01", operation_id="pause", expected_revision=2,
+                            source_revision="source", reason="overrun", usage_receipt_path=usage,
+                            budget_policy_path="policy.json",
+                            decision_receipt_path="work/WS-01/attempt-1/budget-decision.json",
+                        )
+                    self.assertEqual(caught.exception.code, code)
+                    self.assertEqual(before, {p: p.read_bytes() for p in root.rglob("*") if p.is_file()})
+
+    def test_available_auto_action_still_records_a_pending_decision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = _write_state(root, phase="RUNNING")
+            policy = _budget_policy(mode="auto")
+            policy["allowedActions"].append("continue-same-route")
+            _pause_budget_overrun(root, state, policy=policy)
+            paused = json.loads(state.read_bytes())
+            self.assertEqual(paused["phase"], "WAITING_FOR_BUDGET_DECISION")
+            self.assertEqual(paused["tasks"][0]["budgetDecision"]["selectedAction"], "reroute-cheaper")
+            self.assertEqual(paused["tasks"][0]["budgetAutoReroutes"], 1)
+
     def test_budget_decision_stays_pending_without_effective_cap_enforcement(self) -> None:
-        for schema_version in (WORKFLOW_STATE_V3, WORKFLOW_STATE_V7):
-            with self.subTest(schema_version=schema_version), tempfile.TemporaryDirectory() as tmp:
+        max_integer = 2**63 - 1
+
+        def apply_case(schema_version, deltas, expected_code, *, include_path=True) -> None:
+            with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 state_path = _write_state(root, phase="RUNNING", schema_version=schema_version)
                 policy = _budget_policy(mode="manual")
@@ -87,8 +138,10 @@ class WorkflowBudgetDecisionTests(unittest.TestCase):
                 pending = "work/WS-01/attempt-1/budget-decision.json"
                 applied = "work/WS-01/attempt-1/budget-decision-applied.json"
                 cap_deltas_path = "work/WS-01/attempt-1/cap-deltas.json"
-                write_json_create(root / cap_deltas_path, {"maxBillableTokens": 240000})
-                inputs = (state_path, root / "events.jsonl", root / pending, root / cap_deltas_path)
+                inputs = [state_path, root / "events.jsonl", root / pending]
+                if include_path:
+                    write_json_create(root / cap_deltas_path, deltas)
+                    inputs.append(root / cap_deltas_path)
                 before = [path.read_bytes() for path in inputs]
 
                 with self.assertRaises(LifecycleError) as raised:
@@ -101,14 +154,58 @@ class WorkflowBudgetDecisionTests(unittest.TestCase):
                         decision_receipt_path=pending,
                         action="continue-same-route",
                         applied_receipt_path=applied,
-                        cap_deltas_path=cap_deltas_path,
+                        cap_deltas_path=cap_deltas_path if include_path else None,
                         operator_identity_hash="operator-hash",
                         reason="operator requested continuation",
                     )
 
-                self.assertEqual(raised.exception.code, "budget-cap-enforcement-unavailable")
+                self.assertEqual(raised.exception.code, expected_code)
                 self.assertEqual([path.read_bytes() for path in inputs], before)
                 self.assertFalse((root / applied).exists())
+
+        for schema_version in (WORKFLOW_STATE_V3, WORKFLOW_STATE_V7):
+            with self.subTest(schema_version=schema_version):
+                apply_case(schema_version, {"maxBillableTokens": 240000}, "budget-cap-enforcement-unavailable")
+
+        valid_deltas = (
+            {"maxBillableTokens": 1},
+            {"maxInvocations": 1},
+            {"maxWallSeconds": 1},
+            {"maxReworkRounds": 1},
+            {"maxReworkRounds": 0},
+            {
+                "maxBillableTokens": max_integer,
+                "maxInvocations": max_integer,
+                "maxWallSeconds": max_integer,
+                "maxReworkRounds": max_integer,
+            },
+        )
+        invalid_deltas = (
+            {},
+            {"unknown": 1},
+            {"maxBillableTokens": True},
+            {"maxBillableTokens": 1.0},
+            {"maxBillableTokens": "1"},
+            {"maxBillableTokens": None},
+            {"maxBillableTokens": [1]},
+            {"maxBillableTokens": {"cap": 1}},
+            {"maxBillableTokens": 0},
+            {"maxInvocations": 0},
+            {"maxWallSeconds": 0},
+            {"maxReworkRounds": -1},
+            {"maxBillableTokens": max_integer + 1},
+            {"maxReworkRounds": max_integer + 1},
+            {"maxBillableTokens": 1, "unknown": 1},
+            {"maxBillableTokens": 1, "maxInvocations": 0},
+        )
+        for deltas in valid_deltas:
+            with self.subTest(deltas=deltas):
+                apply_case(WORKFLOW_STATE_V7, deltas, "budget-cap-enforcement-unavailable")
+        for deltas in invalid_deltas:
+            with self.subTest(deltas=deltas):
+                apply_case(WORKFLOW_STATE_V7, deltas, "invalid-cap-deltas")
+        with self.subTest(deltas="missing"):
+            apply_case(WORKFLOW_STATE_V7, None, "cap-deltas-required", include_path=False)
 
     def test_budget_split_is_task_blocked_and_generic_resolve_is_rejected(self) -> None:
         for schema_version in (WORKFLOW_STATE_V3, WORKFLOW_STATE_V7):

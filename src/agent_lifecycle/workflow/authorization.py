@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -17,7 +17,11 @@ from agent_lifecycle.contracts.operator_signature import (
     verify_operator_envelope,
     verify_operator_subject,
 )
-from agent_lifecycle.contracts.operator_signature_schemas import operator_interval, validate_operator_envelope
+from agent_lifecycle.contracts.operator_signature_schemas import (
+    operator_interval,
+    require_operator_authority,
+    validate_operator_envelope,
+)
 from agent_lifecycle.contracts.paths import normalize_repo_path, read_stable_repository_file
 from agent_lifecycle.contracts.workflow_authorization_schemas import (
     WORKFLOW_AUTHORIZATION_RECEIPT,
@@ -31,6 +35,7 @@ from agent_lifecycle.contracts.workflow_authorization_schemas import (
     validate_workflow_authorization_receipt,
     validate_workflow_authorization_renewal_receipt,
 )
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V7
 from agent_lifecycle.workflow.artifacts import artifact_identity, package_root, require_artifact_identity
 from agent_lifecycle.workflow.events import event_log_path, read_events
 from agent_lifecycle.workflow.operation_kernel import commit_state, load_for_update
@@ -187,10 +192,22 @@ def _read_consumed_receipt(
 
 def _authorization_history(state_path: Path, state: dict[str, Any]) -> tuple[set[str], dict[str, Any] | None]:
     root = package_root(state_path, state)
+    used_ids, latest, _ = _validate_authorization_history(root, state, read_events(event_log_path(state_path, state)))
+    return used_ids, latest
+
+
+def _validate_authorization_history(
+    root: Path,
+    state: dict[str, Any],
+    events: Iterable[dict[str, Any]],
+    *,
+    strict_native: bool = False,
+) -> tuple[set[str], dict[str, Any] | None, dict[str, Any] | None]:
     used_ids: set[str] = set()
     latest = None
+    latest_receipt = None
     execution_id = None
-    for event in read_events(event_log_path(state_path, state)):
+    for event in events:
         if event.get("runId") != state["runId"] or event.get("packageId") != state["packageId"]:
             continue
         event_type = event.get("eventType")
@@ -214,28 +231,44 @@ def _authorization_history(state_path: Path, state: dict[str, Any]) -> tuple[set
             receipt_id = receipt["authorizationId"]
             if registration.get("authorizationId") != receipt_id:
                 raise LifecycleError("invalid-workflow-event-log", "Recorded registration authorization ID differs")
+            if strict_native and receipt_id in used_ids:
+                raise LifecycleError("invalid-workflow-event-log", "Repeated authorization ID")
             used_ids.add(receipt_id)
         else:
             initial = event_type == "execution-authorized"
             schema = WORKFLOW_AUTHORIZATION_RECEIPT if initial else WORKFLOW_AUTHORIZATION_RENEWAL_RECEIPT
             receipt = _historical_receipt(root, payload.get("authorizationReceipt"), schema)
             actual = receipt["authorizationId"]
-            if payload.get("authorizationId", actual if initial else None) != actual:
+            if payload.get("authorizationId", actual if initial and not strict_native else None) != actual:
                 raise LifecycleError("invalid-workflow-event-log", "Recorded execution authorization ID differs")
             if not initial:
-                predecessor = receipt.get("previousAuthorizationReceipt")
-                recorded = payload.get("previousAuthorization")
-                if (
-                    latest is None
-                    or payload.get("previousAuthorizationId") != execution_id
-                    or predecessor != latest["payload"]["authorizationReceipt"]
-                    or not isinstance(recorded, dict)
-                    or predecessor != recorded.get("authorizationReceipt")
-                ):
-                    raise LifecycleError("invalid-workflow-event-log", "Renewal predecessor differs")
-            latest, execution_id = event, actual
+                _require_renewal_predecessor(payload, receipt, latest, execution_id, strict_native=strict_native)
+            latest, latest_receipt, execution_id = event, receipt, actual
+            if strict_native and actual in used_ids:
+                raise LifecycleError("invalid-workflow-event-log", "Repeated authorization ID")
             used_ids.add(actual)
-    return used_ids, latest
+    return used_ids, latest, latest_receipt
+
+
+def _require_renewal_predecessor(
+    payload: dict[str, Any],
+    receipt: dict[str, Any],
+    latest: dict[str, Any] | None,
+    execution_id: str | None,
+    *,
+    strict_native: bool,
+) -> None:
+    predecessor = receipt.get("previousAuthorizationReceipt")
+    recorded = payload.get("previousAuthorization")
+    if (
+        latest is None
+        or payload.get("previousAuthorizationId") != execution_id
+        or predecessor != latest["payload"]["authorizationReceipt"]
+        or not isinstance(recorded, dict)
+        or predecessor != recorded.get("authorizationReceipt")
+        or (strict_native and predecessor != payload.get("previousAuthorizationReceipt"))
+    ):
+        raise LifecycleError("invalid-workflow-event-log", "Renewal predecessor differs")
 
 
 def _historical_receipt(root: Path, identity: Any, schema: str) -> dict[str, Any]:
@@ -249,7 +282,11 @@ def _historical_receipt(root: Path, identity: Any, schema: str) -> dict[str, Any
 
 
 def _require_current_predecessor(
-    state: dict[str, Any], previous: dict[str, Any], latest: dict[str, Any] | None
+    state: dict[str, Any],
+    previous: dict[str, Any],
+    latest: dict[str, Any] | None,
+    *,
+    failure_code: str = _RETAINED_RESULT_ERROR,
 ) -> dict[str, Any]:
     grant = state["authorization"]
     if (
@@ -265,12 +302,17 @@ def _require_current_predecessor(
             "recordedAt": latest.get("recordedAt"),
         }
     ):
-        raise LifecycleError(_RETAINED_RESULT_ERROR, "The latest execution grant differs from its consuming operation")
+        raise LifecycleError(failure_code, "The latest execution grant differs from its consuming operation")
     return latest
 
 
 def _require_predecessor_signature(
-    root: Path, state: dict[str, Any], previous: dict[str, Any], latest: dict[str, Any]
+    root: Path,
+    state: dict[str, Any],
+    previous: dict[str, Any],
+    latest: dict[str, Any],
+    *,
+    failure_code: str = _RETAINED_RESULT_ERROR,
 ) -> None:
     grant = state["authorization"]
     policy = state.get("operatorSignaturePolicy")
@@ -286,13 +328,37 @@ def _require_predecessor_signature(
         # Revalidate the exact historical subject without making a wall-clock claim.
         proof = verify_operator_envelope(policy, signed, expected, observed_at=signed["payload"]["validFrom"])
         if proof["signatureVerified"] is not True or {**proof, "artifact": artifact} != grant.get("operatorSignature"):
-            raise LifecycleError(_RETAINED_RESULT_ERROR, "Required predecessor signature evidence is invalid")
+            raise LifecycleError(failure_code, "Required predecessor signature evidence is invalid")
 
 
 def _read_operator_envelope(root: Path, path: str) -> tuple[dict[str, Any], dict[str, Any]]:
     raw = read_stable_repository_file(root, path, max_bytes=MAX_SIGNATURE_BYTES, label="operator signature")
     signed = validate_operator_envelope(load_json_object(raw))
     return signed, {"path": path, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def verify_current_execution_grant(
+    root: Path,
+    state: dict[str, Any],
+    events: Iterable[dict[str, Any]],
+    *,
+    failure_code: str,
+) -> dict[str, Any]:
+    """Verify historical identity on a complete validated snapshot held by the caller.
+
+    This does not establish freshness or authorize new work.
+    """
+    if state.get("schemaVersion") != WORKFLOW_STATE_V7 or not require_operator_authority(state, state=True):
+        raise LifecycleError(failure_code, "A signed native v7 execution grant is required")
+    grant = require_consumed_execution_grant(state, failure_code=failure_code)
+    _, latest, receipt = _validate_authorization_history(root, state, events, strict_native=True)
+    if receipt is None:
+        raise LifecycleError(failure_code, "Execution grant has no consuming event")
+    latest = _require_current_predecessor(state, receipt, latest, failure_code=failure_code)
+    _require_predecessor_signature(root, state, receipt, latest, failure_code=failure_code)
+    if receipt.get("expiresAt") != grant.get("expiresAt"):
+        raise LifecycleError(failure_code, "Execution deadline differs from the consumed grant")
+    return grant["authorizationReceipt"]
 
 
 class _RegistrationInputs(NamedTuple):

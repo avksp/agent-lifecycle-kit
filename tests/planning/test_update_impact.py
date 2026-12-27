@@ -222,7 +222,23 @@ class PluginUpdateImpactTests(unittest.TestCase):
             self.assertEqual(report["details"]["plans"][0]["semanticResult"], "ADAPTATION_REQUIRED")
 
     def test_all_lifecycle_advice_keeps_original_bytes_expenses_and_clocks(self):
-        for phase in ("RUNNING", "VERIFYING", "PAUSED", "BLOCKED", "FINAL_AUDIT", "COMPLETE"):
+        expected_actions = {
+            "AWAITING_AUTHORIZATION": "DEFER_ACTIVATION",
+            "PLAN_ONLY": "DEFER_ACTIVATION",
+            "READY": "DEFER_ACTIVATION",
+            "RUNNING": "DEFER_ACTIVATION",
+            "BLOCKED": "DEFER_ACTIVATION",
+            "WAITING_FOR_BUDGET_DECISION": "DEFER_ACTIVATION",
+            "WAITING_FOR_EXTERNAL_ACTION": "DEFER_ACTIVATION",
+            "FINAL_AUDIT": "DEFER_ACTIVATION",
+            "VERIFYING": "DEFER_ACTIVATION",
+            "PAUSED": "DEFER_ACTIVATION",
+            "COMPLETE": "PRESERVE_IMMUTABLE_HISTORY",
+            "FAILED": "UNKNOWN_STATE_DEFER_ACTIVATION",
+            "CANCELLED": "UNKNOWN_STATE_DEFER_ACTIVATION",
+            "UNRECOGNIZED": "UNKNOWN_STATE_DEFER_ACTIVATION",
+        }
+        for phase, action in expected_actions.items():
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 _, inventory = write_plan(root, status="FROZEN", phase=phase)
@@ -230,8 +246,7 @@ class PluginUpdateImpactTests(unittest.TestCase):
                 report = assess_plugin_update(make_request(), make_descriptor(), inventory, repository_root=root)
                 self.assertEqual(snapshot(root), before)
                 plan = report["details"]["plans"][0]
-                expected = "PRESERVE_IMMUTABLE_HISTORY" if phase == "COMPLETE" else "DEFER_ACTIVATION"
-                self.assertEqual(plan["lifecycle"]["action"], expected)
+                self.assertEqual(plan["lifecycle"], {"stage": phase, "action": action})
                 self.assertEqual(plan["proposedEdits"], [])
 
     def test_draft_literal_proposal_is_unapplied_and_requires_independent_review(self):

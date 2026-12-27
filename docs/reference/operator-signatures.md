@@ -52,7 +52,7 @@ gates remain required; a JSON-schema PASS grants no authority.
 ## Prepare and sign a decision
 
 The public CLI family is `operator-signature`, with `request` and `verify`
-actions. Select `--kind freeze`, `authorize`, `accept`, or `cancel`.
+actions. Select `--kind freeze`, `authorize`, `accept`, `cancel`, or `budget-amendment`.
 
 For freeze, supply `--manifest`. For the other decisions, supply `--state`,
 `--subject`, and the exact future `--operation-id`. For `authorize`, use the authorization
@@ -60,6 +60,9 @@ or renewal receipt. For `accept`, use the complete independent final audit.
 For `cancel`, the subject is a JSON object with `schemaVersion` set to
 `agent-workflow-cancellation.v1`, `stateDigest` taken from
 `identity.canonicalJson.sha256` in `workflow status`, and the exact `reason`.
+For `budget-amendment`, supply the proposed budget change as the subject.
+Verification checks the detached signature for that subject, operation and state.
+It does not validate the proposed limits, change the budget or resume work.
 For freeze, paths resolve from the working directory. For state decisions,
 `--state` resolves from the working directory; `--subject`, `--signature` and
 `--out` resolve from the state's declared package root.

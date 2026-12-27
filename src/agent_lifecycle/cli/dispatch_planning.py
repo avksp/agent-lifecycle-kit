@@ -55,6 +55,7 @@ from agent_lifecycle.specification import (
     build_completion_gate_receipt,
     validate_specification,
 )
+from agent_lifecycle.workflow.adoption_paths import revision_outputs
 from agent_lifecycle.workflow.artifact_builders import (
     artifact_summary,
     build_authored_artifact,
@@ -300,6 +301,11 @@ def _check_plan(args: argparse.Namespace) -> dict[str, Any]:
             policy["warning"] = warning
     return {
         "schemaVersion": "agent-plan-check.v1",
+        **(
+            {"revisionOutputs": revision_outputs(manifest, args.previous_state)}
+            if args.previous_state is not None
+            else {}
+        ),
         "remediationPolicy": policy,
         "manifest": result,
         "lock": verify_plan_lock(manifest, lock) if lock else None,

@@ -1056,6 +1056,14 @@ agent-lifecycle workflow init --manifest tasks/example/plan.manifest.json \
 Прежнее поле `identity.bytes` равно длине канонического JSON плюс один байт LF,
 даже если старый файл отформатирован иначе.
 
+В краткой сводке и ответах `task-result` и `task-accept` у задачи с предупреждениями
+о расходе есть список `usageWarningCodes`. Код `model-usage-unavailable` означает,
+что часть показателей неизвестна. Код `model-usage-token-overrun` сообщает о
+перерасходе токенов. Эти предупреждения сами по себе не блокируют приёмку
+и не разрешают дополнительные расходы. Подробности текущей попытки доступны
+в `modelUsageReceipt.validation` и `modelUsageReceipt.riskValidation` через
+`workflow status --state <state> --full`.
+
 `workflow status --state <state> --full --digest-prefix-length 12` возвращает
 отдельное представление: `data` содержит исходный полный status, а
 `displayIdentities` сопоставляет полные SHA-256 и отображаемые префиксы.

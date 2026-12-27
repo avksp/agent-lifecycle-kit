@@ -616,7 +616,9 @@ def _initialization_selectors(
         raise LifecycleError("execution-target-selector-mismatch", "Manifest selector does not match its authority")
     state_rel = repository_authority_name(root / state_path, root)
     state_path = root / state_rel
-    selected_root = package_root if package_root is not None else os.path.relpath(root, state_path.parent)
+    selected_root = (
+        package_root if package_root is not None else Path(os.path.relpath(root, state_path.parent)).as_posix()
+    )
     if (state_path.parent / selected_root).resolve() != root:
         raise LifecycleError("execution-target-selector-mismatch", "State package root names a different checkout")
     if resolve_authority_anchor(state_path, selected_root) != root:

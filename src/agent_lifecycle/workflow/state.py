@@ -209,17 +209,44 @@ def write_state_replace(path: Path, state: dict[str, Any]) -> None:
     write_json_replace_private(path, state)
 
 
+_USAGE_WARNING_CODES = {"model-usage-unavailable", "model-usage-token-overrun"}
+
+
+def _usage_warning_codes(task: dict[str, Any]) -> list[str]:
+    receipt = task.get("modelUsageReceipt")
+    if not isinstance(receipt, dict):
+        return []
+    codes: set[str] = set()
+    for validation_key in ("validation", "riskValidation"):
+        validation = receipt.get(validation_key)
+        if not isinstance(validation, dict):
+            continue
+        warnings = validation.get("warnings")
+        if not isinstance(warnings, list):
+            continue
+        for warning in warnings:
+            if not isinstance(warning, dict):
+                continue
+            code = warning.get("code")
+            if isinstance(code, str) and code in _USAGE_WARNING_CODES:
+                codes.add(code)
+    return sorted(codes)
+
+
 def summarize_state(path: Path, state: dict[str, Any]) -> dict[str, Any]:
-    tasks = [
-        {
+    tasks = []
+    for task in state["tasks"]:
+        summary = {
             "id": task.get("id"),
             "status": task.get("status"),
             "attempt": task.get("attempt"),
             "dependsOn": task.get("dependsOn", []),
             "required": task.get("required", True),
         }
-        for task in state["tasks"]
-    ]
+        usage_warning_codes = _usage_warning_codes(task)
+        if usage_warning_codes:
+            summary["usageWarningCodes"] = usage_warning_codes
+        tasks.append(summary)
     return {
         "schemaVersion": "agent-workflow-status.v1",
         "identity": state_identity(path, state),

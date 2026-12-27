@@ -990,6 +990,13 @@ The legacy `identity.sha256` equals `identity.canonicalJson.sha256`.
 The legacy `identity.bytes` is the canonical JSON length plus one LF byte,
 even when a legacy file uses different formatting.
 
+In compact status and the replies to `task-result` and `task-accept`, a task
+with usage warnings has a `usageWarningCodes` list. `model-usage-unavailable`
+marks missing counters. `model-usage-token-overrun` flags a token overrun.
+Neither warning by itself prevents acceptance or authorizes more spending.
+Use `workflow status --state <state> --full` to inspect the current attempt’s
+`modelUsageReceipt.validation` and `modelUsageReceipt.riskValidation`.
+
 `workflow status --state <state> --full --digest-prefix-length 12` returns a
 separate display view: `data` contains the complete original status, while
 `displayIdentities` pairs each full SHA-256 with its display prefix. Collisions

@@ -380,11 +380,28 @@ def _indexed(items: Any, key: str) -> dict[str, Any]:
 
 
 def _writes(manifest: dict[str, Any]) -> dict[str, Any]:
-    paths: set[str] = set()
-    for workstream in manifest.get("workstreams", []) if isinstance(manifest.get("workstreams"), list) else []:
-        if isinstance(workstream, dict) and isinstance(workstream.get("writes"), list):
-            paths.update(item for item in workstream["writes"] if isinstance(item, str))
-    return {path: {"path": path} for path in sorted(paths)}
+    """Keep every declared use of a path, even when its spelling stays the same."""
+    paths: dict[str, dict[str, Any]] = {}
+    root = _object(manifest.get("package")).get("artifactRoot")
+    if isinstance(root, str):
+        paths[root] = {"artifactRoot": True}
+    for item in _list(manifest.get("workstreams")):
+        task = _object(item)
+        for path in _list(task.get("writes")):
+            if isinstance(path, str):
+                paths.setdefault(path, {})["path"] = path
+        task_id = task.get("id")
+        if not isinstance(task_id, str):
+            continue
+        templates = _object(task.get("artifactPaths"))
+        for role in ("result", "review"):
+            template = templates.get(role)
+            if isinstance(template, str):
+                paths.setdefault(template, {}).setdefault("outputs", []).append([task_id, role])
+    for declaration in paths.values():
+        if "outputs" in declaration:
+            declaration["outputs"].sort()
+    return paths
 
 
 def _obligations(

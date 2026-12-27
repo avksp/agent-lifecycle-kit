@@ -200,3 +200,20 @@ def _required_route_string(route: dict[str, Any], key: str) -> str:
     if not isinstance(value, str) or not value:
         raise LifecycleError("invalid-model-route", f"modelRoute.{key} is required")
     return value
+
+
+def token_overrun_warning(checks: list[dict[str, Any]], *, risk: bool = False) -> dict[str, Any] | None:
+    allowed = {"risk-cap-billableTokens"} if risk else {"route-max-billable-tokens", "hard-ceiling-billableTokens"}
+    failed = []
+    for check in checks:
+        status = check.get("status")
+        if status in ("PASS", "UNAVAILABLE"):
+            continue
+        if status != "FAIL" or check.get("id") not in allowed:
+            return None
+        value = check.get("value")
+        limit = check.get("limit")
+        if type(value) is not int or type(limit) is not int or not value > limit >= 0:
+            return None
+        failed.append(dict(check))
+    return {"code": "model-usage-token-overrun", "checks": failed} if failed else None

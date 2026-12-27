@@ -41,6 +41,47 @@ class PlanDeltaTests(unittest.TestCase):
         self.assertFalse(delta["reviewRequired"])
         self.assertFalse(delta["newLockRequired"])
 
+    def test_output_root_and_attempt_templates_require_review_and_lock(self) -> None:
+        before = _manifest()
+        before["package"]["artifactRoot"] = "out/r1"
+        result, review = "out/{attempt}/result.json", "out/{attempt}/review.json"
+        before["workstreams"][0]["artifactPaths"] = {"result": result, "review": review}
+        for change in ("root", "swap", "remove", "add"):
+            with self.subTest(change=change):
+                old = copy.deepcopy(before)
+                after = copy.deepcopy(before)
+                after["planRevision"] = 2
+                if change == "root":
+                    after["package"]["artifactRoot"] = "out/r2"
+                elif change == "swap":
+                    after["workstreams"][0]["artifactPaths"] = {"result": review, "review": result}
+                elif change == "add":
+                    del old["workstreams"][0]["artifactPaths"]
+                else:
+                    del after["workstreams"][0]["artifactPaths"]
+                delta = build_plan_delta(old, after)
+                self.assertEqual(delta["authorityImpact"]["categories"], ["writes"])
+                self.assertTrue(delta["reviewRequired"])
+                self.assertTrue(delta["newLockRequired"])
+                self.assertEqual(validate_plan_delta(delta)["status"], "PASS")
+
+    def test_output_roles_are_stable_and_cannot_mask_an_ordinary_write(self) -> None:
+        before = _manifest()
+        shared = "out/{attempt}/result.json"
+        before["workstreams"] = [
+            {"id": task, "writes": [], "artifactPaths": {"result": shared, "review": task + ".json"}}
+            for task in ("A", "B")
+        ]
+        after = copy.deepcopy(before)
+        after["planRevision"] = 2
+        after["workstreams"].reverse()
+        self.assertFalse(build_plan_delta(before, after)["reviewRequired"])
+        after["workstreams"][0]["writes"] = [shared]
+        delta = build_plan_delta(before, after)
+        self.assertEqual([row["id"] for row in delta["changes"]["writes"]["changed"]], [shared])
+        self.assertTrue(delta["reviewRequired"])
+        self.assertTrue(delta["newLockRequired"])
+
     def test_evidence_declaration_fields_use_canonical_values(self) -> None:
         for field, old, new in (
             ("artifactPath", "work/r1/check.json", "work/r2/check.json"),

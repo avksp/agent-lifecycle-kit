@@ -143,6 +143,42 @@ class OperatorSignatureCommandTests(unittest.TestCase):
         lock = json.loads((self.root / result["lockPath"]).read_bytes())
         self.assertTrue(lock["operatorSignature"]["signatureVerified"])
 
+    def test_budget_amendment_signature_verifies_only_as_a_public_budget_decision(self):
+        native_fixture(self.root, "authorize")
+        self.write("amendment.json", {"taskId": "WS-01", "capDeltas": {"maxInvocations": 4}})
+        self.write("other.json", {"taskId": "WS-01", "capDeltas": {"maxInvocations": 5}})
+        original = inventory(self.root)
+        inputs = ["--state", "run.state.json", "--subject", "amendment.json", "--operation-id", "inspect-budget"]
+        requested = self.request("budget-amendment", *inputs)
+        self.assertEqual(original, inventory(self.root))
+        self.assertEqual(requested["payload"]["decisionKind"], "budget-amendment")
+        self.assertFalse(requested["nativePermissionGranted"])
+        self.write("budget-signature.json", {
+            "schemaVersion": ENVELOPE,
+            "payload": requested["payload"],
+            "signatureHex": sign(SEED, bytes.fromhex(requested["signingMessageHex"])).hex(),
+        })
+        before = inventory(self.root)
+        verified = self.cli("operator-signature", "verify", "--kind", "budget-amendment", *inputs,
+                            "--signature", "budget-signature.json")
+        self.assertTrue(verified["signatureVerified"])
+        self.assertFalse(verified["nativePermissionGranted"])
+        for kind, subject, operation in (
+            ("authorize", "amendment.json", "inspect-budget"),
+            ("accept", "amendment.json", "inspect-budget"),
+            ("cancel", "amendment.json", "inspect-budget"),
+            ("budget-amendment", "other.json", "inspect-budget"),
+            ("budget-amendment", "amendment.json", "other-operation"),
+        ):
+            with self.subTest(kind=kind, subject=subject, operation=operation):
+                refused = self.cli(
+                    "operator-signature", "verify", "--kind", kind, "--state", "run.state.json",
+                    "--subject", subject, "--operation-id", operation,
+                    "--signature", "budget-signature.json", success=False,
+                )
+                self.assertEqual(refused["code"], "operator-signature-invalid")
+                self.assertEqual(before, inventory(self.root))
+
     def test_required_invalid_verify_is_exit_two_with_zero_protected_writes(self):
         self.write("manifest.json", manifest())
         self.write("invalid.json", {})

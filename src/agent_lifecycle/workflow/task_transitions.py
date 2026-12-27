@@ -19,7 +19,7 @@ from agent_lifecycle.contracts.workflow_authorization_schemas import (
     RECEIPTED_AUTHORIZATION_STATES,
     require_open_retained_result_deadlines,
 )
-from agent_lifecycle.contracts.workflow_state_schemas import has_current_workflow_semantics
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V7, has_current_workflow_semantics
 from agent_lifecycle.contracts.workflow_storage_schemas import uses_reference_storage
 from agent_lifecycle.freeze import verify_plan_lock_envelope
 from agent_lifecycle.host_protocol.lifecycle_gate import (
@@ -36,6 +36,7 @@ from agent_lifecycle.workflow.artifacts import (
     require_artifact_identity,
     validate_attempt_history,
 )
+from agent_lifecycle.workflow.attempt_budget_limits import require_file_budget_route
 from agent_lifecycle.workflow.authorization import read_registration_inputs, verify_retained_result_registration
 from agent_lifecycle.workflow.gates import record_gate_receipts, validate_controller_gates
 from agent_lifecycle.workflow.implementation_audit_gate import (
@@ -44,7 +45,9 @@ from agent_lifecycle.workflow.implementation_audit_gate import (
     validate_task_implementation_audit_for_rework,
 )
 from agent_lifecycle.workflow.model_usage import (
+    _attempt_route,
     model_usage_receipt_required,
+    token_overrun_warning,
     validate_task_model_usage_receipt,
 )
 from agent_lifecycle.workflow.operation_kernel import commit_state, load_for_update
@@ -58,7 +61,7 @@ from agent_lifecycle.workflow.reviews import (
     validate_task_review,
     validate_task_rework_review,
 )
-from agent_lifecycle.workflow.risk_execution_gate import validate_attempt_risk_usage
+from agent_lifecycle.workflow.risk_execution_gate import _evaluate_attempt_risk_usage, validate_attempt_risk_usage
 from agent_lifecycle.workflow.selectors import find_task, ready_tasks, unlock_ready_tasks
 from agent_lifecycle.workflow.source_worktree import hold_product_root
 from agent_lifecycle.workflow.state import (
@@ -257,12 +260,45 @@ def _require_original_wall_caps(
         ) from None
 
 
+def _result_usage(
+    state: dict[str, Any],
+    task: dict[str, Any],
+    receipt: dict[str, Any],
+    budget_targets: dict[str, Any] | None,
+    root: Path,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Keep conformance separate from committing completed work. Never authorize more work."""
+    current = (
+        state["schemaVersion"] == WORKFLOW_STATE_V7
+        and receipt.get("schemaVersion") == "agent-lifecycle-model-usage-receipt.v1"
+    )
+    validation = validate_task_model_usage_receipt(
+        state, task, receipt, budget_targets=budget_targets, repository_root=root, fail_on_invalid=not current
+    )
+    if not current:
+        return validation, validate_attempt_risk_usage(task, receipt, limited_validation=validation)
+    if budget_targets is not None:
+        tier = (_attempt_route(task) or {}).get("sddTier")
+        if receipt.get("sddTier", tier) != tier:
+            raise LifecycleError("model-usage-lineage-mismatch", "receipt tier differs from the attempt route")
+    if validation["status"] == "FAIL":
+        warning = token_overrun_warning(validation["checks"])
+        if not warning:
+            raise LifecycleError(
+                "model-usage-validation-failed", "model usage receipt validation failed", {"validation": validation}
+            )
+        validation.setdefault("warnings", []).append(warning)
+    return validation, _evaluate_attempt_risk_usage(task, receipt, limited_validation=validation)
+
+
 def _model_validation_summary(validation: dict[str, Any]) -> dict[str, Any]:
     summary = {
         "status": validation["status"],
         "receiptDigest": validation["receiptDigest"],
         "routeDecisionDigest": validation.get("routeDecisionDigest"),
     }
+    if validation["status"] == "FAIL":
+        summary["checks"] = validation["checks"]
     if validation.get("warnings"):
         summary["warnings"] = validation["warnings"]
     return summary
@@ -288,6 +324,7 @@ def _prepare_task_result(
     task = find_task(state, task_id)
     if task.get("status") != "RUNNING":
         raise LifecycleError("invalid-task-status", f"task {task_id} is not RUNNING")
+    require_file_budget_route(state, task)
     validate_attempt_history(state_path, state, task)
     journal = _require_current_a5_admission(state_path, state, task, operation_id, retained=retained)
     gate_receipts = validate_controller_gates(
@@ -348,14 +385,7 @@ def _prepare_task_result(
             }
         else:
             budget_targets = _read_budget_targets(root, budget_targets_path)
-        validation = validate_task_model_usage_receipt(
-            state,
-            task,
-            receipt,
-            budget_targets=budget_targets,
-            repository_root=root,
-        )
-        risk_validation = validate_attempt_risk_usage(task, receipt, limited_validation=validation)
+        validation, risk_validation = _result_usage(state, task, receipt, budget_targets, root)
         task["modelUsageReceipt"] = {
             **model_usage_identity,
             "operationId": receipt["operationId"],

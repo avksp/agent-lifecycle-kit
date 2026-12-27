@@ -1,9 +1,13 @@
 # Budget reroute policy
 
-Budget caps are safety guards, not task-completion criteria. If a model-backed
-attempt exceeds a route, token, wall-clock, invocation, or metered spend cap, the
-workflow must keep the task incomplete and record a budget decision before any
-new model invocation starts.
+For completed work in a v7 workflow, missing counters (`model-usage-unavailable`) and a token
+overrun (`model-usage-token-overrun`) are warnings. Neither alone blocks
+`task-result` or `task-accept`. Keep known usage, mark missing values as unknown
+and use the overrun to plan future budgets. Evidence and independent review
+are still required.
+
+Before another model call, check the remaining authorization and resolve any
+pending budget decision. A warning grants no additional spending authority.
 
 ## Modes
 
@@ -25,6 +29,21 @@ Budget accounting supports three resource modes:
 `meteredAskThreshold` is valid only inside `budgetModes.metered`. Subscription
 and local modes should use tokens, invocations and wall-clock caps; they must
 not inherit currency-denominated thresholds.
+
+## Check a manual policy before starting
+
+Run `agent-lifecycle workflow budget-policy-check --policy policy.json`.
+A valid policy still returns `PASS` and exit code 0. In 2.54, the optional
+`warningCodes` field flags two cases.
+
+- `manual-no-applicable-action` means the only action is `continue-same-route`,
+  which cannot apply a new limit.
+- `manual-no-critical-review-action` means the only remaining option is
+  `reroute-cheaper`, which is forbidden for critical reviews.
+
+The check has no task context. Confirm that an authorized action and its
+required inputs are available before starting. The check does not change
+the policy or lift a manual pause.
 
 ## Manual pause
 
@@ -62,18 +81,32 @@ agent-lifecycle workflow budget-decision \
   --reason "operator selected stronger route"
 ```
 
-The applied receipt is a second immutable
-`agent-lifecycle-budget-decision-receipt.v1` artifact. It binds the pending
-decision receipt, selected action, operator identity for manual mode, and either
-the next route decision, split packet identity, or explicit cap deltas.
+On successful application, a second immutable
+`agent-lifecycle-budget-decision-receipt.v1` links the pending receipt to the
+action, the operator identity in manual mode and, where applicable, the next
+route decision or split packet.
+
+In 2.54, applying `continue-same-route` with valid `--cap-deltas` after all
+other checks returns `budget-cap-enforcement-unavailable`. The limits and
+state revision stay unchanged. The run remains in `WAITING_FOR_BUDGET_DECISION`.
 
 ## Critical reviews
 
-Critical review phases must not automatically downgrade to `budget` or
-`local-compact`. If `forbidDowngradeForCriticalReview` is true and the default
-auto action is a cheaper reroute, the controller selects a stronger route,
-splits the task, continues the same route, or aborts according to the allowed
-actions.
+A successful pause records a pending decision. In automatic mode, if `criticalReview`
+and `forbidDowngradeForCriticalReview` are true and the default is
+`reroute-cheaper`, the policy selects the first allowed action from the ordered
+list `reroute-stronger`, `split-task`, `continue-same-route`, `abort`. If none is
+allowed, selection fails. If automatic selection yields `continue-same-route`,
+ALK returns `budget-cap-enforcement-unavailable` before recording a pause.
+The revision and reroute count stay unchanged. ALK does not fall back to
+`abort`. Keep the original usage receipt for submitting completed work.
+The refusal grants no new model call and leaves earlier pauses in place.
+
+A critical review cannot use `reroute-cheaper` even when the policy disables
+automatic fallback. If that action is selected, ALK returns
+`budget-critical-downgrade` before recording the pause. Manual mode still
+pauses for the operator. Check that the policy allows at least one action
+that can be applied to the current task.
 
 ## Local configuration
 

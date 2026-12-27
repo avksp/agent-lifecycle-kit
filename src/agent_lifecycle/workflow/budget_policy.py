@@ -46,7 +46,7 @@ def validate_budget_exceeded_policy(policy: dict[str, Any]) -> dict[str, Any]:
     mode_checks = [_budget_mode_check(name, budget_modes.get(name)) for name in sorted(BUDGET_MODES)]
     if any(item["status"] == "FAIL" for item in mode_checks):
         raise LifecycleError("invalid-budget-policy", "budget mode caps are invalid", {"checks": mode_checks})
-    return {
+    result = {
         "schemaVersion": "agent-lifecycle-budget-exceeded-policy-validation.v1",
         "status": "PASS",
         "mode": mode,
@@ -54,6 +54,13 @@ def validate_budget_exceeded_policy(policy: dict[str, Any]) -> dict[str, Any]:
         "policyDigest": canonical_digest(policy),
         "checks": mode_checks,
     }
+    if mode == "manual":
+        non_continue_actions = set(allowed_actions) - {"continue-same-route"}
+        if not non_continue_actions:
+            result["warningCodes"] = ["manual-no-applicable-action"]
+        elif non_continue_actions == {"reroute-cheaper"}:
+            result["warningCodes"] = ["manual-no-critical-review-action"]
+    return result
 
 
 def select_auto_budget_action(
