@@ -347,6 +347,22 @@ class TechnicalReviewRecoveryTests(unittest.TestCase):
             self.assertEqual(payload["code"], "review-recovery-budget-exhausted")
             self.assertEqual((path.read_bytes(), journal.read_bytes()), before)
 
+    def test_run_limits_include_retained_usage_after_plan_adoption(self) -> None:
+        from agent_lifecycle.contracts import LifecycleError
+        from agent_lifecycle.workflow.run_transitions import _require_review_capacity
+
+        task = {"id": "review", "attempt": 1, "usageTotals": {"reportedTokens": 10, "toolCalls": 2}}
+        reset = {"id": "reset", "attempt": 0, "usageTotals": {"reportedTokens": 90, "toolCalls": 3}}
+        fresh = {"id": "fresh", "attempt": 0}
+        for key, total in (("maxReportedTokensPerRun", 100), ("maxToolCallsPerRun", 5)):
+            with self.subTest(key=key):
+                state = {"tasks": [task, reset, fresh], "budgets": {key: total + 1}}
+                self.assertEqual(_require_review_capacity(state, task), [])
+                state["budgets"] = {key: total}
+                with self.assertRaises(LifecycleError) as refusal:
+                    _require_review_capacity(state, task)
+                self.assertEqual(refusal.exception.code, "review-recovery-budget-exhausted")
+
     def test_missing_tokens_do_not_hide_known_subtotal_or_invalid_counts(self) -> None:
         from agent_lifecycle.contracts import LifecycleError
         from agent_lifecycle.workflow.run_transitions import _require_review_capacity
