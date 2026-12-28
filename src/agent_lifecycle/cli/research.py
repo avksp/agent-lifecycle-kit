@@ -5,8 +5,7 @@ from __future__ import annotations
 import argparse
 
 
-def add_research_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    research = subparsers.add_parser("research", help="validate operator-supplied research evidence")
+def add_research_parser(research: argparse.ArgumentParser) -> None:
     research_sub = research.add_subparsers(dest="research_command", required=True)
 
     validate = research_sub.add_parser("validate", help="validate a local evidence package")

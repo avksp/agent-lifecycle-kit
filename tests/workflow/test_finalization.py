@@ -34,6 +34,7 @@ from agent_lifecycle.contracts import LifecycleError, canonical_digest, write_js
 from agent_lifecycle.contracts.workflow_finalization_types import FinalizationProof  # noqa: E402
 from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3, WORKFLOW_STATE_V7  # noqa: E402
 from agent_lifecycle.specification import build_completion_gate_receipt  # noqa: E402
+from agent_lifecycle.workflow.audit_evidence import release_current_tree_digest  # noqa: E402
 from agent_lifecycle.workflow.finalization import (  # noqa: E402
     _capture_release_current_tree,
     _evaluate_lifecycle_control_stop,
@@ -42,6 +43,19 @@ from agent_lifecycle.workflow.finalization import (  # noqa: E402
 
 
 class WorkflowFinalizationTests(unittest.TestCase):
+    def test_release_digest_requires_v7_final_audit(self) -> None:
+        for version, phase, code in (
+            (WORKFLOW_STATE_V3, "FINAL_AUDIT", "release-tree-version-required"),
+            (WORKFLOW_STATE_V7, "RUNNING", "invalid-phase"),
+        ):
+            with self.subTest(version=version, phase=phase), tempfile.TemporaryDirectory() as tmp:
+                path = _write_state(Path(tmp), phase=phase, schema_version=version)
+                before = path.read_bytes()
+                with self.assertRaises(LifecycleError) as error:
+                    release_current_tree_digest(path)
+                self.assertEqual(error.exception.code, code)
+                self.assertEqual(path.read_bytes(), before)
+
     def test_opted_in_validation_ladder_accepts_fresh_release_full_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -54,14 +68,29 @@ class WorkflowFinalizationTests(unittest.TestCase):
             audit["planDigest"] = manifest_digest
             audit["completionSignal"]["planDigest"] = manifest_digest
             audit["completionSignal"]["sourceRevision"] = source_revision
-            _apply_accepted_audit(state_path, audit, path="work/final/final-audit.json", operation_id="finalize-opted-in-pass")
+            _apply_accepted_audit(
+                state_path, audit, path="work/final/final-audit.json", operation_id="finalize-opted-in-pass"
+            )
             state = json.loads(state_path.read_bytes())
-            current = _capture_release_current_tree(root, source_revision=source_revision, state=state)
+            note = root / "work/final/ignored-product.txt"
+            note.write_bytes(b"one")
+            current = _capture_release_current_tree(
+                root, source_revision=source_revision, state=state, state_path=state_path
+            )
+            journal = root / state["eventLog"]
+            before = state_path.read_bytes(), journal.read_bytes()
+            digest = release_current_tree_digest(state_path)
+            self.assertEqual(digest, current["currentTreeDigest"])
+            note.write_bytes(b"two")
+            self.assertNotEqual(release_current_tree_digest(state_path), digest)
+            note.write_bytes(b"one")
+            self.assertEqual(release_current_tree_digest(state_path), digest)
+            self.assertEqual(before, (state_path.read_bytes(), journal.read_bytes()))
             receipt_body = {
                 "schemaVersion": "agent-release-full-validation-receipt.v1",
                 "status": "PASS",
                 "sourceRevision": source_revision,
-                "currentTreeDigest": current["currentTreeDigest"],
+                "currentTreeDigest": digest,
                 "planDigest": manifest_digest,
                 "planLockDigest": canonical_digest(lock),
                 "catalogDigest": catalog["catalogDigest"],
@@ -77,8 +106,7 @@ class WorkflowFinalizationTests(unittest.TestCase):
                 {**receipt_body, "receiptDigest": canonical_digest(receipt_body)},
             )
 
-            payload = finalize_run(
-                state_path,
+            options = dict(
                 operation_id="finalize-opted-in-pass",
                 expected_revision=2,
                 source_revision=source_revision,
@@ -88,6 +116,45 @@ class WorkflowFinalizationTests(unittest.TestCase):
                 reason="done",
             )
 
+            with self.assertRaises(LifecycleError) as overlap:
+                finalize_run(state_path, **{**options, "proof_path": options["release_full_receipt_path"]})
+            self.assertEqual(overlap.exception.code, "release-receipt-conflict")
+            note.write_bytes(b"two")
+            with self.assertRaises(LifecycleError) as rejected:
+                finalize_run(state_path, **options)
+            self.assertEqual(rejected.exception.code, "release-full-validation-invalid")
+            self.assertEqual(before, (state_path.read_bytes(), journal.read_bytes()))
+            self.assertFalse((root / options["proof_path"]).exists())
+            note.write_bytes(b"one")
+            self.assertIn("work/final/ignored-product.txt", current["changedFiles"])
+            self.assertIn(options["final_audit_path"], current["changedFiles"])
+            self.assertIn(options["final_audit_path"] + ".operator-signature.json", current["changedFiles"])
+            from unittest.mock import patch
+
+            from agent_lifecycle.workflow import audit_evidence
+
+            verify = audit_evidence.verified_release_paths
+            calls = 0
+
+            def concurrent_edit(*args):
+                nonlocal calls
+                calls += 1
+                verified = verify(*args)
+                if calls == 2:
+                    note.write_bytes(b"new")
+                return verified
+
+            with (
+                patch.object(audit_evidence, "verified_release_paths", concurrent_edit),
+                self.assertRaises(LifecycleError) as race,
+            ):
+                finalize_run(state_path, **options)
+            self.assertEqual(race.exception.code, "release-full-validation-tree-race")
+            self.assertEqual(calls, 2)
+            self.assertEqual(before, (state_path.read_bytes(), journal.read_bytes()))
+            self.assertFalse((root / options["proof_path"]).exists())
+            note.write_bytes(b"one")
+            payload = finalize_run(state_path, **options)
             self.assertEqual(payload["phase"], "COMPLETE")
             proof = json.loads((root / "work/final/proof.json").read_text(encoding="utf-8"))
             self.assertEqual(proof["releaseFullValidation"]["receipt"]["path"], "work/final/release-full.json")

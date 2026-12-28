@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from agent_lifecycle.adapter_sessions.start_receipts import _limit_details
 from agent_lifecycle.adapter_sessions.workflow_bridge import managed_adapter_run
 from agent_lifecycle.contracts import (
     LifecycleError,
@@ -14,6 +15,7 @@ from agent_lifecycle.contracts import (
     write_json_create,
 )
 from agent_lifecycle.imports import import_planning_input, import_planning_text
+from agent_lifecycle.imports.planning import import_overflow_blockers
 from agent_lifecycle.quality.bug_forensics_advisor import (
     bug_forensics_recommended,
     build_bug_forensics_advisory,
@@ -188,6 +190,15 @@ def _planning_intake(
             max_input_bytes=max_input_bytes,
             target_tokens=target_tokens,
         )
+    overflow = import_overflow_blockers(planning.get("blockers"))
+    if overflow:
+        details = overflow[0]
+        unit = "items" if "count" in details else "characters per item"
+        raise LifecycleError(
+            details["code"],
+            f"Shorten {details['field']} to at most {details['cap']} {unit} and retry with the same package ID.",
+            details,
+        )
     if candidate_out is not None:
         write_json_create(candidate_out, planning)
     shape = _classify_task(source.get("text", ""))
@@ -198,6 +209,7 @@ def _planning_intake(
     blockers = [
         {
             "code": item.get("code", "planning-import-blocker"),
+            **_limit_details(item),
             **({"source": "planning-import"} if "code" in item else {}),
         }
         for item in planning.get("blockers", [])

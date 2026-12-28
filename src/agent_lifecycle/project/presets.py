@@ -194,9 +194,9 @@ def render_project_preset(
         output_path = project_root / output_path
     root = project_root.resolve()
     parent = output_path.parent.resolve(strict=False)
-    if not _is_relative_to(parent, root):
+    if not parent.is_relative_to(root):
         raise LifecycleError("preset-output-escape", "preset output must stay inside the project root")
-    if output_path.exists() and output_path.is_symlink():
+    if output_path.is_symlink():
         raise LifecycleError("preset-output-symlink", "preset output must not be a symlink")
     preset = load_project_preset(preset_id, project_root=project_root)
     validation = validate_project_preset(preset)
@@ -375,11 +375,3 @@ def _display_path(path: Path, root: Path) -> str:
         return path.resolve().relative_to(root.resolve()).as_posix()
     except ValueError:
         return "<project>"
-
-
-def _is_relative_to(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-    except ValueError:
-        return False
-    return True

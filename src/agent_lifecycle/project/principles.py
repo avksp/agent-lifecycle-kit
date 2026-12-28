@@ -158,7 +158,7 @@ def _validate_principles_source(
             normalized = normalize_repo_path(source_value, label="principles.source.path")
             if project_root is not None:
                 candidate = (project_root.resolve() / PurePosixPath(normalized)).resolve(strict=False)
-                if not _is_relative_to(candidate, project_root.resolve()):
+                if not candidate.is_relative_to(project_root.resolve()):
                     blockers.append({"code": "principles-source-escape"})
             if source_path is not None and normalized != _relative_path(source_path, project_root):
                 blockers.append({"code": "principles-source-mismatch", "path": normalized})
@@ -203,7 +203,7 @@ def _check_text_limits(value: Any, blockers: list[dict[str, Any]]) -> None:
 
 def _require_contained_file(path: Path, root: Path) -> None:
     resolved = path.resolve(strict=False)
-    if not _is_relative_to(resolved, root) or path.is_symlink() or not path.exists() or not path.is_file():
+    if not resolved.is_relative_to(root) or path.is_symlink() or not path.exists() or not path.is_file():
         raise LifecycleError("project-principles-path-invalid", "principles must be a contained regular file")
 
 
@@ -211,11 +211,3 @@ def _relative_path(path: Path, root: Path | None) -> str:
     if root is None:
         return path.as_posix()
     return path.resolve().relative_to(root.resolve()).as_posix()
-
-
-def _is_relative_to(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-    except ValueError:
-        return False
-    return True

@@ -213,7 +213,7 @@ def validate_import_result(result: dict[str, Any]) -> dict[str, Any]:
             blockers.append({"code": code})
     if result.get("status") != "PASS":
         blockers.append({"code": "planning-import-result-not-pass"})
-        blockers.extend(_import_overflow_blockers(result.get("blockers")))
+        blockers.extend(import_overflow_blockers(result.get("blockers")))
     candidate = result.get("candidatePlan")
     candidate_digest = None
     _validate_markdown_collection(result.get("markdownCollection"), blockers)
@@ -424,7 +424,7 @@ def _extract_title(text: str, parsed: dict[str, Any] | None) -> str:
     return "Imported draft plan"
 
 
-def _import_overflow_blockers(value: Any) -> list[dict[str, Any]]:
+def import_overflow_blockers(value: Any) -> list[dict[str, Any]]:
     if not isinstance(value, list):
         return []
     return [safe for item in value[:2] if (safe := _safe_import_overflow(item)) is not None]

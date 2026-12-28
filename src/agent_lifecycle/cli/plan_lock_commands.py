@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from agent_lifecycle.changesets.git import resolve_revision
+from agent_lifecycle.cli.bash_preflight import check_bash
 from agent_lifecycle.contracts import (
     LifecycleError,
     canonical_bytes,
@@ -17,6 +18,7 @@ from agent_lifecycle.contracts import (
 )
 from agent_lifecycle.contracts.authority_io import create_authority_bytes
 from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES
+from agent_lifecycle.contracts.evidence_receipt_schemas import validate_artifact_ref
 from agent_lifecycle.contracts.ownership_paths import (
     is_under_authority_path,
     repository_authority_name,
@@ -29,7 +31,7 @@ from agent_lifecycle.freeze.package_integrity import (
     build_reviewed_plan_lock_v2,
     verify_plan_package_integrity,
 )
-from agent_lifecycle.planning.manifest_contract import require_plan_manifest_path_lists
+from agent_lifecycle.planning.manifest_contract import plan_artifact_root_diagnostics, require_plan_manifest_path_lists
 from agent_lifecycle.planning.preparation_budget import evaluate_preparation_budget
 from agent_lifecycle.planning.verification import build_plan_verification, require_manifest_package_location
 
@@ -161,10 +163,14 @@ def prepare_freeze_candidate(
     ]
     if blockers:
         raise LifecycleError("freeze-prepare-preflight-failed", "Candidate preflight failed", {"blockers": blockers})
+    for name, data in check_bash(root, candidate).items():
+        if inputs.setdefault(name, data) != data:
+            raise LifecycleError("freeze-prepare-input-changed", "Draft inputs changed during preparation")
     for name, data in inputs.items():
-        if read_stable_repository_file(root, name, max_bytes=8_388_608) != data:
+        if read_stable_repository_file(root, name, max_bytes=max(1, len(data))) != data:
             raise LifecycleError("freeze-prepare-input-changed", "Draft inputs changed during preparation")
     body = _preparation_receipt(manifest, candidate, inputs, prepared, review, receipt)
+    diagnostics = plan_artifact_root_diagnostics(candidate)
     # One exclusive reservation chooses the winner before any package-file write.
     create_authority_bytes(
         root / reservation,
@@ -189,6 +195,7 @@ def prepare_freeze_candidate(
         "authoritative": False,
         "authorityClaimed": False,
         "nativeAcceptanceClaimed": False,
+        **({"diagnostics": diagnostics} if diagnostics else {}),
     }
 
 
@@ -340,6 +347,7 @@ _REVIEW_PREFLIGHT = "agent-plan-review-preflight-receipt.v1"
 _REVIEW_REQUEST = "agent-plan-review-preflight-request.v1"
 _PACKET_LIMIT = 256 * 1024
 _BUDGET_LIMIT = 64 * 1024
+_REQUIRED_INPUT_LIMIT = 128
 
 
 def _review_input(root: Path, path: str, limit: int) -> tuple[dict[str, Any], bytes]:
@@ -435,6 +443,39 @@ def _safe_review_argument(value: object) -> bool:
     return isinstance(value, str) and len(value) <= 4096 and not any(ch in value for ch in "\x00\r\n")
 
 
+def _check_review_required_inputs(root: Path, request: dict[str, Any]) -> None:
+    if "requiredInputs" not in request:
+        return
+    inputs = request["requiredInputs"]
+    if not isinstance(inputs, list) or len(inputs) > _REQUIRED_INPUT_LIMIT:
+        raise LifecycleError("review-preflight-inputs-invalid", "Expected a bounded list of required review inputs")
+    references = []
+    try:
+        for item in inputs:
+            ref = validate_artifact_ref(item)
+            references.append({**ref, "path": normalize_repo_path(ref["path"], label="required review input")})
+    except (LifecycleError, UnicodeError) as error:
+        raise LifecycleError("review-preflight-inputs-invalid", "Invalid required review input descriptor") from error
+    paths = {ref["path"] for ref in references}
+    total_bytes = sum(ref["bytes"] for ref in references)
+    if len(paths) != len(references) or total_bytes > _PACKET_LIMIT:
+        raise LifecycleError("review-preflight-inputs-invalid", "Required review inputs must be unique and bounded")
+    for index, expected in enumerate(references):
+        try:
+            actual, _ = _review_input(root, expected["path"], max(1, expected["bytes"]))
+        except (LifecycleError, OSError) as error:
+            cause = error.code if isinstance(error, LifecycleError) else "repository-input-read-failed"
+            raise LifecycleError(
+                "review-preflight-input-drift",
+                "Required review input is unavailable or changed",
+                {"index": index, "cause": cause},
+            ) from error
+        if actual != expected:
+            raise LifecycleError(
+                "review-preflight-input-drift", "Required review input is unavailable or changed", {"index": index}
+            )
+
+
 def _budget_input(
     root: Path, path: object, *, packet_sha256: str, command_digest: str
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -483,6 +524,14 @@ def _build_review_preflight(
         or packet["sha256"] != request.get("packetSha256")
     ):
         raise LifecycleError("review-preflight-subject-mismatch", "Checkout or packet differs from the request")
+    for name, data in check_bash(root, manifest).items():
+        ref = {"path": name, "bytes": len(data), "sha256": sha256_hex(data)}
+        for inventory in (prepared.get("inputs"), request.get("requiredInputs")):
+            if not isinstance(inventory, list) or canonical_bytes(
+                [item for item in inventory if isinstance(item, dict) and item.get("path") == name]
+            ) != canonical_bytes([ref]):
+                raise LifecycleError("review-preflight-script-drift", "Expected a matching script input")
+    _check_review_required_inputs(root, request)
     bound, decision = _budget_input(
         root, request.get("budgetSnapshot"), packet_sha256=packet["sha256"], command_digest=canonical_digest(command)
     )

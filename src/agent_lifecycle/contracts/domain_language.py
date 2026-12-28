@@ -260,7 +260,7 @@ def _validate_authority_and_source(
         normalized = normalize_repo_path(source_path_value, label="domain language source path")
         if project_root is not None:
             candidate = (project_root.resolve() / PurePosixPath(normalized)).resolve(strict=False)
-            if not _is_relative_to(candidate, project_root.resolve()):
+            if not candidate.is_relative_to(project_root.resolve()):
                 blockers.append({"code": "domain-language-source-escape"})
         if source_path is not None and normalized != _relative_path(source_path, project_root):
             blockers.append({"code": "domain-language-source-mismatch", "path": normalized})
@@ -458,7 +458,7 @@ def _valid_id(value: Any) -> bool:
 
 def _require_contained_file(path: Path, root: Path) -> None:
     resolved = path.resolve(strict=False)
-    if not _is_relative_to(resolved, root) or path.is_symlink() or not path.exists() or not path.is_file():
+    if not resolved.is_relative_to(root) or path.is_symlink() or not path.exists() or not path.is_file():
         raise LifecycleError("domain-language-path-invalid", "domain language must be a contained regular file")
 
 
@@ -469,11 +469,3 @@ def _relative_path(path: Path, root: Path | None) -> str | None:
         return path.resolve().relative_to(root.resolve()).as_posix()
     except ValueError:
         return None
-
-
-def _is_relative_to(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-    except ValueError:
-        return False
-    return True

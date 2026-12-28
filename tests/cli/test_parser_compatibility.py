@@ -63,6 +63,64 @@ class ParserCompatibilityTests(unittest.TestCase):
                 self.assertEqual(list(selected), [name])
                 check_help(child, selected[name])
 
+    def test_workflow_query_and_control_options_have_visible_help(self) -> None:
+        parser = build_parser(["workflow", "--help"])
+        workflow = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction)).choices["workflow"]
+        commands = next(a for a in workflow._actions if isinstance(a, argparse._SubParsersAction)).choices
+        for name in (
+            "status",
+            "next",
+            "task-snapshot",
+            "validation-select",
+            "budget-decision",
+            "budget-policy-check",
+            "authorize",
+            "authorization-renew",
+            "external-pause",
+            "external-resume",
+            "block",
+            "resolve",
+            "cancel",
+        ):
+            command = commands[name]
+            rendered = " ".join(command.format_help().split())
+            for action in command._actions:
+                if not action.option_strings or action.dest == "help":
+                    continue
+                with self.subTest(command=name, option=action.dest):
+                    self.assertNotEqual(action.help, argparse.SUPPRESS)
+                    self.assertTrue((action.help or "").strip())
+                    self.assertIn(" ".join(action.help.split()), rendered)
+
+    def test_finalize_help_distinguishes_release_evidence_from_publication(self) -> None:
+        argv = ["workflow", "finalize", "--help"]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as exit_status:
+            build_parser(argv).parse_args(argv)
+        self.assertEqual(exit_status.exception.code, 0)
+        rendered = " ".join(output.getvalue().split())
+        self.assertIn("identity.stateRevision", rendered)
+        self.assertIn("Output path for the final lifecycle proof", rendered)
+        self.assertIn("Required for the validation ladder", rendered)
+        self.assertIn("Must match the current tree", rendered)
+        self.assertIn("Does not authorize publication", rendered)
+
+    def test_budget_help_distinguishes_pause_and_apply(self) -> None:
+        argv = ["workflow", "budget-decision", "--help"]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as exit_status:
+            build_parser(argv).parse_args(argv)
+        self.assertEqual(exit_status.exception.code, 0)
+        rendered = " ".join(output.getvalue().split()).replace("- ", "-")
+        self.assertIn("must exceed its route budget for billable tokens", rendered)
+        self.assertNotIn("hard ceiling", rendered)
+        self.assertIn("Missing usage data alone does not require a pause.", rendered)
+        self.assertIn("omit --action and supply --model-usage-receipt and --budget-policy", rendered)
+        self.assertIn("supply --action and --decision-receipt", rendered)
+        self.assertIn("new --receipt path for each step", rendered)
+        self.assertIn("continue-same-route requires a JSON file of limit changes but is unavailable", rendered)
+        self.assertIn("The decision stays pending.", rendered)
+
     def test_root_help_and_error_usage_keep_the_full_inventory(self) -> None:
         full = build_parser()
         self.assertEqual(build_parser(["--help"]).format_help(), full.format_help())

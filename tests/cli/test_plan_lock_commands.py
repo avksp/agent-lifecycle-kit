@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from agent_lifecycle.contracts import canonical_digest, write_json_create
+from agent_lifecycle.contracts import canonical_digest, sha256_hex, write_json_create
 
 try:
     from .helpers import _run_cli
@@ -15,6 +15,56 @@ except ImportError:
 
 
 class PlanLockCommandTests(unittest.TestCase):
+    def test_freeze_prepare_keeps_artifact_root_diagnostics_out_of_candidate_and_receipt(self) -> None:
+        from tests.cli.test_artifact_authoring_commands import _write_draft
+
+        for artifact_root in ("work/old", "work/current"):
+            with self.subTest(artifact_root=artifact_root), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                manifest_path, manifest = _write_draft(root)
+                manifest["package"]["artifactRoot"] = artifact_root
+                manifest["workstreams"][0]["writes"].append("work/current/check.json")
+                manifest["acceptance"]["evidence"] = [
+                    {"id": "EV-01", "required": True, "artifactPath": "work/current/check.json"}
+                ]
+                _write_json(manifest_path, manifest)
+                draft_bytes = manifest_path.read_bytes()
+
+                code, payload = _run_cli(
+                    [
+                        "plan",
+                        "freeze-prepare",
+                        "--manifest",
+                        "plan/plan.manifest.json",
+                        "--out",
+                        "candidate/plan",
+                        "--repository-root",
+                        str(root),
+                    ]
+                )
+
+                self.assertEqual(code, 0, payload)
+                self.assertEqual(payload["status"], "PASS")
+                self.assertFalse(payload["authorityClaimed"])
+                if artifact_root == "work/old":
+                    [diagnostic] = payload["diagnostics"]
+                    self.assertEqual(diagnostic["severity"], "warning")
+                    self.assertEqual(diagnostic["context"]["artifactPath"], "work/current/check.json")
+                else:
+                    self.assertNotIn("diagnostics", payload)
+                candidate_path = root / payload["candidateManifest"]
+                receipt = _read_json(root / payload["artifact"]["path"])
+                self.assertNotIn("diagnostics", receipt)
+                self.assertNotIn("diagnostics", _read_json(candidate_path))
+                self.assertEqual(payload["artifact"]["digest"], canonical_digest(receipt))
+                self.assertEqual(receipt["candidateDigest"], canonical_digest(_read_json(candidate_path)))
+                [entry] = [
+                    entry for entry in receipt["candidateFiles"] if entry["path"] == payload["candidateManifest"]
+                ]
+                self.assertEqual(entry["sha256"], sha256_hex(candidate_path.read_bytes()))
+                self.assertEqual(manifest_path.read_bytes(), draft_bytes)
+                self.assertFalse(list(root.rglob("plan.lock.json")))
+
     def test_review_preflight_checks_plan_files_type_before_inventory(self) -> None:
         from agent_lifecycle.cli.plan_lock_commands import prepare_freeze_candidate
         from tests.cli.test_artifact_authoring_commands import _write_draft

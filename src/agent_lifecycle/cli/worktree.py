@@ -15,8 +15,7 @@ from agent_lifecycle.worktree import (
 )
 
 
-def add_worktree_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    worktree = subparsers.add_parser("worktree", help="worktree isolation receipt commands")
+def add_worktree_parser(worktree: argparse.ArgumentParser) -> None:
     worktree_sub = worktree.add_subparsers(dest="worktree_command", required=True)
     policy_check = worktree_sub.add_parser("policy-check")
     policy_check.add_argument("--policy", required=True)

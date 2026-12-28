@@ -14,7 +14,8 @@ from agent_lifecycle.workflow import accept_task, commit_task_result, rework_tas
 from agent_lifecycle.workflow.artifacts import artifact_path
 from agent_lifecycle.workflow.audit_evidence import _capture_release_current_tree
 from agent_lifecycle.workflow.events import read_events
-from agent_lifecycle.workflow.source_worktree import build_current_task_change_set, capture_attempt_product
+from agent_lifecycle.workflow.reviews import build_current_task_change_set
+from agent_lifecycle.workflow.source_worktree import capture_attempt_product
 from agent_lifecycle.workflow.state import load_state
 from tests.cli.helpers import _run_cli
 from tests.workflow.helpers import (
@@ -294,7 +295,9 @@ class LinkedAttemptTests(unittest.TestCase):
         state = load_state(self.path)
 
         def release():
-            return _capture_release_current_tree(self.root, source_revision=self.revision, state=state)
+            return _capture_release_current_tree(
+                self.root, source_revision=self.revision, state=state, state_path=self.path
+            )
 
         target = self.root / "src/new.py"
         target.write_bytes((second / "src/new.py").read_bytes())
@@ -327,7 +330,9 @@ class LinkedAttemptTests(unittest.TestCase):
         self.assertEqual(mismatch.exception.code, "controller-gate-binding-mismatch")
 
         def release():
-            return _capture_release_current_tree(self.root, source_revision=self.revision, state=state)
+            return _capture_release_current_tree(
+                self.root, source_revision=self.revision, state=state, state_path=self.path
+            )
 
         with self.assertRaises(LifecycleError) as missing:
             release()

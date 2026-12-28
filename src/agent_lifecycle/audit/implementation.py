@@ -131,7 +131,9 @@ def build_implementation_audit_report(
         "result",
         findings,
         blockers,
-        lambda: _validate_result_with_snapshot(state, task, result, result_identity, root, snapshot_evidence),
+        lambda: _validate_result_with_snapshot(
+            state, task, result, result_identity, root, snapshot_evidence, state_path=state_path
+        ),
     )
     task_for_review = {**task, "result": result_identity}
     review_valid = _capture(
@@ -577,6 +579,8 @@ def _validate_result_with_snapshot(
     identity: dict[str, Any],
     root: Path,
     snapshot_evidence: list[dict[str, Any]],
+    *,
+    state_path: Path | None = None,
 ) -> None:
     strict = _managed_result(state, result)
     evidence = validate_task_result(
@@ -585,6 +589,7 @@ def _validate_result_with_snapshot(
         result,
         identity,
         repository_root=root,
+        snapshot_path=state_path if task.get("status") == "VERIFYING" else None,
         require_freshness=strict,
     )
     if evidence is not None:

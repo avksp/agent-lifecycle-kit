@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_lifecycle.audit.review_packet import prepare_review_packet
+from agent_lifecycle.cli.bash_preflight import check_bash, cli_deadline
 from agent_lifecycle.cli.compact_plan_commands import compact_package_profiles, compact_plan_command
 from agent_lifecycle.cli.plan_lock_commands import (
     create_reviewed_plan_lock,
@@ -44,7 +45,7 @@ from agent_lifecycle.planning import (
     validate_plan_manifest,
     validate_repository_references,
 )
-from agent_lifecycle.planning.manifest_contract import remediation_policy_summary
+from agent_lifecycle.planning.manifest_contract import plan_artifact_root_diagnostics, remediation_policy_summary
 from agent_lifecycle.planning.verification import (
     build_plan_verification,
     load_verification_inputs,
@@ -73,7 +74,11 @@ def dispatch_planning(args: argparse.Namespace) -> dict[str, Any]:
     if args.command == "specification":
         return _dispatch_specification(args)
     if args.command == "plan":
-        return _dispatch_plan_with_preflight(args)
+        token = cli_deadline.set(getattr(args, "bash_deadline", None))
+        try:
+            return _dispatch_plan_with_preflight(args)
+        finally:
+            cli_deadline.reset(token)
     if args.command == "task":
         return _dispatch_task(args)
     raise LifecycleError("command-not-implemented", "planning command is not implemented")
@@ -299,7 +304,7 @@ def _check_plan(args: argparse.Namespace) -> dict[str, Any]:
         warning = _evidence_path_warning(manifest, policy["maxTaskAttempts"])
         if warning:
             policy["warning"] = warning
-    return {
+    payload = {
         "schemaVersion": "agent-plan-check.v1",
         **(
             {"revisionOutputs": revision_outputs(manifest, args.previous_state)}
@@ -311,6 +316,10 @@ def _check_plan(args: argparse.Namespace) -> dict[str, Any]:
         "lock": verify_plan_lock(manifest, lock) if lock else None,
         **_completeness_projection(result["completeness"]),
     }
+    diagnostics = plan_artifact_root_diagnostics(manifest)
+    if diagnostics:
+        payload["diagnostics"] = diagnostics
+    return payload
 
 
 def _evidence_path_warning(manifest: dict[str, Any], attempts: int) -> dict[str, Any] | None:
@@ -372,6 +381,8 @@ def _verify_plan(args: argparse.Namespace) -> dict[str, Any]:
         repository_root=Path(args.repository_root),
         package_root=package_root,
     )
+    if payload["status"] == "PASS" and manifest.get("status") in ("DRAFT", "REOPENED"):
+        check_bash(Path(args.repository_root).resolve(), manifest)
     output_path = args.out or args.evidence
     if output_path:
         write_json_create(Path(output_path), payload)
@@ -533,7 +544,8 @@ def _dispatch_task(args: argparse.Namespace) -> dict[str, Any]:
             read_json_object(Path(args.input)),
             kind=args.kind,
             redact_advisory=args.redact_advisory,
-            state=read_json_object(Path(args.state)) if args.state else None,
+            state_path=Path(args.state) if args.state and args.kind == "task-result" else None,
+            state=read_json_object(Path(args.state)) if args.state and args.kind != "task-result" else None,
             task_id=args.task,
             repository_root=Path(args.repository_root),
         )

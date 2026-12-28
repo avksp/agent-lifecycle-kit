@@ -56,45 +56,80 @@ def add_workflow_task_parsers(
         parser.add_argument("--reason", required=True)
     retained_result.add_argument("--registration-receipt", required=True)
     add_progress_hook_args(workflow_result)
-    workflow_snapshot = workflow_sub.add_parser("task-snapshot")
-    workflow_snapshot.add_argument("--state", required=True)
-    workflow_snapshot.add_argument("--task", required=True)
-    workflow_snapshot.add_argument("--out")
-    workflow_snapshot.add_argument("--manifest")
-    workflow_snapshot.add_argument("--lock")
+    workflow_snapshot = workflow_sub.add_parser(
+        "task-snapshot",
+        help="compute task Git changes and content digests without mutating state",
+        epilog=(
+            "To create a phase packet, supply --manifest, --lock, "
+            "--phase-packet-purpose and --phase-packet-out together."
+        ),
+    )
+    workflow_snapshot.add_argument("--state", required=True, help="workflow state JSON path")
+    workflow_snapshot.add_argument("--task", required=True, help="task identifier to snapshot")
+    workflow_snapshot.add_argument("--out", help="write the snapshot to a new JSON file")
+    workflow_snapshot.add_argument("--manifest", help="path to the plan manifest for the phase packet")
+    workflow_snapshot.add_argument("--lock", help="path to the matching plan lock for the phase packet")
     workflow_snapshot.add_argument(
         "--phase-packet-purpose",
         choices=["IMPLEMENTATION", "TASK_AUDIT", "REMEDIATION"],
+        help="select the context needed by the receiving agent",
     )
-    workflow_snapshot.add_argument("--phase-packet-out")
-    validation_select = workflow_sub.add_parser("validation-select")
-    validation_select.add_argument("--state", required=True)
-    validation_select.add_argument("--task", required=True)
-    validation_select.add_argument("--manifest", required=True)
-    validation_select.add_argument("--lock", required=True)
-    validation_select.add_argument("--snapshot", required=True)
-    validation_select.add_argument("--out")
-    workflow_budget = workflow_sub.add_parser("budget-decision")
-    workflow_budget.add_argument("--state", required=True)
-    workflow_budget.add_argument("--task", required=True)
-    workflow_budget.add_argument("--operation-id", required=True)
-    workflow_budget.add_argument("--expected-revision", required=True, type=int)
-    workflow_budget.add_argument("--source-revision", required=True)
-    workflow_budget.add_argument("--model-usage-receipt")
-    workflow_budget.add_argument("--budget-policy")
-    workflow_budget.add_argument("--receipt", required=True)
+    workflow_snapshot.add_argument("--phase-packet-out", help="write the phase packet to a new JSON file")
+    validation_select = workflow_sub.add_parser(
+        "validation-select",
+        help="select frozen validation check IDs without executing commands or mutating state",
+    )
+    validation_select.add_argument("--state", required=True, help="workflow state JSON path")
+    validation_select.add_argument("--task", required=True, help="task identifier matching the snapshot")
+    validation_select.add_argument("--manifest", required=True, help="frozen plan manifest input path")
+    validation_select.add_argument("--lock", required=True, help="plan lock input path")
+    validation_select.add_argument("--snapshot", required=True, help="task snapshot JSON input path")
+    validation_select.add_argument("--out", help="write the selected checks to a new JSON file")
+    workflow_budget = workflow_sub.add_parser(
+        "budget-decision",
+        help="pause a task after a budget overrun or apply a pending decision",
+        description=(
+            "To request a pause, the RUNNING task must exceed its route budget for billable tokens. "
+            "Missing usage data alone does not require a pause. "
+            "To pause, omit --action and supply "
+            "--model-usage-receipt and --budget-policy. To apply a pending decision, supply "
+            "--action and --decision-receipt. Use a new --receipt path for each step. "
+            "This command does not increase the run budget or resume an interrupted review."
+        ),
+    )
+    workflow_budget.add_argument("--state", required=True, help="workflow state file")
+    workflow_budget.add_argument("--task", required=True, help="task ID for the affected attempt")
+    workflow_budget.add_argument("--operation-id", required=True, help="unique ID for this state change")
+    workflow_budget.add_argument(
+        "--expected-revision",
+        required=True,
+        type=int,
+        help="current workflow state revision",
+    )
+    workflow_budget.add_argument("--source-revision", required=True, help="source revision recorded in the run")
+    workflow_budget.add_argument("--model-usage-receipt", help="usage receipt to check against the attempt limits")
+    workflow_budget.add_argument("--budget-policy", help="pause input defining how to handle a budget overrun")
+    workflow_budget.add_argument("--receipt", required=True, help="output path for the pending or applied decision")
     workflow_budget.add_argument(
         "--action",
         choices=["continue-same-route", "reroute-cheaper", "reroute-stronger", "split-task", "abort"],
+        help="apply this action to the pending decision",
     )
-    workflow_budget.add_argument("--decision-receipt")
-    workflow_budget.add_argument("--route-decision")
-    workflow_budget.add_argument("--split-packet")
-    workflow_budget.add_argument("--cap-deltas")
-    workflow_budget.add_argument("--operator-identity-hash")
-    workflow_budget.add_argument("--reason", required=True)
-    workflow_budget_policy = workflow_sub.add_parser("budget-policy-check")
-    workflow_budget_policy.add_argument("--policy", required=True)
+    workflow_budget.add_argument("--decision-receipt", help="pending receipt written by the pause step")
+    workflow_budget.add_argument("--route-decision", help="route decision file required for rerouting")
+    workflow_budget.add_argument("--split-packet", help="split-task requires a split packet file")
+    workflow_budget.add_argument(
+        "--cap-deltas",
+        help="continue-same-route requires a JSON file of limit changes but is unavailable. "
+        "The decision stays pending.",
+    )
+    workflow_budget.add_argument("--operator-identity-hash", help="operator hash required to apply a manual decision")
+    workflow_budget.add_argument("--reason", required=True, help="reason for the state change")
+    workflow_budget_policy = workflow_sub.add_parser(
+        "budget-policy-check",
+        help="validate a budget overrun policy without changing workflow state",
+    )
+    workflow_budget_policy.add_argument("--policy", required=True, help="budget overrun policy JSON file to validate")
 
 
 def add_source_usage_prepare_parser(workflow_sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:

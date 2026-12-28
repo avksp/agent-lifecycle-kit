@@ -147,6 +147,15 @@ def _typed_lineage(state: dict[str, Any]) -> _FinalizationLineage | None:
     return None
 
 
+def _require_plan_source(state: dict[str, Any], source_revision: str) -> None:
+    if state.get("sourceRevision") != source_revision:
+        raise LifecycleError(
+            "source-revision-mismatch",
+            "Use the full sourceRevision from workflow status --state <state> for --source-revision. "
+            "This is the plan base. A checked component's commitOid may differ.",
+        )
+
+
 @workflow_transaction
 def apply_final_audit_outcome(
     state_path: Path,
@@ -165,8 +174,7 @@ def apply_final_audit_outcome(
     state = load_for_update(state_path, operation_id=operation_id, expected_revision=expected_revision)
     if state.get("phase") != "FINAL_AUDIT":
         raise LifecycleError("invalid-phase", "final-audit outcome requires FINAL_AUDIT phase")
-    if state.get("sourceRevision") != source_revision:
-        raise LifecycleError("source-revision-mismatch", "source revision mismatch")
+    _require_plan_source(state, source_revision)
     require_native_closing_action(state, "apply-final-outcome" if verdict != "REWORK" else "task-rework", now_iso())
     root = package_root(state_path, state)
     audit_rel = normalize_repo_path(final_audit_path, label="final audit")
@@ -469,6 +477,8 @@ def finalize_run(
         state,
         root,
         release_full_receipt_path=release_full_receipt_path,
+        state_path=state_path,
+        outputs={final_audit_rel, final_audit_rel + ".operator-signature.json", normalize_repo_path(proof_path)},
     )
     finalization_gate_receipts = _validate_finalization_gates(
         state_path,
@@ -546,8 +556,7 @@ def finalize_run(
 def _require_finalization_ready(state_path: Path, state: dict[str, Any], source_revision: str) -> None:
     if state.get("phase") != "FINAL_AUDIT":
         raise LifecycleError("invalid-phase", "run finalization requires FINAL_AUDIT phase")
-    if state.get("sourceRevision") != source_revision:
-        raise LifecycleError("source-revision-mismatch", "source revision mismatch")
+    _require_plan_source(state, source_revision)
     require_native_closing_action(state, "finalize", now_iso())
     outcome = state.get("finalAuditOutcome")
     if has_current_workflow_semantics(state) and not isinstance(outcome, dict):

@@ -20,8 +20,7 @@ from agent_lifecycle.contracts.plugin_update_validation import (
 )
 
 
-def add_plugin_update_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    group = subparsers.add_parser("plugin-update", help="bounded plugin discovery and read-only plan advice")
+def add_plugin_update_parser(group: argparse.ArgumentParser) -> None:
     actions = group.add_subparsers(dest="plugin_update_command", required=True)
     for action in ("check", "assess", "offer", "install", "reconcile"):
         parser = actions.add_parser(action)
@@ -92,14 +91,6 @@ def _write_update_report(root: Path, output: str | None, payload: dict[str, Any]
 
 
 def dispatch_plugin_updates(args: argparse.Namespace) -> dict[str, Any]:
-    from agent_lifecycle.adapter_sessions.plugin_updates import (
-        offer_plugin_update,
-        reconcile_plugin_update,
-        refuse_plugin_install,
-    )
-    from agent_lifecycle.diagnostics.plugin_updates import check_plugin_updates, store_update_cache
-    from agent_lifecycle.planning.update_impact import assess_plugin_update
-
     action = args.plugin_update_command
     root = Path(getattr(args, "repository_root", ".")).absolute()
     fields = [key for key in ("request", "release", "inventory", "assessment", "offer") if hasattr(args, key)]
@@ -119,6 +110,8 @@ def dispatch_plugin_updates(args: argparse.Namespace) -> dict[str, Any]:
     inputs.update(_subject_inputs(action, data.get("inventory", data.get("assessment", {}))))
     output = _output_preflight(root, output, inputs)
     if action == "check":
+        from agent_lifecycle.diagnostics.plugin_updates import check_plugin_updates, store_update_cache
+
         reads_cache = request.get("mode", "manual") not in ("off", "notify", "safe-auto")
         cache = (
             read_update_json(root, cache_name) if reads_cache and cache_name and (root / cache_name).exists() else None
@@ -127,12 +120,20 @@ def dispatch_plugin_updates(args: argparse.Namespace) -> dict[str, Any]:
         if cache_name and payload["details"].get("cacheUpdated") is True:
             store_update_cache(root, cache_name, payload["details"]["cache"], inputs=tuple(names.values()))
     elif action == "assess":
+        from agent_lifecycle.planning.update_impact import assess_plugin_update
+
         payload = assess_plugin_update(request, data["release"], data["inventory"], repository_root=root)
     elif action == "offer":
+        from agent_lifecycle.adapter_sessions.plugin_updates import offer_plugin_update
+
         payload = offer_plugin_update(request, data["assessment"], repository_root=root)
     elif action == "install":
+        from agent_lifecycle.adapter_sessions.plugin_updates import refuse_plugin_install
+
         payload = refuse_plugin_install(request, data["offer"])
     elif action == "reconcile":
+        from agent_lifecycle.adapter_sessions.plugin_updates import reconcile_plugin_update
+
         payload = reconcile_plugin_update(request)
     else:
         raise LifecycleError("command-not-implemented", "plugin-update action is not implemented")

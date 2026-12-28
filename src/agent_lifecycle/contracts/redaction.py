@@ -61,10 +61,10 @@ _SENSITIVE_QUERY_KEYS = {
     "x_goog_credential",
     "x_goog_signature",
 }
-# Each quoted-string branch is unambiguous: an escape pair starts with a
-# backslash and the plain branch excludes it, so a failing value cannot be
-# partitioned in exponentially many ways (SEC-01).
-_QUOTED_JSON_STRING = r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'"
+# Possessive repeats avoid backtracking in long unclosed values. They are safe
+# because the alternatives are disjoint and neither can consume an unescaped
+# closing quote, so no valid token partition is ever reclaimed (SEC-01).
+_QUOTED_JSON_STRING = r"\"(?:\\.|[^\"\\])*+\"|'(?:\\.|[^'\\])*+'"
 _PRIVATE_KEY = re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----", re.DOTALL)
 _BEARER_TOKEN_CHARS = r"[A-Za-z0-9._~+/=-]"
 # Structured components such as URL parts are never prose: every Bearer token is a credential.
@@ -124,20 +124,23 @@ _ESCAPED_QUOTE_PREFIX = r"(?:(?<!\\)|(?<=[A-Za-z0-9_.-]\\))" + _ESCAPED_QUOTE
 # assigns a value: "cache_key=value", "cache_key = value", "signing_key: value"
 # and a quoted JSON "cache_key": value all redact it. Optional whitespace around
 # the separator does not turn an assignment into prose. Prose that only mentions
-# the identifier ("the cache_key is refreshed nightly", "obligation_id",
-# "crate::mod::Type") has no separator after the key and never matches.
-_KEY_VALUE = re.compile(
-    r"(?<![A-Za-z0-9_.-])(?P<key>(?:"
-    + _ESCAPED_QUOTE_PREFIX
-    + r")?"
-    + _SENSITIVE_ASSIGNMENT_KEY
-    + r"(?:"
-    + _ESCAPED_QUOTE
-    + r")?)(?P<separator>\s*[:=]\s*)"
+# the identifier ("the cache_key is refreshed nightly", "obligation_id")
+# has no separator after the key and never matches.
+_KEY_VALUE_PREFIX = r"(?<![A-Za-z0-9_.-])(?P<key>(?:" + _ESCAPED_QUOTE_PREFIX + r")?"
+_KEY_VALUE_TAIL = (
+    _SENSITIVE_ASSIGNMENT_KEY + r"(?:" + _ESCAPED_QUOTE + r")?)(?P<separator>\s*[:=]\s*)"
     r"(?P<value>(?:Bearer|Basic)\s+[^\s,;}\]]+|"
-    r"(?P<escaped_quote>\\+[\"'])(?:\\.|[^\\])*?(?P=escaped_quote)|" + _QUOTED_JSON_STRING + r"|[^\s,;}\]]+)",
-    re.IGNORECASE,
+    r"(?P<escaped_quote>\\+[\"'])(?:\\.|[^\\])*?(?P=escaped_quote)|" + _QUOTED_JSON_STRING + r"|[^\s,;}\]]+)"
 )
+_KEY_VALUE = re.compile(_KEY_VALUE_PREFIX + _KEY_VALUE_TAIL, re.IGNORECASE)
+# In prose an adjacent :: joins Rust identifiers. Check one component on
+# either side so long paths take bounded work per component and the matcher
+# can still find assignments after a qualifier or inside a call's arguments.
+_PROSE_PATH_GUARD = (
+    r"(?![A-Za-z_][A-Za-z0-9_]*+::[A-Za-z_][A-Za-z0-9_]*+"
+    r"(?=$|[\s()\[\]{},;<>`\"']|::(?=[A-Za-z_])|\.(?!\S)))"
+)
+_PROSE_KEY_VALUE = re.compile(_KEY_VALUE_PREFIX + _PROSE_PATH_GUARD + _KEY_VALUE_TAIL, re.IGNORECASE)
 # Authentication headers may carry either a single opaque credential or
 # several comma-separated parameters (for example Digest authentication).
 _AUTH_PARAMETER = (
@@ -191,7 +194,7 @@ def redact_text_with_stats(value: str, *, structured: bool = False) -> tuple[str
 
     redacted, urls, url_secret_count = _protect_http_urls(value)
     redacted, marker_count = _redact_common_secret_markers(redacted, prose=not structured)
-    redacted, assignment_count = _redact_sensitive_assignments(redacted)
+    redacted, assignment_count = _redact_sensitive_assignments(redacted, prose=not structured)
     secret_count = url_secret_count + marker_count + assignment_count
     path_count = len(_LOCAL_PATH.findall(redacted))
     redacted = _LOCAL_PATH.sub(LOCAL_PATH_REDACTION, redacted)
@@ -304,7 +307,7 @@ def _has_secret_outside_urls(value: str, url_spans: list[tuple[int, int]]) -> bo
     return False
 
 
-def _redact_sensitive_assignments(value: str, *, structured_only: bool = False) -> tuple[str, int]:
+def _redact_sensitive_assignments(value: str, *, structured_only: bool = False, prose: bool = False) -> tuple[str, int]:
     """Redact sensitive assignments without counting safe key/value pairs."""
 
     count = 0
@@ -315,7 +318,8 @@ def _redact_sensitive_assignments(value: str, *, structured_only: bool = False) 
 
     parts: list[str] = []
     cursor = 0
-    for match in _KEY_VALUE.finditer(value):
+    pattern = _PROSE_KEY_VALUE if prose else _KEY_VALUE
+    for match in pattern.finditer(value):
         if match.start() < cursor:
             continue
         if structured_only and not match.group("value").startswith(("[", "{")):

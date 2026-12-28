@@ -352,6 +352,38 @@ class WorkflowRunClockTests(unittest.TestCase):
                 authorized_by="fixture-operator" if mode == "auto-after-freeze" else None,
             )
 
+    def test_readoption_reports_missing_new_packet_index_without_changing_run(self):
+        self._adopt()
+        old = self.root / "plans/package"
+        new = self.root / "plans/next"
+        self.manifest_path = new / "plan.manifest.json"
+        for source in old.rglob("*.json"):
+            rel = source.relative_to(old)
+            (new / rel).parent.mkdir(parents=True, exist_ok=True)
+            (new / rel).write_bytes(source.read_bytes().replace(b"plans/package", b"plans/next"))
+        self._bind_plan(revision=3, wall_seconds=10800)
+        index = new / "workflow/task-packets/index.json"
+        valid = index.read_bytes()
+        index.unlink()
+        for data, code in ((None, "json-input-unavailable"), (b"{", "invalid-json"), (b"{}", "packet-set-mismatch")):
+            with self.subTest(code=code):
+                if data is not None:
+                    index.write_bytes(data)
+                before = _tree_bytes(self.root)
+                with self.assertRaises(LifecycleError) as raised:
+                    self._adopt(revision=2, instant=self.LATER)
+                self.assertEqual(_tree_bytes(self.root), before)
+                self.assertEqual(raised.exception.code, code)
+                if data is None:
+                    self.assertEqual(raised.exception.details["expectedPath"], "plans/next/workflow/task-packets/index.json")
+                    self.assertIn("task compile --manifest", raised.exception.details["hint"])
+                    self.assertIn("--write", raised.exception.details["hint"])
+                else:
+                    self.assertNotIn("hint", raised.exception.details)
+        index.write_bytes(valid)
+        self._adopt(revision=2, instant=self.LATER)
+        self.assertEqual(self._state()["planRevision"], 3)
+
     def _restore_legacy_premature_clock(self):
         state = self._state()
         state.pop("createdAt", None)

@@ -616,11 +616,27 @@ def _initialization_selectors(
         raise LifecycleError("execution-target-selector-mismatch", "Manifest selector does not match its authority")
     state_rel = repository_authority_name(root / state_path, root)
     state_path = root / state_rel
+    state_directory = state_path.parent
     selected_root = (
-        package_root if package_root is not None else Path(os.path.relpath(root, state_path.parent)).as_posix()
+        package_root if package_root is not None else Path(os.path.relpath(root, state_directory)).as_posix()
     )
-    if (state_path.parent / selected_root).resolve() != root:
-        raise LifecycleError("execution-target-selector-mismatch", "State package root names a different checkout")
+    resolved_root = (state_directory / selected_root).resolve()
+    if resolved_root != root:
+        displayed_root = resolved_root.relative_to(root) if resolved_root.is_relative_to(root) else resolved_root
+        raise LifecycleError(
+            "execution-target-selector-mismatch",
+            "State package root names a different checkout",
+            {
+                "stateDirectory": _initialization_path_label(state_directory.relative_to(root)),
+                "resolvedPackageRoot": _initialization_path_label(displayed_root),
+                "expectedPackageRoot": _initialization_path_label(root),
+            },
+        )
     if resolve_authority_anchor(state_path, selected_root) != root:
         raise LifecycleError("execution-target-selector-mismatch", "Run from the selected repository root")
     return state_rel, state_path, selected_root
+
+
+def _initialization_path_label(path: Path) -> str:
+    # Escape surrogate characters from undecodable filesystem bytes for the UTF-8 error envelope.
+    return path.as_posix().encode("utf-8", "backslashreplace").decode("utf-8")

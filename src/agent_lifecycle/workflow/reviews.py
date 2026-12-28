@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -32,12 +33,12 @@ def validate_task_result(
     identity: dict[str, Any],
     *,
     repository_root: Path | None = None,
+    snapshot_path: Path | None = None,
     require_freshness: bool = False,
     allow_non_accepting_outcome: bool = False,
 ) -> dict[str, Any] | None:
     require_freshness = require_freshness or "sourceWorktreeBinding" in task
-    _validate_task_result_body(state, task, result, allow_non_accepting_outcome=allow_non_accepting_outcome)
-    _validate_item_dispositions(state, task, result, repository_root)
+    _check_result_content(state, task, result, repository_root, allow_non_accepting_outcome=allow_non_accepting_outcome)
     if not identity["sha256"]:
         raise LifecycleError("task-result-invalid", "task result identity missing")
     if repository_root is None:
@@ -49,9 +50,85 @@ def validate_task_result(
         return None
     from agent_lifecycle.workflow.source_worktree import capture_task_product
 
-    evidence = capture_task_product(repository_root, state, task)
+    evidence = capture_task_product(repository_root, state, task, snapshot_path=snapshot_path)
     require_current_task_change_set(result, evidence)
     return evidence
+
+
+def _check_result_content(
+    state: dict[str, Any],
+    task: dict[str, Any],
+    result: dict[str, Any],
+    root: Path | None,
+    *,
+    allow_non_accepting_outcome: bool,
+) -> None:
+    _validate_task_result_body(state, task, result, allow_non_accepting_outcome=allow_non_accepting_outcome)
+    _validate_item_dispositions(state, task, result, root)
+
+
+def build_current_task_change_set(
+    state_path: Path,
+    *,
+    task_id: str,
+) -> dict[str, Any]:
+    """Build read-only change-set evidence for the current task attempt."""
+
+    from agent_lifecycle.workflow.artifacts import package_root
+    from agent_lifecycle.workflow.selectors import find_task
+    from agent_lifecycle.workflow.source_worktree import capture_task_product
+    from agent_lifecycle.workflow.state import load_state
+
+    state = load_state(state_path)
+    task = find_task(state, task_id)
+    if task.get("status") != "RUNNING":
+        raise LifecycleError("invalid-task-status", f"task {task_id} is not RUNNING")
+    root = package_root(state_path, state)
+    evidence = capture_task_product(
+        root, state, task, snapshot_path=state_path, read_pending=partial(_pending_task_result, root, state, task)
+    )
+    return {
+        **evidence,
+        "runId": state.get("runId"),
+        "packageId": state.get("packageId"),
+        "taskId": task_id,
+        "attempt": task.get("attempt"),
+        "planDigest": state.get("planDigest"),
+        "sourceRevision": state.get("sourceRevision"),
+        "readOnly": True,
+        "stateWritten": False,
+        "modelCallsStarted": False,
+        "productionPromotionClaimed": False,
+        "claim": {
+            "schemaVersion": "agent-task-change-set-claim.v1",
+            **{key: evidence[key] for key in ("provider", "baselineSha", "fileSetHash", "diffHash", "snapshotHash")},
+        },
+    }
+
+
+def _pending_task_result(
+    root: Path, state: dict[str, Any], task: dict[str, Any], candidates: set[str]
+) -> tuple[str, str, dict[str, Any] | None] | None:
+    """Identify a possible result without treating its existence as acceptance."""
+    from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES, canonical_bytes, load_json_object, sha256_hex
+    from agent_lifecycle.contracts.paths import read_stable_repository_file
+    from agent_lifecycle.workflow.artifacts import artifact_path
+
+    if task.get("status") != "RUNNING" or task.get("result") is not None:
+        return None
+    path = artifact_path(task, "result", task["attempt"])
+    if path not in candidates:
+        return None
+    raw = read_stable_repository_file(root, path, max_bytes=MAX_JSON_INPUT_BYTES, label="pending result")
+    digest = sha256_hex(raw)
+    try:
+        value = load_json_object(raw, label="pending result")
+        if raw != canonical_bytes(value) + b"\n":
+            return path, digest, None
+        _check_result_content(state, task, value, root, allow_non_accepting_outcome=True)
+    except LifecycleError:
+        return path, digest, None
+    return path, digest, value
 
 
 def _validate_task_result_body(

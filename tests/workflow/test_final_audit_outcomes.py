@@ -15,6 +15,33 @@ from agent_lifecycle.workflow.artifacts import artifact_identity  # noqa: E402
 
 
 class FinalAuditOutcomeTests(unittest.TestCase):
+    def test_final_commands_require_workflow_source_instead_of_component_revision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = _write_v4_state(root)
+            before = path.read_bytes()
+            for command, options in (
+                (apply_final_audit_outcome, {"verdict": "ACCEPTED"}),
+                (finalize_run, {"proof_path": "proof.json"}),
+            ):
+                with self.subTest(command=command.__name__), self.assertRaises(LifecycleError) as raised:
+                    command(
+                        path,
+                        operation_id="wrong-source",
+                        expected_revision=1,
+                        source_revision="component-value",
+                        final_audit_path="audit.json",
+                        reason="final review",
+                        **options,
+                    )
+                self.assertEqual(raised.exception.code, "source-revision-mismatch")
+                self.assertIn("workflow status", raised.exception.message)
+                self.assertIn("sourceRevision", raised.exception.message)
+                self.assertIn("commitOid", raised.exception.message)
+                self.assertNotIn("component-value", raised.exception.message)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertFalse((root / "proof.json").exists())
+
     def test_rework_archives_accepted_attempt_and_opens_attempt_two(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

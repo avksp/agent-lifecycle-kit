@@ -166,6 +166,64 @@ class StartCommandTests(unittest.TestCase):
         self.assertEqual(payload["status"], "UNMANAGED")
         self.assertFalse(payload["lifecycleCoverageClaimed"])
 
+    def test_start_output_conflict_preserves_existing_output(self) -> None:
+        for command in (["start"], ["adapter", "task", "start"]):
+            for draft, receipt in (("new", "old"), ("old", "new"), ("a", "a"), ("a/b", "a"), ("a", "a/b")):
+                with self.subTest(command=command, draft=draft, receipt=receipt), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    existing = root / "old"
+                    existing.write_bytes(b"existing receipt")
+                    args = command + ["--adapter", "codex", "--text", "Draft a plan"]
+                    code, payload, _ = _run_cli(
+                        args + ["--out", str(root / receipt), "--candidate-out", str(root / draft)]
+                    )
+                    self.assertEqual(code, 2)
+                    self.assertEqual(payload["code"], "start-output-conflict")
+                    self.assertEqual(existing.read_bytes(), b"existing receipt")
+                    self.assertEqual(list(root.iterdir()), [existing])
+
+    @unittest.skipUnless(Path("//").anchor == "//", "POSIX double-root spelling")
+    def test_start_rejects_ambiguous_double_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            name = str(root / "new")
+            for command in (["start"], ["adapter", "task", "start"]):
+                for draft, receipt in ((name, "/" + name), ("/" + name, name)):
+                    with self.subTest(command=command, draft=draft):
+                        args = command + ["--adapter", "codex", "--text", "Draft a plan"]
+                        code, payload, _ = _run_cli(args + ["--out", receipt, "--candidate-out", draft])
+                        self.assertEqual((code, payload["code"]), (2, "start-output-conflict"))
+                        self.assertEqual(list(root.iterdir()), [])
+
+    def test_oversized_intake_can_retry_without_overwriting_receipts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, draft, receipt = root / "plan.md", root / "draft.json", root / "receipt.json"
+            args = ["start", "--adapter", "codex", "--package-id", "retry-plan", "--no-project-profile"]
+            outputs = ["--out", str(receipt), "--candidate-out", str(draft)]
+            items = [f"- {i}" + "x" * 179 for i in range(9)]
+            code, error, _ = _run_cli(args + ["--text", "\n".join(items)] + outputs)
+            self.assertEqual((code, error["code"]), (2, "planning-import-item-cap-exceeded"))
+            self.assertEqual((error["details"]["count"], error["details"]["cap"]), (9, 8))
+            self.assertEqual(list(root.iterdir()), [])
+
+            command = args + ["--file", str(source)] + outputs
+            source.write_text("- " + "x" * 181, encoding="utf-8")
+            code, error, stderr = _run_cli(command)
+            self.assertEqual((code, error["code"], stderr), (2, "planning-import-text-cap-exceeded", ""))
+            self.assertEqual((error["details"]["chars"], error["details"]["cap"]), (181, 180))
+            self.assertEqual(error["details"]["index"], 1)
+            self.assertNotIn("x" * 181, json.dumps(error))
+            self.assertEqual(list(root.iterdir()), [source])
+
+            source.write_text("\n".join(items[:8]), encoding="utf-8")
+            code, payload, _ = _run_cli(command)
+            self.assertEqual((code, payload["status"]), (0, "REVIEW_REQUIRED"))
+            before = draft.read_bytes(), receipt.read_bytes()
+            source.write_text("- Different request", encoding="utf-8")
+            self.assertEqual(_run_cli(command)[0], 2)
+            self.assertEqual(before, (draft.read_bytes(), receipt.read_bytes()))
+
     def test_out_writes_the_same_receipt_and_unknown_args_fail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "start.json"

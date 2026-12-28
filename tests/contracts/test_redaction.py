@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import time
 import unittest
 from functools import partial
-from typing import Callable
 from urllib.parse import quote
 
 from agent_lifecycle.contracts.bounded_json import load_bounded_json
@@ -19,6 +17,7 @@ from agent_lifecycle.contracts.redaction import (
     redact_text_with_stats,
     redact_value,
 )
+from tests.contracts.redaction_timing import measure_series
 
 _UNCHANGED_STATS = {"secretLikeMarkersRedacted": 0, "localPathsRedacted": 0}
 _ONE_MARKER_STATS = {"secretLikeMarkersRedacted": 1, "localPathsRedacted": 0}
@@ -28,18 +27,6 @@ def _assignment(key: str, separator_and_value: str) -> str:
     """Join at runtime so the release guard never sees a complete sensitive literal."""
 
     return key + separator_and_value
-
-
-def _fastest(action: Callable[[], object], *, rounds: int = 9, batch: int = 25) -> float:
-    """Best per-call seconds for ``action`` across ``rounds`` batches of ``batch`` calls."""
-
-    best = float("inf")
-    for _ in range(rounds):
-        started = time.perf_counter()
-        for _ in range(batch):
-            action()
-        best = min(best, (time.perf_counter() - started) / batch)
-    return best
 
 
 class ReceiptRedactionTests(unittest.TestCase):
@@ -921,12 +908,19 @@ class RedactionLinearTimeTests(unittest.TestCase):
                 with self.subTest(pattern=pattern, unit=repr(unit)):
                     self._assert_linear(key + '="', unit)
 
+    def test_qualified_rust_identifiers_redact_in_linear_time(self) -> None:
+        self._assert_linear("crate::", "account_key::held::")
+
     def _assert_linear(self, prefix: str, unit: str) -> None:
         # A small input reports a clear ratio instead of hanging on a regression.
-        small = {reps: _fastest(partial(redact_text, prefix + unit * reps), rounds=3, batch=1) for reps in (14, 16)}
+        _, small = measure_series(
+            {reps: partial(redact_text, prefix + unit * reps) for reps in (14, 16)}, rounds=3, batch=1
+        )
         self.assertLess(small[16] / small[14], 3.0, f"exponential growth at n=14->16: {small}")
-        large = {reps: _fastest(partial(redact_text, prefix + unit * reps)) for reps in (100, 200)}
-        for reps, seconds in large.items():
+        wall, large = measure_series(
+            {reps: partial(redact_text, prefix + unit * reps) for reps in (100, 200)}, rounds=9, batch=25
+        )
+        for reps, seconds in wall.items():
             self.assertLess(seconds, 0.05, f"{prefix!r} x{reps} took {seconds:.4f}s")
         self.assertLess(large[200] / large[100], 3.0, f"superlinear growth at n=100->200: {large}")
 
@@ -976,6 +970,41 @@ class RedactionHeuristicNarrowingTests(unittest.TestCase):
         ]:
             with self.subTest(value=value):
                 self.assertEqual(redact_text_with_stats(value), (value, False, _UNCHANGED_STATS))
+
+    def test_qualified_rust_identifiers_are_preserved_in_prose(self) -> None:
+        for value in (
+            "account_key::held(app)",
+            "See `crate::account_key::cache_key::held(app)`.",
+            'See "account_key::held(app)".',
+            "See account_key::State.",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(redact_text_with_stats(value), (value, False, _UNCHANGED_STATS))
+
+    def test_qualified_rust_identifiers_preserve_assignment_and_path_checks(self) -> None:
+        qualified = "account_key::held"
+        for prefix, suffix in (
+            (qualified + "(app); ", ""),
+            (qualified + "(", ")"),
+            ("crate::", ""),
+        ):
+            assignment = "api_key = "
+            with self.subTest(prefix=prefix):
+                original = prefix + assignment + "synthetic-placeholder" + suffix
+                redacted, changed, stats = redact_text_with_stats(original)
+                self.assertTrue(changed)
+                self.assertNotIn("synthetic-placeholder", redacted)
+                self.assertTrue(redacted.startswith(prefix + assignment + REDACTED_VALUE))
+                self.assertEqual(stats, _ONE_MARKER_STATS)
+        value = qualified + "(app) "
+        self.assertEqual(
+            redact_text_with_stats(value + "/var/log/synthetic.log"),
+            (value + LOCAL_PATH_REDACTION, True, {"secretLikeMarkersRedacted": 0, "localPathsRedacted": 1}),
+        )
+        self.assertEqual(
+            redact_text_with_stats(qualified + "(app)", structured=True),
+            ("account_key:" + REDACTED_VALUE, True, _ONE_MARKER_STATS),
+        )
 
     def test_generic_key_suffix_applies_to_structured_and_assignment_keys_but_not_prose(self) -> None:
         for structured in (

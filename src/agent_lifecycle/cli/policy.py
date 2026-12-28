@@ -23,8 +23,7 @@ TUNE_RESULT_SCHEMA = "agent-lifecycle-policy-tune-result.v1"
 _BASELINE_PROFILE = builtin_profile_path("lifecycle-baselines.v1.json")
 
 
-def add_policy_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    policy = subparsers.add_parser("policy", help="lifecycle policy proposal commands")
+def add_policy_parser(policy: argparse.ArgumentParser) -> None:
     policy_sub = policy.add_subparsers(dest="policy_command", required=True)
     tune = policy_sub.add_parser("tune")
     tune.add_argument("--report", required=True)

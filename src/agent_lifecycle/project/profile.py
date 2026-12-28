@@ -300,7 +300,7 @@ def _validate_reference(value: Any, *, field: str, project_root: Path | None, al
         root = project_root.resolve()
         candidate = root.joinpath(PurePosixPath(normalized))
         resolved = candidate.resolve(strict=False)
-        if not _is_relative_to(resolved, root):
+        if not resolved.is_relative_to(root):
             raise LifecycleError(
                 "project-profile-reference-escape", f"{field} escapes the project root", {"field": field}
             )
@@ -333,7 +333,7 @@ def _require_contained_file(path: Path, root: Path, *, label: str) -> None:
     if path.is_symlink():
         raise LifecycleError("project-profile-path-symlink", f"{label} must not be a symlink")
     resolved = path.resolve(strict=False)
-    if not _is_relative_to(resolved, root):
+    if not resolved.is_relative_to(root):
         raise LifecycleError("project-profile-path-escape", f"{label} escapes the project root")
     if not path.exists() or not path.is_file():
         raise LifecycleError("project-profile-missing", f"{label} must be a regular file")
@@ -355,14 +355,6 @@ def _reject_symlink_components(root: Path, candidate: Path, *, field: str) -> No
                 "project-profile-reference-escape", f"{field} escapes the project root", {"field": field}
             )
         current = current.parent
-
-
-def _is_relative_to(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-    except ValueError:
-        return False
-    return True
 
 
 def _reject_forbidden_keys(value: Any) -> None:

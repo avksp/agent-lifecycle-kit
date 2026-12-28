@@ -11,6 +11,7 @@ from agent_lifecycle.contracts.implementation_audit_validation import (
     IMPLEMENTATION_AUDIT_SCHEMA,
     validate_implementation_audit_report,
 )
+from agent_lifecycle.contracts.workflow_continuation_batch_schemas import is_sha256_digest
 from agent_lifecycle.workflow.artifacts import (
     artifact_path,
     evidence_artifact_path,
@@ -32,6 +33,15 @@ def verified_runtime_paths(
     refs = (state.get("packetSet"), task.get("packet"), task.get("result"))
     if not candidates or not state.get("planDigest") or not state.get("packetSet"):
         return set()
+    from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V7
+
+    if (
+        state.get("schemaVersion") == WORKFLOW_STATE_V7
+        and task.get("status") == "VERIFYING"
+        and "sourceWorktreeBinding" not in task
+        and all(isinstance(ref, dict) and "path" not in ref for ref in refs[:2])
+    ):
+        return verified_review_path(root, task, review_identity, candidates)
     if not all(isinstance(ref, dict) and isinstance(ref.get("path"), str) for ref in refs):
         return set()
     paths = {ref["path"] for ref in refs if isinstance(ref, dict)}
@@ -93,9 +103,107 @@ def _matches_index(state: dict[str, Any], manifest: dict[str, Any], index: dict[
         name = record["taskId"]
         if name in hashes or record.get("path") != f"{directory}/{name}.task-packet.json":
             return False
-        hashes[name] = record.get("sha256")
+        if type(record.get("bytes")) is not int or record["bytes"] <= 0 or not is_sha256_digest(record.get("sha256")):
+            return False
+        hashes[name] = record["sha256"]
     planned = {item["id"] for item in manifest["workstreams"]}
     return hashes.keys() == planned and canonical_digest({"packets": hashes}) == index.get("packetSetHash")
+
+
+def require_snapshot_packets(
+    root: Path, state: dict[str, Any], task: dict[str, Any], manifest: dict[str, Any], *, adopted: bool
+) -> None:
+    """Bind the task set even for legacy records that retain only packet hashes."""
+
+    package = manifest["package"]
+    workstreams = manifest.get("workstreams")
+    if (
+        package.get("id") != state["packageId"]
+        or manifest.get("status") != "FROZEN"
+        or manifest.get("planRevision") != state["planRevision"]
+        or not isinstance(package.get("artifactRoot"), str)
+        or not package["artifactRoot"].rstrip("/")
+        or not isinstance(workstreams, list)
+        or any(not isinstance(item, dict) or not isinstance(item.get("id"), str) for item in workstreams)
+    ):
+        raise LifecycleError("task-snapshot-artifact-binding", "Invalid frozen task inventory")
+    binding = state["packetSet"]
+    indexed = adopted or bool({"path", "sha256", "bytes"}.intersection(binding))
+    tasks = {item["id"]: item for item in state["tasks"]}
+    planned = {item["id"]: item for item in workstreams}
+    if len(tasks) != len(state["tasks"]) or len(planned) != len(workstreams) or tasks.keys() != planned.keys():
+        raise LifecycleError("task-snapshot-artifact-binding", "Task set differs from the frozen plan")
+    hashes = {}
+    for name, owner in tasks.items():
+        _check_snapshot_roles(manifest, owner, planned[name], indexed)
+        packet = owner.get("packet")
+        if not isinstance(packet, dict) or not is_sha256_digest(packet.get("sha256")):
+            raise LifecycleError("task-snapshot-packet-mismatch", "Task packet digest is missing")
+        hashes[name] = packet["sha256"]
+    if canonical_digest({"packets": hashes}) != binding["packetSetHash"]:
+        raise LifecycleError("task-snapshot-packet-mismatch", "Task packet set differs from the adopted plan")
+    if indexed:
+        _check_snapshot_index(root, state, task, manifest, tasks)
+
+
+def _check_snapshot_roles(
+    manifest: dict[str, Any], task: dict[str, Any], planned: dict[str, Any], indexed: bool
+) -> None:
+    from agent_lifecycle.workflow.adoption_paths import default_artifacts
+    from agent_lifecycle.workflow.gates import _task_gates
+
+    controls = manifest.get("controllerGates", {})
+    gates = controls.get("gates", []) if isinstance(controls, dict) else None
+    if not isinstance(gates, list) or any(
+        not isinstance(gate, dict) or not isinstance(gate.get("appliesTo", []), list) for gate in gates
+    ):
+        raise LifecycleError("task-snapshot-artifact-binding", "Invalid frozen controller gates")
+    paths = planned.get("artifactPaths")
+    if paths is None and indexed:
+        paths = default_artifacts(manifest, task["id"])
+    if (
+        task.get("writes", []) != planned.get("writes", [])
+        or (paths is not None and task.get("artifactPaths") != paths)
+        or (
+            (indexed or "controllerGates" in manifest)
+            and task.get("controllerGates", []) != _task_gates(gates, task["id"])
+        )
+    ):
+        raise LifecycleError("task-snapshot-artifact-binding", "Task roles differ from the frozen plan")
+
+
+def _check_snapshot_index(
+    root: Path, state: dict[str, Any], task: dict[str, Any], manifest: dict[str, Any], tasks: dict[str, Any]
+) -> None:
+    binding = state["packetSet"]
+    directory = manifest["package"]["artifactRoot"].rstrip("/") + "/workflow/task-packets"
+    if (
+        binding.get("path") != f"{directory}/index.json"
+        or type(binding.get("bytes")) is not int
+        or not binding.get("sha256")
+    ):
+        raise LifecycleError("task-snapshot-packet-mismatch", "Incomplete packet index binding")
+    index = require_artifact_identity(root, binding, label="packet index")
+    if (
+        not _matches_index(state, manifest, index)
+        or index.get("manifestDigest") != state["planDigest"]
+        or index.get("packageId") != state["packageId"]
+        or index.get("packetSetHash") != binding["packetSetHash"]
+        or any(canonical_digest(tasks[r["taskId"]]["packet"]) != canonical_digest(r) for r in index["packets"])
+    ):
+        raise LifecycleError("task-snapshot-packet-mismatch", "Packet records differ from the adopted plan")
+    packet = require_artifact_identity(root, task["packet"], label="task packet")
+    plan = packet.get("plan")
+    subject = packet.get("task")
+    if (
+        packet.get("schemaVersion") != "agent-task-packet.v1"
+        or not isinstance(plan, dict)
+        or not isinstance(subject, dict)
+        or plan.get("planDigest") != state["planDigest"]
+        or plan.get("packageId") != state["packageId"]
+        or subject.get("id") != task["id"]
+    ):
+        raise LifecycleError("task-snapshot-packet-mismatch", "Active packet does not describe this task")
 
 
 def verified_review_path(

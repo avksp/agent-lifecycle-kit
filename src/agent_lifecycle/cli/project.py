@@ -31,10 +31,9 @@ from agent_lifecycle.project import (
 )
 
 
-def add_project_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+def add_project_parser(project: argparse.ArgumentParser) -> None:
     """Register project-local configuration commands on the root parser."""
 
-    project = subparsers.add_parser("project", help="project-local ALK configuration")
     project_sub = project.add_subparsers(dest="project_command", required=True)
     archive = project_sub.add_parser("archive", help="inventory or snapshot a closed local package")
     archive_sub = archive.add_subparsers(dest="archive_command", required=True)
@@ -391,7 +390,7 @@ def _contained_input_path(root: Path, raw_path: str, *, label: str) -> Path:
     if not path.is_absolute():
         path = root / path
     resolved = path.resolve(strict=False)
-    if not _is_relative_to(resolved, root):
+    if not resolved.is_relative_to(root):
         raise LifecycleError("project-profile-input-escape", f"{label} must stay inside the project root")
     if path.is_symlink():
         raise LifecycleError("project-profile-input-symlink", f"{label} must not be a symlink")
@@ -546,18 +545,10 @@ def _dispatch_preset(args: argparse.Namespace) -> dict[str, Any]:
 def _ensure_output_contained(path: Path, root: Path) -> None:
     resolved_root = root.resolve()
     parent = path.parent.resolve(strict=False)
-    if not _is_relative_to(parent, resolved_root):
+    if not parent.is_relative_to(resolved_root):
         raise LifecycleError("project-profile-output-escape", "profile output must stay inside the project root")
-    if path.exists() and path.is_symlink():
+    if path.is_symlink():
         raise LifecycleError("project-profile-output-symlink", "profile output must not be a symlink")
-
-
-def _is_relative_to(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-    except ValueError:
-        return False
-    return True
 
 
 def _display_path(path: Path, root: Path) -> str:

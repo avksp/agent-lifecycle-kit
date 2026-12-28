@@ -84,10 +84,10 @@ def _inspect_task_source(
     limit = min(max_input_bytes, 1_048_576)
     if task_text is not None:
         if len(task_text) > limit:
-            raise LifecycleError("start-task-input-too-large", "task exceeds the input byte limit")
+            raise LifecycleError("start-task-input-too-large", "task exceeds the input byte limit", {"cap": limit})
         data = task_text.encode("utf-8")
         if len(data) > limit:
-            raise LifecycleError("start-task-input-too-large", "task exceeds the input byte limit")
+            raise LifecycleError("start-task-input-too-large", "task exceeds the input byte limit", {"cap": limit})
         return _source_input("TEXT", "inline-task", data), _parse_payload(data), data
     if task_file is None or not task_file.is_file():
         label = task_file.name if task_file is not None else None
@@ -98,7 +98,7 @@ def _inspect_task_source(
     except OSError:
         return {**_empty_input(), "label": task_file.name}, None, b""
     if len(data) > limit:
-        raise LifecycleError("start-task-input-too-large", "task exceeds the input byte limit")
+        raise LifecycleError("start-task-input-too-large", "task exceeds the input byte limit", {"cap": limit})
     return _source_input("FILE", task_file.name, data), _parse_payload(data), data
 
 

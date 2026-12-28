@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -14,13 +15,14 @@ from agent_lifecycle.contracts.ownership_paths import require_manifest_authority
 from agent_lifecycle.contracts.paths import normalize_repo_path
 from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V7
 from agent_lifecycle.workflow._review_journal import hold_review_journal
-from agent_lifecycle.workflow.artifacts import require_artifact_identity
+from agent_lifecycle.workflow.artifacts import artifact_path, require_artifact_identity
 from agent_lifecycle.workflow.events import current_task_starts
 from agent_lifecycle.workflow.gates import require_committed_gate_receipts
 from agent_lifecycle.workflow.plan_ownership import (
     _verified_inventory,
     check_protected_intake,
     validate_task_write_scope,
+    verified_snapshot_paths,
 )
 from agent_lifecycle.workflow.task_snapshots import capture_linked_task_product, task_result_freshness_required
 
@@ -281,52 +283,168 @@ def _require_source_pins(source: LinkedGitSource, binding: dict[str, Any]) -> No
         raise LifecycleError(_MISMATCH, "Linked source Git metadata changed since native start")
 
 
-def capture_task_product(root: Path, state: dict[str, Any], task: dict[str, Any]) -> dict[str, Any]:
+def _plan_was_adopted(state: dict[str, Any]) -> bool:
+    return any(op.get("eventType") == "plan-adopted" for op in state["operationLedger"].values())
+
+
+def _require_product_inventory(state: dict[str, Any], files: set[str]) -> None:
+    if state.get("manifestPath") not in files and _plan_was_adopted(state):
+        raise LifecycleError("plan-manifest-identity-mismatch", "Adopted manifest is outside the verified inventory")
+
+
+def _protected_product_paths(state: dict[str, Any], manifest: dict[str, Any], frozen: set[str]) -> set[str]:
+    """Identify controller destinations before reading any product bytes."""
+    storage = state["storage"]["root"]
+    paths = {storage.removesuffix(".storage"), storage, state["eventLog"], state["manifestPath"]}
+    paths.update(frozen)
+    package = manifest["package"]
+    paths.add(package["planArtifactRoot"].rstrip("/") + "/plan.lock.json")
+    if not isinstance(package.get("artifactRoot"), str) or not package["artifactRoot"].rstrip("/"):
+        raise LifecycleError("task-snapshot-artifact-binding", "Invalid task artifact root")
+    directory = package["artifactRoot"].rstrip("/") + "/workflow/task-packets"
+    paths.add(f"{directory}/index.json")
+    for owner in state["tasks"]:
+        paths.add(f"{directory}/{owner['id']}.task-packet.json")
+        for role in _object(owner.get("artifactPaths")):
+            paths.add(artifact_path(owner, role, owner.get("attempt", 0)))
+        for gate in owner.get("controllerGates", []):
+            if isinstance(gate.get("receiptPath"), str):
+                paths.add(gate["receiptPath"])
+    return paths
+
+
+def require_release_receipt_destination(root: Path, state: dict[str, Any], path: str, outputs: set[str]) -> None:
+    from agent_lifecycle.contracts.ownership_paths import is_under_authority_path
+
+    manifest, files = _verified_inventory(root, state, state["packetSet"])
+    _require_product_inventory(state, files)
+    for reserved in _protected_product_paths(state, manifest, files) | outputs:
+        if is_under_authority_path(path, reserved, operation_root=root) or is_under_authority_path(
+            reserved, path, operation_root=root
+        ):
+            raise LifecycleError("release-receipt-conflict", "Release receipt overlaps a controller artifact")
+
+
+def verified_release_paths(
+    root: Path,
+    state_path: Path,
+    state: dict[str, Any],
+    receipt: dict[str, Any] | None,
+    candidates: set[str],
+) -> dict[str, str | None]:
+    """Exclude only verified controller outputs from ignored release candidates."""
+    from agent_lifecycle.contracts.workflow_storage import verified_storage_paths
+
+    proofs = verified_snapshot_paths(root, state_path, state, candidates)
+    if any(path.startswith(state["storage"]["root"] + "/objects/") for path in candidates):
+        proofs.update(dict.fromkeys(candidates & verified_storage_paths(root, state)))
+    for task in state["tasks"]:
+        if task["status"] != "ACCEPTED":
+            continue
+        for role in ("result", "review"):
+            ref = task.get(role)
+            if isinstance(ref, dict) and ref.get("path") in candidates:
+                path = artifact_path(task, role, task["attempt"])
+                if path == ref["path"]:
+                    require_artifact_identity(root, ref, label=f"accepted task {role}")
+                    proofs[path] = ref["sha256"]
+    if receipt is not None:
+        name = receipt["path"]
+        if name not in candidates or name in proofs:
+            raise LifecycleError("release-receipt-conflict", "Release receipt must be a distinct ignored output")
+        require_artifact_identity(root, receipt, label="release-full validation receipt")
+        proofs[name] = receipt["sha256"]
+    return proofs
+
+
+def _verified_commit_path(
+    root: Path, state: dict[str, Any], task: dict[str, Any], events: dict[str, dict[str, Any]]
+) -> str:
+    start = current_task_starts(events).get(task["id"])
+    payload = start["payload"] if start else {}
+    expected = artifact_path(task, "result", task["attempt"])
+    if (
+        start is None
+        or type(payload.get("attempt")) is not int
+        or payload["attempt"] != task["attempt"]
+        or any(payload.get(key) != state[key] for key in ("planDigest", "sourceRevision"))
+        or task.get("result", {}).get("path") != expected
+    ):
+        raise LifecycleError("runtime-binding-mismatch", "Result does not belong to the current attempt")
+    _committed_phases(root, task, events, start)
+    return expected
+
+
+def capture_task_product(
+    root: Path,
+    state: dict[str, Any],
+    task: dict[str, Any],
+    *,
+    snapshot_path: Path | None = None,
+    read_pending: Callable[[set[str]], tuple[str, str, dict[str, Any] | None] | None] | None = None,
+) -> dict[str, Any]:
     from agent_lifecycle.changesets import capture_task_change_set
 
+    verifying = task.get("status") == "VERIFYING"
+    if verifying and (
+        state.get("schemaVersion") != WORKFLOW_STATE_V7
+        or "sourceWorktreeBinding" in task
+        or not task_result_freshness_required(state)
+    ):
+        snapshot_path = None
+    verified_plan = _check_snapshot_plan(root, state, task) if snapshot_path is not None else None
     linked = capture_attempt_product(root, state, task)
     if linked is not None:
         return linked
-    return capture_task_change_set(
-        root,
-        baseline=str(state.get("sourceRevision") or ""),
-        write_paths=[path for path in task.get("writes", []) if isinstance(path, str)],
-    )
+    baseline = str(state.get("sourceRevision") or "")
+    writes = [path for path in task.get("writes", []) if isinstance(path, str)]
+    if state.get("schemaVersion") == WORKFLOW_STATE_V7 and task_result_freshness_required(state):
+        from agent_lifecycle.changesets.snapshot import capture_managed_task_change_set
+
+        if not state.get("manifestPath"):
+            raise LifecycleError("task-snapshot-authority-incomplete", "Adopted manifest is required")
+        plan = verified_plan or _verified_inventory(root, state, state["packetSet"])
+        _require_product_inventory(state, plan[1])
+        verify = None
+        if snapshot_path is not None:
+            commit = partial(_verified_commit_path, root, state, task) if verifying else None
+            verify = partial(verified_snapshot_paths, root, snapshot_path, state, verify_commit=commit)
+        return capture_managed_task_change_set(
+            root,
+            baseline=baseline,
+            write_paths=writes,
+            protected_paths=_protected_product_paths(state, *plan),
+            verified_ignored=verify,
+            read_pending=read_pending,
+        )
+    return capture_task_change_set(root, baseline=baseline, write_paths=writes)
 
 
-def build_current_task_change_set(
-    state_path: Path,
-    *,
-    task_id: str,
-) -> dict[str, Any]:
-    """Build read-only change-set evidence for the current task attempt."""
+def _check_snapshot_plan(
+    root: Path, state: dict[str, Any], task: dict[str, Any]
+) -> tuple[dict[str, Any], set[str]] | None:
+    """Check an adopted v7 plan before returning a task snapshot."""
+    if state.get("schemaVersion") != WORKFLOW_STATE_V7:
+        return None
+    adopted = _plan_was_adopted(state)
+    if not adopted and not {"manifestPath", "packetSet"}.intersection(state):
+        return None
+    from agent_lifecycle.contracts.workflow_continuation_batch_schemas import is_sha256_digest
+    from agent_lifecycle.workflow.runtime_ownership import require_snapshot_packets
 
-    from agent_lifecycle.workflow.artifacts import package_root
-    from agent_lifecycle.workflow.selectors import find_task
-    from agent_lifecycle.workflow.state import load_state
-
-    state = load_state(state_path)
-    task = find_task(state, task_id)
-    if task.get("status") != "RUNNING":
-        raise LifecycleError("invalid-task-status", f"task {task_id} is not RUNNING")
-    evidence = capture_task_product(package_root(state_path, state), state, task)
-    return {
-        **evidence,
-        "runId": state.get("runId"),
-        "packageId": state.get("packageId"),
-        "taskId": task_id,
-        "attempt": task.get("attempt"),
-        "planDigest": state.get("planDigest"),
-        "sourceRevision": state.get("sourceRevision"),
-        "readOnly": True,
-        "stateWritten": False,
-        "modelCallsStarted": False,
-        "productionPromotionClaimed": False,
-        "claim": {
-            "schemaVersion": "agent-task-change-set-claim.v1",
-            **{key: evidence[key] for key in ("provider", "baselineSha", "fileSetHash", "diffHash", "snapshotHash")},
-        },
-    }
+    path = state.get("manifestPath")
+    binding = state.get("packetSet")
+    if (
+        not isinstance(path, str)
+        or not path
+        or not isinstance(binding, dict)
+        or not all(is_sha256_digest(binding.get(key)) for key in ("manifestDigest", "packetSetHash", "planLockSha256"))
+    ):
+        raise LifecycleError("task-snapshot-authority-incomplete", "Snapshot requires the adopted plan and packet set")
+    manifest, files = _verified_inventory(root, state, binding)
+    _require_product_inventory(state, files)
+    require_snapshot_packets(root, state, task, manifest, adopted=adopted)
+    return manifest, files
 
 
 def archive_attempt_source(

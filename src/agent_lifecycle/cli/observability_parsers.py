@@ -5,8 +5,7 @@ from __future__ import annotations
 import argparse
 
 
-def _add_report_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    report = subparsers.add_parser("report", help="read-only report commands")
+def _add_report_parser(report: argparse.ArgumentParser) -> None:
     report_sub = report.add_subparsers(dest="report_command", required=True)
     status_view = report_sub.add_parser("status-view")
     status_view.add_argument("--project-root", default=".")
