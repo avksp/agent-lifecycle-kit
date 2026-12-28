@@ -339,9 +339,8 @@ def _require_review_capacity(state: dict[str, Any], task: dict[str, Any]) -> lis
     totals = task.get("usageTotals") or {}
     missing_token_tasks = []
     measured_tokens = []
+    # After adoption, attempt zero can carry prior usage or unknown counters.
     for item in state["tasks"]:
-        if not item.get("attempt"):
-            continue
         value = (item.get("usageTotals") or {}).get("reportedTokens")
         if value is None:
             missing_token_tasks.append(item["id"])
@@ -358,7 +357,7 @@ def _require_review_capacity(state: dict[str, Any], task: dict[str, Any]) -> lis
     _require_known_capacity(totals.get("toolCalls"), budgets.get("maxToolCallsPerTask"))
     cap = budgets.get("maxToolCallsPerRun")
     if type(cap) in (int, float):
-        calls = [(item.get("usageTotals") or {}).get("toolCalls") for item in state["tasks"] if item.get("attempt")]
+        calls = [(item.get("usageTotals") or {}).get("toolCalls") for item in state["tasks"]]
         _require_known_capacity(sum(calls) if all(type(v) in (int, float) for v in calls) else None, cap)
     return missing_token_tasks
 

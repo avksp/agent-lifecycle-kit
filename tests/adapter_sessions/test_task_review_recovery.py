@@ -19,7 +19,7 @@ from agent_lifecycle.adapter_sessions.task_review_recovery import (
     task_review_descriptor,
 )
 from agent_lifecycle.contracts import LifecycleError
-from agent_lifecycle.workflow.state import load_state
+from agent_lifecycle.workflow.state import load_state, write_state_replace
 from tests.accounting.test_journal import PROOF
 from tests.adapter_sessions.test_review_recovery_admission import _admission, _operation, _review_request
 from tests.cli import test_workflow_recovery_commands as recovery_cli
@@ -29,6 +29,11 @@ from tests.workflow.test_continuation import _block_pending_review
 class TaskReviewRecoveryTests(unittest.TestCase):
     def test_recover_exact_body_only_for_recorded_task(self):
         for case in ("native", "invalid", "noncanonical"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                self._recover(Path(tmp), case)
+
+    def test_import_requires_current_authorization_even_after_dispatch(self):
+        for case in ("expired", "revoked"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 self._recover(Path(tmp), case)
 
@@ -68,10 +73,19 @@ class TaskReviewRecoveryTests(unittest.TestCase):
             self.assertEqual(journal.note_unavailable("run", op.operation_id, PROOF), "RECORDED")
         with Journal(db, PROOF) as journal:
             before = journal.snapshot("run")
+            if case in ("expired", "revoked"):
+                if case == "expired":
+                    state["authorization"]["expiresAt"] = "2000-01-01T00:00:00Z"
+                else:
+                    state["authorization"]["granted"] = False
+                write_state_replace(path, state)
 
             def read(operation=op, revision=state["stateRevision"]):
                 return recover_task_review(
-                    path, expected_revision=revision, request=request, job_root=jobs,
+                    path,
+                    expected_revision=revision,
+                    request=request,
+                    job_root=jobs,
                     preparation=_admission(journal, operation),
                 )
 
@@ -90,26 +104,43 @@ class TaskReviewRecoveryTests(unittest.TestCase):
             if case == "noncanonical":
                 with self.assertRaises(LifecycleError) as refusal:
                     import_recovered_task_review(
-                        path, expected_revision=state["stateRevision"], request=request,
-                        preparation=_admission(journal, op), job_root=jobs,
+                        path,
+                        expected_revision=state["stateRevision"],
+                        request=request,
+                        preparation=_admission(journal, op),
+                        job_root=jobs,
                         expected_sha256=hashlib.sha256(answer.read_bytes()).hexdigest(),
                     )
                 self.assertEqual(refusal.exception.code, "non-canonical-artifact")
                 self.assertFalse((workflow / review_path).exists())
-            if case == "native":
-                self._check_import(path, state, _admission(journal, op), request, jobs, workflow / review_path, answer)
+            if case in ("native", "expired", "revoked"):
+                self._check_import(
+                    path, state, _admission(journal, op), request, jobs, workflow / review_path, answer, case
+                )
             self.assertEqual(load_state(path), state)
             self.assertEqual(journal.snapshot("run"), before)
 
-    def _check_import(self, path, state, admission, request, jobs, target, answer):
+    def _check_import(self, path, state, admission, request, jobs, target, answer, case):
         payload = answer.read_bytes()
         fingerprint = hashlib.sha256(payload).hexdigest()
 
         def install(expected=fingerprint):
             return import_recovered_task_review(
-                path, expected_revision=state["stateRevision"], request=request, preparation=admission,
-                job_root=jobs, expected_sha256=expected,
+                path,
+                expected_revision=state["stateRevision"],
+                request=request,
+                preparation=admission,
+                job_root=jobs,
+                expected_sha256=expected,
             )
+
+        if case != "native":
+            with self.assertRaises(LifecycleError) as refusal:
+                install()
+            expected = "authorization-expired" if case == "expired" else "authorization-required"
+            self.assertEqual(refusal.exception.code, expected)
+            self.assertFalse(target.exists())
+            return
 
         with self.assertRaises(LifecycleError) as mismatch:
             install("0" * 64)
@@ -145,8 +176,12 @@ class TaskReviewRecoveryTests(unittest.TestCase):
             with Journal(root / "usage.db", PROOF) as journal:
                 with self.assertRaises(LifecycleError) as refused:
                     import_recovered_task_review(
-                        path, expected_revision=state["stateRevision"], request=request,
-                        preparation=_admission(journal, op), job_root=root / "jobs", expected_sha256="0" * 64,
+                        path,
+                        expected_revision=state["stateRevision"],
+                        request=request,
+                        preparation=_admission(journal, op),
+                        job_root=root / "jobs",
+                        expected_sha256="0" * 64,
                     )
                 self.assertEqual(refused.exception.code, "review-recovery-budget-exhausted")
             self.assertEqual(load_state(path), state)

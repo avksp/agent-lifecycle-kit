@@ -17,11 +17,12 @@ from agent_lifecycle.workflow.reviews import (
 )
 from agent_lifecycle.workflow.run_transitions import REVIEW_INTERRUPTION_CODES, require_resolvable_blocker
 from agent_lifecycle.workflow.selectors import find_task
-from agent_lifecycle.workflow.state import load_state, require_expected_revision
+from agent_lifecycle.workflow.state import load_state, require_current_authorization, require_expected_revision
 from agent_lifecycle.workflow.transactions import workflow_transaction
 
 
 class _SavedReview(NamedTuple):
+    state: dict[str, Any]
     raw: bytes
     root: Path
     task: dict[str, Any]
@@ -67,7 +68,7 @@ def import_recovered_task_review(
     expected_sha256: str,
 ) -> dict[str, Any]:
     """Install the exact inspected native review once, without resolving the blocker."""
-    raw, root, task, review = _read_review(state_path, expected_revision, request, preparation, job_root)
+    state, raw, root, task, review = _read_review(state_path, expected_revision, request, preparation, job_root)
     if sha256_hex(raw) != expected_sha256:
         raise LifecycleError("review-import-mismatch", "Saved response differs from the inspected bytes")
     if prepare_json_object(review) != raw:
@@ -77,6 +78,7 @@ def import_recovered_task_review(
     elif review["verdict"] == "REWORK":
         open_finding_ids(review)
     relative = artifact_path(task, "review", task["attempt"])
+    require_current_authorization(state)
     # Reconcile an interrupted import only if the existing bytes match.
     with suppress(FileExistsError):
         create_authority_bytes(root / relative, raw, root=root)
@@ -116,4 +118,4 @@ def _read_review(
     result = require_artifact_identity(root, task["result"], label="review result")
     review = load_json_object(payload, label="saved review")
     validate_task_outcome_review(state, task, review, result=result)
-    return _SavedReview(payload, root, task, review)
+    return _SavedReview(state, payload, root, task, review)
