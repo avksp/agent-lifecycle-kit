@@ -279,7 +279,7 @@ Python 3.11-3.15 is supported. Install the exact release from the official
 [PyPI project](https://pypi.org/project/agent-lifecycle-kit/) when that version is available:
 
 ```bash
-python -m pip install agent-lifecycle-kit==2.53.0
+python -m pip install agent-lifecycle-kit==2.54.0
 ```
 
 ## Task evidence identity
@@ -585,6 +585,10 @@ See [workflow completeness and recovery](workflow-completeness.md) for the full 
   then resume only after the matching receipt is present. Both operations bind
   run, plan and source lineage and use the normal revision/idempotency checks.
 - `agent-lifecycle workflow task-start`: open a bounded task attempt.
+  For a managed task, use `--source-worktree PATH` to select a separate linked
+  Git worktree of the same repository at the frozen revision. Relative paths
+  start at the workflow package root. The selection belongs to this attempt.
+  State, journal and review evidence stay in the controller checkout.
   Add `--strategy <receipt>` with the exact `--strategy-risk`, policy,
   descriptor, capability-manifest and project-profile inputs to adopt a fully
   bound execution strategy. The transition recomputes every digest and blocks
@@ -626,6 +630,12 @@ See [workflow completeness and recovery](workflow-completeness.md) for the full 
   opted-in plan requires final-audit quorum. An opted-in validation-ladder plan
   also requires `--release-full-receipt <release-full.json>` with exact current
   plan, lock, source, tree and catalog lineage.
+  For both `final-audit-outcome` and `finalize`, pass the full top-level
+  `sourceRevision` from `agent-lifecycle workflow status --state <state>`
+  as `--source-revision`. It identifies the plan base. An audit component's
+  `commitOid` identifies the commit checked and may be a later `HEAD`.
+  Keep both values in the review evidence. For example, if the plan was
+  frozen at A and the reviewed change is at B, pass A to both commands.
 - `workflow run`, `workflow task-result`, `workflow task-accept`,
   `workflow task-review-apply`, `workflow final-audit-outcome` and
   `workflow finalize` are the only workflow commands with managed progress
@@ -947,7 +957,14 @@ compact non-authoritative summaries; existing commands keep their default output
 `workflow init --manifest` projects the actual local destinations without
 writing. Run it from the selected repository root. The manifest selects the
 packet directory; a different `--packet-output-dir` is refused before writes.
-For nested state files the package root is derived unless supplied explicitly.
+Resolve a relative `--package-root` from the directory containing the `--state`
+file. With `--manifest`, omitting it derives the relative path from that
+directory to the selected repository root. For the example below, an explicit
+`--package-root ../..` gives the same projection. If the root resolves to a
+different checkout, `execution-target-selector-mismatch` reports the state
+directory, the resolved package root and the expected repository root before
+any writes. Relative paths in those details are relative to the expected
+repository root. Without `--manifest`, `--package-root` defaults to `.`.
 
 ```bash
 agent-lifecycle workflow init --manifest tasks/example/plan.manifest.json \
@@ -996,6 +1013,12 @@ marks missing counters. `model-usage-token-overrun` flags a token overrun.
 Neither warning by itself prevents acceptance or authorizes more spending.
 Use `workflow status --state <state> --full` to inspect the current attempt’s
 `modelUsageReceipt.validation` and `modelUsageReceipt.riskValidation`.
+
+**Budget changes in 2.54.** There is no single command to change only the
+limits or timeouts of an existing plan in `PLAN_REVIEW`, `RUNNING` or
+`VERIFYING` while keeping the same `planDigest` and S2 review. A new
+preflight estimate does not change the active limits. If the workflow enters
+`WAITING_FOR_BUDGET_DECISION`, use the actions offered for that pause.
 
 `workflow status --state <state> --full --digest-prefix-length 12` returns a
 separate display view: `data` contains the complete original status, while
@@ -1152,6 +1175,19 @@ independent provenance.
 
 ## Preview review preflight
 
+For draft or reopened plans, `plan verify` checks direct Bash entries in
+`validation.commands`. Preparation, review preflight and lock creation with
+a preflight receipt also check these entries. Use `bash -c 'literal'` or
+`bash [--] scripts/check.sh` (also `/bin/bash`). Supply one literal argument.
+Double quotes cannot contain substitutions or backslashes. Wrappers and other
+commands are outside this check. On POSIX the CLI feeds at most 128 KiB across
+16 entries to the system `/bin/bash -n` for syntax checking only. The entries
+share a 0.9 second deadline. A missing interpreter or unsupported platform
+blocks these entries. Use ordinary repository-relative scripts outside hidden
+directories. Include each script in `requiredInputs` with the same path,
+byte count and SHA-256 as the preparation receipt's `inputs`. Prepare again
+after changing the script. This check does not attest to runtime behavior.
+
 Use `plan review-preflight --manifest <prepared-manifest> --preparation
 <preparation-receipt> --packet <packet> --request <request> --out <receipt>`
 before sending the prepared packet for independent review. Choose a fresh
@@ -1165,6 +1201,12 @@ with `argv`, `cwd` and `shell: false`. Use relative repository paths. Keep
 credentials outside the argv and packet. The result records the command
 digest and input identities without launching the command.
 
+Use optional `requiredInputs` to bind files needed by the review. Each entry
+contains the repository-relative `path`, raw `sha256` and `bytes`. Declare
+up to 128 distinct files totalling at most 256 KiB. Preflight and lock creation
+check each declared input against the same request. If an input changes,
+prepare a fresh request and receipt for independent review.
+
 An `agent-plan-review-budget-snapshot.v1` supplies
 `previousObservedAt`, `previousGrossTokens`, `observedAt`, `grossTokens`,
 `validUntil`, `ceilingTokens`, `reserves` and `startedAbsentFromGross`.
@@ -1175,7 +1217,13 @@ input. Supply a `coldCacheBound` with `qualification: "DECLARED_LOCAL"`,
 
 Only `READY` writes the receipt. Read the status even when the exit code
 is zero. `INSUFFICIENT` means the lower bound exceeds the ceiling.
-`DEFERRED` means a current sufficient upper bound is unavailable.
+If the provider omits a count, use JSON `null` for `previousGrossTokens`,
+`grossTokens` or `unreportedTokens`. Keep the last known gross reading and
+all reservations. With a valid snapshot and matching cold-cache estimate,
+`READY` with `BUDGET_USAGE_UNAVAILABLE` allows local review when the known
+floor plus the estimate fits. The total upper bound remains `null`.
+`DEFERRED` still applies to invalid snapshots, missing or mismatched
+estimates and projections above the ceiling.
 The snapshot is local declared evidence. It grants no execution authority.
 
 After independent review use `plan lock-create --review-preflight <receipt>`

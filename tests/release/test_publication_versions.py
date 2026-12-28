@@ -20,6 +20,7 @@ from publication_contract import (  # noqa: E402
 
 TARGET_VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
 TARGET_REF = f"v{TARGET_VERSION}"
+RELEASE_IMPACT_PATH = "src/agent_lifecycle/data/plugin-updates/release-impact.v1.json"
 
 
 class PublicationVersionTests(unittest.TestCase):
@@ -36,7 +37,7 @@ class PublicationVersionTests(unittest.TestCase):
     def test_plugin_update_descriptor_matches_release_and_is_packaged(self) -> None:
         from agent_lifecycle.contracts.plugin_update_validation import validate_release_impact
 
-        descriptor = json.loads((ROOT / "src/agent_lifecycle/data/plugin-updates/release-impact.v1.json").read_bytes())
+        descriptor = json.loads((ROOT / RELEASE_IMPACT_PATH).read_bytes())
         validate_release_impact(descriptor)
         self.assertEqual(descriptor["version"], TARGET_VERSION)
         self.assertIsNone(descriptor["sourceCommit"])
@@ -482,6 +483,20 @@ class PublicationVersionTests(unittest.TestCase):
             self.assertEqual(result["status"], "FAIL")
             self.assertIn("codex-root-plugin", {item["entryId"] for item in result["blockers"]})
 
+    def test_stale_release_impact_version_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_publication_fixture(root, version=TARGET_VERSION, ref=TARGET_REF)
+            _write_json(root / RELEASE_IMPACT_PATH, {"version": "1.29.1"})
+
+            result = validate_publication_tree(root=root, target_version=TARGET_VERSION, target_ref=TARGET_REF)
+
+            self.assertEqual(result["status"], "FAIL")
+            self.assertEqual(
+                [(item["code"], item["entryId"]) for item in result["blockers"]],
+                [("publication-version-mismatch", "plugin-release-impact-version")],
+            )
+
     def test_stale_marketplace_ref_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -638,6 +653,7 @@ def _write_publication_fixture(root: Path, *, version: str, ref: str) -> None:
         {"releaseId": version},
     )
     _write_json(root / "tests/cli/fixtures/external-consumer-cases.json", {"testedVersions": [version]})
+    _write_json(root / RELEASE_IMPACT_PATH, {"version": version})
     for path in (
         ".codex-plugin/plugin.json",
         ".claude-plugin/plugin.json",

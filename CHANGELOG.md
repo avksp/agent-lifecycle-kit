@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.54.0
+
+- In v7, missing usage counters and token overruns alone do not block
+  acceptance of completed work. They do not authorize additional spending.
+  ALK 2.54 cannot apply a budget-only amendment in place during plan review,
+  task execution or result verification.
+- Verify linked Git checkout identity when starting a task, recording its
+  result and validating accepted evidence for release.
+- Keep workflow and adapter refusals explicit under optimized Python.
+  Preserve budget waits on current and legacy workflow states.
+- Require the release matrix and quick checks on the exact candidate
+  before publishing artifacts.
+- Build only the selected CLI parser group and defer workflow imports
+  on read-only status and next-command paths.
+
 ## 2.53.0
 
 - Publish a machine-readable candidate stable inventory and mark Preview

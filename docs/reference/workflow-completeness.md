@@ -41,6 +41,11 @@ of complete accounting. A multi-file commit is not a database
 transaction with rollback: failures after preflight can leave immutable
 evidence. Preserve it for recovery; do not delete events or recycle IDs.
 
+A successful `workflow status` (including `--full`) or `workflow next` does not
+confirm that the journal and state agree. On `workflow-split-brain`, stop
+without retrying. Keep the state, journal and result unchanged. For reconciliation,
+record `stateRevision` and `eventRevision` from the error's `details`.
+
 ## Unfinished items
 
 `INCOMPLETE`, `BLOCKED`, `NOT_STARTED` and `DEFERRED` item outcomes belong to

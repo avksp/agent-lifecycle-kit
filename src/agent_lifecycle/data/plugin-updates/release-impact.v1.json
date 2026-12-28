@@ -1,25 +1,25 @@
 {
   "baseVersions": [
-    "2.52.0"
+    "2.53.0"
   ],
   "changes": [
     {
       "domain": "cli",
-      "identifier": "plan.review-preflight",
+      "identifier": "workflow.cancel",
       "impact": "UNKNOWN",
-      "reason": "Opt-in local checks for prepared reviewer packets. The command grants no reviewer or execution authority."
+      "reason": "The native cancellation command preserves prior evidence and verifies a detached operator signature when required by policy."
     },
     {
-      "domain": "cli",
-      "identifier": "plan.lock-create",
+      "domain": "path",
+      "identifier": "workflow.linked-source",
       "impact": "UNKNOWN",
-      "reason": "Optional exact preflight receipt and reviewed packet binding. The existing route remains available."
+      "reason": "Managed task start, result and release verification bind the accepted linked Git checkout."
     },
     {
-      "domain": "schema",
-      "identifier": "agent-plan-review-preflight-receipt.v1",
+      "domain": "evidence",
+      "identifier": "release.exact-matrix",
       "impact": "UNKNOWN",
-      "reason": "The new local receipt binds input identity and a declared budget decision."
+      "reason": "Publication requires successful release matrix and quick checks on the exact source."
     }
   ],
   "domains": {
@@ -33,15 +33,16 @@
       "coverage": "PARTIAL",
       "evidenceRefs": [],
       "identifiers": [
-        "plan.lock-create",
-        "plan.review-preflight"
+        "workflow.cancel"
       ],
       "semanticReview": "UNVERIFIED"
     },
     "evidence": {
       "coverage": "PARTIAL",
       "evidenceRefs": [],
-      "identifiers": [],
+      "identifiers": [
+        "release.exact-matrix"
+      ],
       "semanticReview": "UNVERIFIED"
     },
     "host": {
@@ -53,7 +54,9 @@
     "path": {
       "coverage": "PARTIAL",
       "evidenceRefs": [],
-      "identifiers": [],
+      "identifiers": [
+        "workflow.linked-source"
+      ],
       "semanticReview": "UNVERIFIED"
     },
     "profile": {
@@ -77,9 +80,7 @@
     "schema": {
       "coverage": "PARTIAL",
       "evidenceRefs": [],
-      "identifiers": [
-        "agent-plan-review-preflight-receipt.v1"
-      ],
+      "identifiers": [],
       "semanticReview": "UNVERIFIED"
     }
   },
@@ -91,5 +92,5 @@
   "origin": "https://github.com/avksp/agent-lifecycle-kit",
   "schemaVersion": "agent-plugin-release-impact.v1",
   "sourceCommit": null,
-  "version": "2.53.0"
+  "version": "2.54.0"
 }
