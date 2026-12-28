@@ -70,7 +70,7 @@ class AmendmentHistoryTests(unittest.TestCase):
             events = [event]
         else:
             events = [event, self.make_pause(pending, following, limit, task, before, event)]
-        with amendment.event_log_path(c.state_path, c.state).open("a") as stream:
+        with amendment.event_log_path(c.state_path, c.state).open("a", encoding="utf-8", newline="\n") as stream:
             for item in events:
                 c.state["operationLedger"][item["operationId"]] = {
                     k: item[k] for k in ("eventType", "stateRevision", "recordedAt")

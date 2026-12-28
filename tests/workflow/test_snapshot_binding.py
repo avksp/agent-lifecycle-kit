@@ -81,7 +81,9 @@ class SnapshotBindingTests(unittest.TestCase):
         target.write_bytes(original)
         ignore = root / ".gitignore"
         rules = ignore.read_bytes()
-        ignore.write_bytes(rules.replace(b"work/\n", b""))
+        ignore.write_bytes(
+            b"".join(line for line in rules.splitlines(keepends=True) if line.rstrip(b"\r\n") != b"work/")
+        )
         self.assertIn(name, visible())
         ignore.write_bytes(rules)
         subprocess.run(["git", "add", "-f", "--", name], cwd=root, check=True)
