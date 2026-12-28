@@ -1077,6 +1077,12 @@ agent-lifecycle workflow init --manifest tasks/example/plan.manifest.json \
 в `modelUsageReceipt.validation` и `modelUsageReceipt.riskValidation` через
 `workflow status --state <state> --full`.
 
+**Изменение бюджета в 2.54.** На этапах `PLAN_REVIEW`, `RUNNING` и
+`VERIFYING` нет единой команды, которая меняет только лимиты или сроки,
+сохраняя `planDigest` и результаты ревью S2. Повторный предварительный расчёт
+не меняет действующие лимиты. Если процесс перешёл в
+`WAITING_FOR_BUDGET_DECISION`, используйте доступные для этой паузы действия.
+
 `workflow status --state <state> --full --digest-prefix-length 12` возвращает
 отдельное представление: `data` содержит исходный полный status, а
 `displayIdentities` сопоставляет полные SHA-256 и отображаемые префиксы.

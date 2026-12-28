@@ -2,6 +2,10 @@
 
 ## 2.54.0
 
+- In v7, missing usage counters and token overruns alone do not block
+  acceptance of completed work. They do not authorize additional spending.
+  ALK 2.54 cannot apply a budget-only amendment in place during plan review,
+  task execution or result verification.
 - Verify linked Git checkout identity when starting a task, recording its
   result and validating accepted evidence for release.
 - Keep workflow and adapter refusals explicit under optimized Python.

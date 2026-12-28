@@ -1014,6 +1014,12 @@ Neither warning by itself prevents acceptance or authorizes more spending.
 Use `workflow status --state <state> --full` to inspect the current attempt’s
 `modelUsageReceipt.validation` and `modelUsageReceipt.riskValidation`.
 
+**Budget changes in 2.54.** There is no single command to change only the
+limits or timeouts of an existing plan in `PLAN_REVIEW`, `RUNNING` or
+`VERIFYING` while keeping the same `planDigest` and S2 review. A new
+preflight estimate does not change the active limits. If the workflow enters
+`WAITING_FOR_BUDGET_DECISION`, use the actions offered for that pause.
+
 `workflow status --state <state> --full --digest-prefix-length 12` returns a
 separate display view: `data` contains the complete original status, while
 `displayIdentities` pairs each full SHA-256 with its display prefix. Collisions
