@@ -353,7 +353,7 @@ class TechnicalReviewRecoveryTests(unittest.TestCase):
 
         task = {"id": "review", "attempt": 1, "usageTotals": {"reportedTokens": 10, "toolCalls": 2}}
         reset = {"id": "reset", "attempt": 0, "usageTotals": {"reportedTokens": 90, "toolCalls": 3}}
-        fresh = {"id": "fresh", "attempt": 0}
+        fresh = {"id": "fresh", "attempt": 0, "usageTotals": {"iterations": 0, "reportedTokens": 0, "toolCalls": 0}}
         for key, total in (("maxReportedTokensPerRun", 100), ("maxToolCallsPerRun", 5)):
             with self.subTest(key=key):
                 state = {"tasks": [task, reset, fresh], "budgets": {key: total + 1}}
@@ -362,6 +362,28 @@ class TechnicalReviewRecoveryTests(unittest.TestCase):
                 with self.assertRaises(LifecycleError) as refusal:
                     _require_review_capacity(state, task)
                 self.assertEqual(refusal.exception.code, "review-recovery-budget-exhausted")
+
+    def test_plan_adoption_preserves_unknown_usage_for_review_capacity(self) -> None:
+        from agent_lifecycle.contracts import LifecycleError
+        from agent_lifecycle.workflow.plan_adoption import _inherit_plan_incompatibilities
+        from agent_lifecycle.workflow.run_transitions import _require_review_capacity
+
+        task = {"id": "review", "attempt": 1, "usageTotals": {"reportedTokens": 10, "toolCalls": 2}}
+        for fields in ({}, {"usageTotals": None}, {"usageTotals": {}}, {"usageTotals": {"toolCalls": 1}}):
+            with self.subTest(fields=fields):
+                prior = {"id": "other", "attempt": 1, **fields}
+                reset = {"id": "other", "attempt": 0, "usageTotals": {"reportedTokens": 0, "toolCalls": 0}}
+                _inherit_plan_incompatibilities({"tasks": [prior]}, [reset])
+                budgets = {"maxReportedTokensPerRun": 100}
+                state = {"tasks": [task, reset], "budgets": budgets}
+                self.assertEqual(_require_review_capacity(state, task), ["other"])
+                budgets["maxToolCallsPerRun"] = 5
+                if (fields.get("usageTotals") or {}).get("toolCalls") is None:
+                    with self.assertRaises(LifecycleError) as refusal:
+                        _require_review_capacity(state, task)
+                    self.assertEqual(refusal.exception.code, "review-recovery-budget-unavailable")
+                else:
+                    self.assertEqual(_require_review_capacity(state, task), ["other"])
 
     def test_missing_tokens_do_not_hide_known_subtotal_or_invalid_counts(self) -> None:
         from agent_lifecycle.contracts import LifecycleError
