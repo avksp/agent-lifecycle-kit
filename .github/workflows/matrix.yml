@@ -410,7 +410,7 @@ jobs:
           "$CELL_VENV_PYTHON" tools/release/validate_ci_security.py --workflow-root .github/workflows
           --tests-root tests --evidence work/ci/main-ci-security.json
       - name: Validate skill parity
-        run: '"$CELL_VENV_PYTHON" tools/release/validate_skill_parity.py --root . --evidence work/ci/main-skill-parity.json'
+        run: '"$CELL_VENV_PYTHON" tools/release/validate_skills.py --root . --evidence work/ci/main-skill-parity.json'
       - name: Smoke-test built distributions
         run: >-
           "$CELL_VENV_PYTHON" tests/package/run_packaging_smoke.py --dist-dir work/ci/main-dist

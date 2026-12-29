@@ -195,5 +195,10 @@ jobs:
             --archive "$ARCHIVE" \
             --version "$VERSION" \
             --evidence /tmp/agent-plugin-validation.json
+          env -u GH_TOKEN python tools/release/validate_skills.py \
+            --root . \
+            --package /tmp/agent-lifecycle-kit-agent-plugin \
+            --archive "$ARCHIVE" \
+            --evidence /tmp/agent-plugin-skill-parity.json
           python tools/release/verify_release_checks.py --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY" --required "lint-and-types,unit-and-security-fast,wheel-build-smoke,macos-latest / smoke,CodeQL / Python" --source-sha "$VERIFIED_SHA" --require-matrix
           gh release upload "$RELEASE_TAG" "$ARCHIVE"

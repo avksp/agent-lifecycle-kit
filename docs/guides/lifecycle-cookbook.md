@@ -23,7 +23,7 @@ do not relaunch a model, repeat discovery or rerun an unchanged successful check
 
 Read this common route, this table, [Safety rules](#safety-rules), the selected
 recipe and its required links. Inspect durable state if the stage is unclear;
-change recipe when the stage changes. Keep the complete hash-bound role contract,
+change recipe when the stage changes. Keep the complete role contract,
 frozen plan, active packet and shared contracts. The orchestrator's
 [complete lifecycle contract](../../skills/agent-workflow-orchestrator/references/lifecycle-contract.md)
 remains required. The [local writing profile](controlled-technical-english.md)

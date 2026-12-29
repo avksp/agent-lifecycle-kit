@@ -25,7 +25,7 @@ compact/retry. `UNKNOWN` / null remains unknown, never measured zero.
 
 ## Read by stage
 
-Read the complete hash-bound role contract, latest user instruction and active
+Read the complete role contract, latest user instruction and active
 packet verbatim. Resolve paths from the installed skill root. The package supplies
 its static resources. For recipe roles read cookbook PREFACE, Canonical execution
 route, Choose a recipe, Safety rules, selected recipe and mandatory follow-ups.
@@ -59,6 +59,8 @@ guidance, not a selector, schema, gate or proof of host enforcement.
 
 ## Measure and review
 
+The source report records SHA-256 for each skill and role contract. Pass both
+`--package` and `--archive` to compare the built files with these sources.
 Parity guards check hashes, package bytes and bounded clauses, not arbitrary
 meaning, model behavior or general STE compliance. Count UTF-8 intervals and
 whitespace words (`len(text.split())`), including Markdown/code; these are not
@@ -79,7 +81,7 @@ From an ALK repository checkout, inspect the existing parity report:
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src \
-python3 tools/release/validate_skill_parity.py --root . \
+python3 tools/release/validate_skills.py --root . \
   --evidence work/skill-parity.json
 ```
 
