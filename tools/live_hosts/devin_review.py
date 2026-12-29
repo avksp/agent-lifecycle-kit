@@ -11,9 +11,10 @@ import re
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from tools.live_hosts.review_mesh_runner import Key, Observation, Route, review_job_request
+from tools.live_hosts.review_mesh_runner import DispatchPin, Key, Observation, Route, review_job_request
 
 from agent_lifecycle.adapter_sessions.external_jobs import load_external_job_attempt, load_external_job_response
+from agent_lifecycle.adapter_sessions.process_admission import JournalPreparationAdmission
 from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest, load_json_object, sha256_hex
 from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES
 from agent_lifecycle.contracts.process_execution_schemas import validate_process_execution_receipt
@@ -200,17 +201,20 @@ def recover_job(
     export: bytes,
     job_root: Path,
     request: bytes,
-    view_digest: str,
+    dispatch: DispatchPin,
+    preparation: JournalPreparationAdmission,
 ) -> Observation:
     """Read a single native attempt. The host retains the approved request and
-    original run_external_job viewDigest outside the job directory. Any failure
+    original dispatch pin outside the job directory. Any failure
     leaves the assignment occupied. Transport PASS grants no review verdict.
     """
     _require(receipt.key == key and receipt.attempt_id == f"{key.assignment}-attempt-1")
     _require(model.route.host == "devin")
     job = review_job_request(key, model.route, request)
+    _require(type(dispatch) is DispatchPin)
+    dispatch.require_history(key, job, preparation)
     view = load_external_job_attempt(job, job_root=job_root)
-    _require(view["status"] == "PASS" and view["viewDigest"] == view_digest)
+    _require(view["status"] == "PASS" and view["viewDigest"] == dispatch.view_digest)
     _require(canonical_bytes(view["request"]) == request)
     result = _object(view["result"])
     _require(result.get("verdict") == "PASS")

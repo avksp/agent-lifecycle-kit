@@ -66,6 +66,26 @@ class Key(NamedTuple):
     route: str
 
 
+class DispatchPin(NamedTuple):
+    """Trusted host record retained separately from the external job."""
+
+    key: Key
+    operation_digest: str
+    view_digest: str
+
+    def require_history(self, key: Key, job: dict[str, Any], preparation: JournalPreparationAdmission) -> None:
+        """Check original dispatch only. Current read access is enforced by the owner."""
+        if (
+            self.key != key
+            or type(preparation) is not JournalPreparationAdmission
+            or preparation.operation.binding_digest != self.operation_digest
+            or preparation.operation.input_digest != job.get("requestDigest")
+            or preparation.operation.retry_ordinal != 0
+        ):
+            raise LifecycleError("review-host-history-mismatch", "Original review operation required")
+        preparation.require_recorded_dispatch()
+
+
 class Observation(NamedTuple):
     response: bytes
     usage: bytes
@@ -172,7 +192,7 @@ def run_review_job(
     qualification: Callable[[], dict[str, Any]],
     preparation: JournalPreparationAdmission,
     isolated_runner: ProcessRunner,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], DispatchPin]:
     """Inside a claimed Start only. The trusted host owns command, sandbox,
     fresh qualification, and private capture. Never infer isolation from stdin.
     The journal pins the entire qualification and the approved job request.
@@ -218,7 +238,7 @@ def run_review_job(
         options.pop("env")
         return isolated_runner(command, **options)
 
-    return run_external_job(
+    view = run_external_job(
         job,
         args,
         cwd=root,
@@ -229,6 +249,7 @@ def run_review_job(
         review_preflight=preflight,
         process_runner=isolated,
     )
+    return view, DispatchPin(key, preparation.operation.binding_digest, view["viewDigest"])
 
 
 def run_assignment(

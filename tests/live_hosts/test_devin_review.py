@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -275,28 +276,19 @@ class CaptureTests(unittest.TestCase):
             return run_process(*args, **kwargs, strict_utf8=True, on_started=starts.append, on_input=lambda _: None)
 
         env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}
-        if verdict == "PASS" and not timeout:
-            args = self.approved(root, request, argv)
-            self.admission = args["preparation"]
-            with tempfile.TemporaryDirectory() as scratch:
+        args = self.approved(root, request, argv)
+        self.admission = args["preparation"]
+        with tempfile.TemporaryDirectory() as scratch:
 
-                def isolated(*pos, **kwargs):
-                    self.assertNotIn("cwd", kwargs)
-                    self.assertNotIn("env", kwargs)
-                    return launch(*pos, **kwargs, cwd=Path(scratch), env=env)
+            def isolated(*pos, **kwargs):
+                self.assertNotIn("cwd", kwargs)
+                self.assertNotIn("env", kwargs)
+                return launch(*pos, **kwargs, cwd=Path(scratch), env=env)
 
-                view = runner.run_review_job(**args, isolated_runner=isolated)
-        else:
-            view = run_external_job(
-                request,
-                argv,
-                job_root=root / "jobs",
-                cwd=root,
-                env=env,
-                verdict=verdict,
-                process_runner=launch,
-                stdin_text=self.wire.decode(),
-            )
+            # Exercise native negative transport outcomes under the same admission.
+            with patch.object(runner, "run_external_job", partial(run_external_job, verdict=verdict)):
+                view, self.dispatch = runner.run_review_job(**args, isolated_runner=isolated)
+        self.assertEqual(self.dispatch.view_digest, view["viewDigest"])
         self.assertEqual(len(starts), 1)
         self.assertEqual(starts[0]["commandIdentityHash"], command)
         native = view["processReceipt"]
@@ -324,7 +316,8 @@ class CaptureTests(unittest.TestCase):
                 export=canonical_bytes(self.document),
                 job_root=root / "jobs",
                 request=canonical_bytes(request),
-                view_digest=view["viewDigest"],
+                dispatch=self.dispatch,
+                preparation=self.admission,
             )
 
     def test_transport_failure_with_complete_output_is_not_a_review(self):
@@ -342,7 +335,8 @@ class CaptureTests(unittest.TestCase):
                 export=canonical_bytes(self.document),
                 job_root=root / "jobs",
                 request=canonical_bytes(request),
-                view_digest=view["viewDigest"],
+                dispatch=self.dispatch,
+                preparation=self.admission,
             )
 
     def test_capture_and_replay_through_runner(self):
@@ -367,8 +361,9 @@ class CaptureTests(unittest.TestCase):
                 key=case.key,
                 model=case.model,
                 packet=case.wire,
-                view_digest=fields.pop("view_digest"),
-                request=canonical_bytes(request),
+                dispatch=runner.DispatchPin(fields["key"], fields.pop("operation_digest"), fields.pop("view_digest")),
+                preparation=case.admission,
+                request=canonical_bytes(fields.pop("request")),
                 job_root=root / "jobs",
                 receipt=devin.Receipt(**fields),
                 export=capture.read_bytes(),
@@ -393,7 +388,9 @@ class CaptureTests(unittest.TestCase):
                     canonical_bytes(
                         dict(
                             pin._asdict(),
-                            view_digest=view["viewDigest"],
+                            view_digest=case.dispatch.view_digest,
+                            operation_digest=case.dispatch.operation_digest,
+                            request=request,
                             key=pin.key._asdict(),
                             model=dict(pin.model._asdict(), route=pin.model.route._asdict()),
                         )
@@ -427,6 +424,17 @@ class CaptureTests(unittest.TestCase):
             execute(Owner())
         self.assertTrue(capture.exists())
         self.assertFalse(published.exists())
+        # A reopened journal can prove past work without authorizing another launch.
+        original = self.admission
+        self.assertEqual(original.journal.note_unavailable("run", "op", PROOF), "RECORDED")
+        original.journal.close()
+        source = Mock(side_effect=AssertionError("unexpected requalification"))
+        self.admission = replace(
+            self.admission,
+            journal=self.enterContext(Journal(root / "usage.db", PROOF)),
+            qualify=source,
+            clock=lambda: 1001,
+        )
         self.admission.require_recorded_dispatch()
         before = self.admission.journal.snapshot("run")
         self.assertEqual(before.active_reservations, 100)
@@ -445,7 +453,29 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(usage["outputTokens"], 50)
         self.assertNotIn(b"synthetic-1", published.read_bytes())
 
-        for change in (dict(view_digest="0" * 64), dict(request=canonical_bytes(self.job_request(timeout=True)))):
+        source.assert_not_called()
+        other = self.enterContext(Journal(root / "other.db", PROOF))
+        open_scope(other)
+        op = self.admission.operation
+        foreign = replace(original, journal=other, operation=replace(op, operation_id="other"))
+        foreign.invoke(lambda: None, input_digest=op.input_digest)
+        foreign.require_recorded_dispatch()
+        with patch.object(devin, "load_external_job_attempt", side_effect=AssertionError("read before history check")):
+            for admission in (
+                None,
+                foreign,
+                replace(self.admission, journal=other),
+                replace(self.admission, operation=replace(op, operation_id="other")),
+                replace(self.admission, max_prefix_rows=1),
+            ):
+                with self.assertRaises(LifecycleError):
+                    reload_capture(preparation=admission)
+        for change in (
+            dict(dispatch=self.dispatch._replace(view_digest="0" * 64)),
+            dict(dispatch=self.dispatch._replace(operation_digest="0" * 64)),
+            dict(dispatch=self.dispatch._replace(key=self.key._replace(route="0" * 64))),
+            dict(request=canonical_bytes(self.job_request(timeout=True))),
+        ):
             with self.assertRaises(LifecycleError):
                 reload_capture(**change)
         for name in ("response.stdout", "process-receipt.json", "result.json"):
