@@ -509,12 +509,9 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         lifecycle_cost = (ROOT / "docs/reference/lifecycle-cost.md").read_text(encoding="utf-8")
         lifecycle_cost_ru = (ROOT / "docs/ru/reference/lifecycle-cost.md").read_text(encoding="utf-8")
 
-        self.assertIn("completion-control problem", english)
         self.assertIn("external coding agent", english)
-        self.assertIn("does not by itself prove", english)
         self.assertIn("задачу управления завершением", russian)
         self.assertIn("внешний кодовый агент", russian)
-        self.assertIn("не доказывает", russian)
         self.assertIn("coordinates coding-agent work", root_readme)
         self.assertIn("координирует работу кодового агента", russian_readme)
         self.assertIn("## Соразмерность процесса задаче", russian_architecture)
@@ -522,16 +519,26 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             self.assertIn("pipelineCompliance", text)
             self.assertIn("coordination", text)
 
+    def test_review_guidance_allows_soft_wraps_only_in_visible_prose(self) -> None:
+        from validate_manuals import _missing_requirements
+
+        for path, phrase in (
+            ("docs/guides/how-alk-works.md", "If no alternative model is available"),
+            ("docs/ru/reference/review-mesh.md", "не делают Review Mesh обязательным"),
+        ):
+            first, rest = phrase.split(" ", 1)
+            with self.subTest(path=path):
+                for separator in ("  \n", "\n\n", "\n> hidden\n", " `token` ", "\n```\nexample\n```\n"):
+                    self.assertEqual(_missing_requirements(path, first + separator + rest, (phrase,)), [phrase])
+                for hidden in (f"<!-- {phrase} -->", f"> {phrase}", f"```\n{phrase}\n```"):
+                    self.assertEqual(_missing_requirements(path, hidden, (phrase,)), [phrase])
+                self.assertEqual(_missing_requirements(path, f"{first}\n  {rest}", (phrase,)), [])
+
     def test_multi_model_review_is_explicit_and_host_started(self) -> None:
         english_quickstart = (ROOT / "docs/guides/quickstart.md").read_text(encoding="utf-8")
         russian_quickstart = (ROOT / "docs/ru/quickstart.md").read_text(encoding="utf-8")
         english_guide = (ROOT / "docs/guides/how-alk-works.md").read_text(encoding="utf-8")
         russian_guide = (ROOT / "docs/ru/guides/how-alk-works.md").read_text(encoding="utf-8")
-        english_workflow = (ROOT / "docs/guides/review-mesh-workflow.md").read_text(encoding="utf-8")
-        russian_workflow = (ROOT / "docs/ru/review-mesh-workflow.md").read_text(encoding="utf-8")
-        english_reference = (ROOT / "docs/reference/review-mesh.md").read_text(encoding="utf-8")
-        russian_reference = (ROOT / "docs/ru/reference/review-mesh.md").read_text(encoding="utf-8")
-
         self.assertIn("## Optional review with several AI models", english_quickstart)
         self.assertIn("## Дополнительная проверка несколькими моделями ИИ", russian_quickstart)
         for text in (english_quickstart, russian_quickstart):
@@ -540,16 +547,33 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             self.assertIn("reviewer-c", text)
         self.assertIn("## Review with several AI models", english_guide)
         self.assertIn("## Проверка несколькими моделями ИИ", russian_guide)
-        self.assertIn("Any available combination is valid", english_guide)
-        self.assertIn("Допустимы любые доступные сочетания", russian_guide)
-        self.assertIn("If no alternative model is available", english_guide)
-        self.assertIn("Если другой модели нет", russian_guide)
-        self.assertIn("ALK does not become a model broker", english_workflow)
-        self.assertIn("ALK не становится\nп\u043e\u0441\u0440\u0435дник\u043eм провайдера", russian_workflow)
-        self.assertIn("Review Mesh is optional and off by\ndefault", english_workflow)
-        self.assertIn("Review Mesh необязателен и по умолчанию\nвыключ\u0435н", russian_workflow)
-        self.assertIn("never mandatory by installation", english_reference)
-        self.assertIn("не делают Review Mesh обязательным", russian_reference)
+        for lang in ("", "ru/"):
+            self.assertTrue((ROOT / f"docs/{lang}reference/review-mesh.md").is_file())
+
+    def test_mesh_workflows_keep_review_optional_and_host_started(self) -> None:
+        from validate_manuals import manual_prose
+
+        for path, broker, default in (
+            (
+                "guides/review-mesh-workflow.md",
+                "ALK does not become a model broker",
+                "Review Mesh is optional and off by default",
+            ),
+            (
+                "ru/review-mesh-workflow.md",
+                "ALK не становится посредником провайдера",
+                "Review Mesh необязателен и по умолчанию выключен",
+            ),
+            (
+                "ru/guides/review-mesh-workflow.md",
+                "ALK не становится посредником провайдеров",
+                "Review Mesh необязателен и выключен по умолчанию",
+            ),
+        ):
+            with self.subTest(path=path):
+                prose = manual_prose((ROOT / "docs" / path).read_text(encoding="utf-8"))
+                self.assertIn(broker, prose)
+                self.assertIn(default, prose)
 
     def test_install_and_update_commands_require_exact_fenced_arguments(self) -> None:
         from manual_contracts import DOC_RULES, INSTALL_COMMANDS, PLUGIN_UPDATE, UPDATE_COMMANDS

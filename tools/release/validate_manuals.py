@@ -316,6 +316,19 @@ def _shows_option(relative: str, item: str, commands: list[list[str]]) -> bool:
     return False
 
 
+def manual_prose(text: str) -> str:
+    """Join soft wraps while keeping headings and non-prose blocks separate."""
+    parts = []
+    for raw, (line, _) in zip(text.splitlines(), manual_lines(text), strict=True):
+        if line.startswith(("#", "|")):
+            parts.append(f"\n{line}\n")
+        elif not line or raw.endswith("  "):
+            parts.append(line + "\n")
+        else:
+            parts.append(line)
+    return " ".join(parts)
+
+
 def manual_links(text: str) -> set[str]:
     """Collect visible inline links and their exact destinations in maintained manuals."""
     links: set[str] = set()
@@ -341,6 +354,7 @@ def _missing_requirements(relative: str, text: str, required: tuple[str, ...]) -
                 commands[executable] = []
         return commands[executable]
 
+    prose: str | None = None
     links: set[str] | None = None
     scripts: set[str] | None = None
     missing = []
@@ -383,6 +397,11 @@ def _missing_requirements(relative: str, text: str, required: tuple[str, ...]) -
             if scripts is None:
                 scripts = _release_scripts(text)
             if f"tools/release/{item}" not in scripts:
+                missing.append(item)
+        elif relative.endswith(("/guides/how-alk-works.md", "/reference/review-mesh.md")):
+            if prose is None:
+                prose = manual_prose(text)
+            if item not in prose:
                 missing.append(item)
         elif item not in text:
             missing.append(item)
