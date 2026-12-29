@@ -1,4 +1,4 @@
-"""Offline one-call Devin export fixtures. No provider or workspace access."""
+"""Offline one-call Devin and OpenCode export fixtures. No provider or workspace access."""
 
 import json
 import os
@@ -11,7 +11,7 @@ from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from tools.live_hosts import devin_review as devin
+from tools.live_hosts import review_mesh_capture as capture_host
 from tools.live_hosts import review_mesh_runner as runner
 from tools.live_hosts.review_mesh_hosts import ReviewCommand
 from tools.live_hosts.review_mesh_owner import Capture, FileOwner
@@ -30,10 +30,10 @@ from tests.review_mesh.test_result_import import _raw_output
 
 
 class CaptureTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, host="devin"):
         self.sources = {"source.txt": sha256_hex(b"synthetic")}
-        self.route = runner.Route("devin", "fixture-model", "high", True)
-        self.model = devin.Model(self.route, "Fixture High", "fixture-high")
+        self.route = runner.Route(host, "fixture-model", "high", True)
+        self.model = capture_host.Model(self.route, "Fixture High", "fixture-high")
         self.profile = build_review_mesh_profile(independence_required=False, live_calls_allowed=True)
         identity = self.route.identities()
         pkt = build_review_mesh_assignment_packet(
@@ -76,7 +76,7 @@ class CaptureTests(unittest.TestCase):
             status="PASS",
             operation_id=self.key.assignment,
             attempt_id="attempt-review",
-            adapter_id="devin",
+            adapter_id=self.route.host,
             command_identity_hash="1" * 64,
             process_identity_hash="2" * 64,
             group_identity_hash=canonical_digest(dict(mode="posix-session", processIdentityHash="2" * 64)),
@@ -98,7 +98,7 @@ class CaptureTests(unittest.TestCase):
         self.pin = self.receipt()
 
     def receipt(self):
-        return devin.Receipt(
+        return capture_host.Receipt(
             self.key,
             self.model,
             sha256_hex(b"synthetic-1"),
@@ -120,14 +120,14 @@ class CaptureTests(unittest.TestCase):
             export=canonical_bytes(self.document),
             stdout=self.stdout,
         )
-        return devin.observe(**{**args, **overrides})
+        return capture_host.observe(**{**args, **overrides})
 
     def job_request(self, *, timeout=False):
         return build_external_job_request(
             job_id=self.key.assignment,
             operation=self.key.assignment,
             attempt=1,
-            adapter_id="devin",
+            adapter_id=self.route.host,
             execution_kind="PROCESS",
             descriptor_digest="1" * 64,
             plan_digest="2" * 64,
@@ -247,6 +247,119 @@ class CaptureTests(unittest.TestCase):
                     self.assertEqual(launch.call_args.args, (expected,))
                     self.assertEqual(launch.call_args.kwargs["stdin_text"].encode(), self.wire)
 
+    def opencode_case(self):
+        self.setUp("opencode")
+        self.model = capture_host.Model(self.route, "Fixture High", "fixture/model#high")
+        model = dict(providerID="fixture", id="model", variant="high")
+        tokens = dict(input=70, output=40, reasoning=0, cache=dict(read=30, write=0))
+        agent = "alk-reviewer"
+        session = "synthetic-1"
+        self.document = dict(
+            info=dict(id=session, agent=agent, title="alk-review", outcome="succeeded", model=model, tokens=tokens),
+            messages=[
+                dict(type="user", id="u", text=self.wire.decode(), files=[]),
+                dict(
+                    type="assistant",
+                    id="msg_1",
+                    agent=agent,
+                    model=model,
+                    content=[dict(type="text", text=self.answer.decode())],
+                    finish="stop",
+                    rawFinish="stop",
+                    tokens=tokens,
+                ),
+                dict(type="idle", id="i", outcome="succeeded"),
+            ],
+        )
+        self.events = [
+            dict(
+                type=kind,
+                sessionID=session,
+                part=dict(type=kind.replace("_", "-"), id=f"prt_{i}", sessionID=session, messageID="msg_1"),
+            )
+            for i, kind in enumerate(("step_start", "text", "step_finish"))
+        ]
+        self.events[1]["part"]["text"] = self.answer.decode()
+        self.events[2]["part"].update(reason="stop", tokens=deepcopy(tokens))
+        self.repin_opencode()
+
+    def repin_opencode(self):
+        self.stdout = b"".join(canonical_bytes(e) + b"\n" for e in self.events)
+        self.pin = self.receipt()
+
+    def test_opencode_replay(self):
+        self.opencode_case()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        request = self.job_request()
+        pin, _ = self.run_stub(root, request)
+        raw = capture_host._pack(pin, self.dispatch, canonical_bytes(request), canonical_bytes(self.document))
+        self.admission.journal.close()
+        self.admission = replace(
+            self.admission,
+            journal=self.enterContext(Journal(root / "usage.db", PROOF)),
+            qualify=Mock(side_effect=AssertionError("requalification")),
+        )
+        with (
+            patch.object(runner, "run_external_job", side_effect=AssertionError("second call")),
+            patch.object(ReviewCommand, "arguments", return_value=self.stub_args),
+        ):
+            args = dict(
+                key=self.key,
+                model=self.model,
+                packet=self.wire,
+                job_root=root / "jobs",
+                request=canonical_bytes(request),
+                preparation=self.admission,
+            )
+            command = ReviewCommand(root / "opencode", "2.7.0", self.model.uid)
+            for invalid in (None, command._replace(selector="fixture/other#high")):
+                with self.assertRaises(LifecycleError):
+                    capture_host.restore_capture(raw, command=invalid, **args)
+            result = capture_host.restore_capture(raw, command=command, **args)
+        with self.assertRaises(LifecycleError):
+            capture_host.restore_capture(raw, command=command, **args)
+        self.assertEqual(result.response, self.answer)
+        self.assertEqual(result.observed_route, self.route.digest())
+        usage = json.loads(result.usage)
+        self.assertEqual((usage["inputTokens"], usage["cachedInputTokens"], usage["outputTokens"]), (100, 30, 40))
+
+    def test_opencode_inconsistent_capture(self):
+        self.opencode_case()
+        user, answer, end = self.document["messages"]
+        for record, field, value in (
+            (user, "text", user["text"] + " "),
+            (user, "files", ["extra"]),
+            (answer, "agent", "other"),
+            (answer, "error", "failed"),
+            (answer, "id", user["id"]),
+            (answer, "content", answer["content"] + [dict(type="tool")]),
+            (answer["model"], "variant", "low"),
+            (answer["model"], "providerID", "other"),
+            (end, "outcome", "cancelled"),
+            (self.events[0], "sessionID", "other"),
+            (self.events[2]["part"], "messageID", "other"),
+            (self.events[2]["part"], "reason", "length"),
+            (self.events[1]["part"], "text", "other"),
+            (self.events[1]["part"], "type", "tool"),
+        ):
+            with self.subTest(field=field), patch.dict(record, {field: value}):
+                self.repin_opencode()
+                with self.assertRaises(LifecycleError):
+                    self.observe()
+        self.events.append(self.events[-1])
+        self.repin_opencode()
+        with self.assertRaises(LifecycleError):
+            self.observe()
+
+    def test_opencode_unknown_counts_keep_answer(self):
+        self.opencode_case()
+        self.events[-1]["part"]["tokens"]["input"] = False
+        self.document["info"].pop("tokens")
+        self.repin_opencode()
+        result = self.observe()
+        self.assertEqual(result.response, self.answer)
+        self.assertIsNone(json.loads(result.usage)["inputTokens"])
+
     def test_opencode_command_rejects_wrong_mode_and_missing_agent(self):
         route = runner.Route("opencode", "fixture", "high", True)
         path = Path(sys.executable).parent / "opencode"
@@ -361,6 +474,7 @@ class CaptureTests(unittest.TestCase):
             f"sys.stdout.buffer.write({self.stdout!r}); sys.stdout.buffer.flush()"
         )
         argv = [sys.executable, "-I", "-S", "-c", script + ("; time.sleep(30)" if timeout else "")]
+        self.stub_args = argv
         command = command_identity_hash(argv)
         starts = []
 
@@ -370,9 +484,16 @@ class CaptureTests(unittest.TestCase):
         env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}
         # Keep the real journal, transport and native process receipt. Only
         # replace the CLI template with an offline, cross-platform Python stub.
-        command_spec = ReviewCommand(root / "devin", "3000.18.13", self.model.uid)
+        oc = self.route.host == "opencode"
+        command_spec = ReviewCommand(root / self.route.host, "2.7.0" if oc else "3000.18.13", self.model.uid)
         with patch.object(ReviewCommand, "arguments", return_value=argv):
-            args = self.approved(root, request, command_spec)
+            args = self.approved(
+                root,
+                request,
+                command_spec,
+                observedVersion=command_spec.version,
+                effectiveAgent="alk-reviewer" if oc else None,
+            )
         self.admission = args["preparation"]
         with tempfile.TemporaryDirectory() as scratch:
 
@@ -423,9 +544,9 @@ class CaptureTests(unittest.TestCase):
         request = self.job_request(timeout=True)
         pin, view = self.run_stub(root, request, timeout=True)
         with self.assertRaises(LifecycleError):
-            devin._completed_process(canonical_bytes(view["processReceipt"]), pin)
+            capture_host._completed_process(canonical_bytes(view["processReceipt"]), pin)
         with self.assertRaises(LifecycleError):
-            devin.recover_job(
+            capture_host.recover_job(
                 key=self.key,
                 model=self.model,
                 packet=self.wire,
@@ -444,7 +565,7 @@ class CaptureTests(unittest.TestCase):
         self.assertTrue(view["result"]["blockingEligible"])
         self.assertEqual(view["processReceipt"]["status"], "PASS")
         with self.assertRaises(LifecycleError):
-            devin.recover_job(
+            capture_host.recover_job(
                 key=self.key,
                 model=self.model,
                 packet=self.wire,
@@ -464,7 +585,7 @@ class CaptureTests(unittest.TestCase):
         args = self.approved(root, self.job_request(), ReviewCommand(root / "devin", "3000.18.13", self.model.uid))
         launch = Mock(side_effect=AssertionError("unexpected launch"))
         with self.assertRaises(LifecycleError):
-            devin.capture_job(
+            capture_host.capture_job(
                 **args, model=self.model, scratch=scratch, session_hash=self.pin.session, isolated_runner=launch
             )
         launch.assert_not_called()
@@ -515,7 +636,7 @@ class CaptureTests(unittest.TestCase):
 
         def dispatch(wire):
             self.assertEqual(wire, self.wire)
-            return devin.capture_job(
+            return capture_host.capture_job(
                 **args,
                 model=self.model,
                 scratch=scratch,
@@ -524,7 +645,7 @@ class CaptureTests(unittest.TestCase):
             )
 
         def restore(raw):
-            return devin.restore_capture(
+            return capture_host.restore_capture(
                 raw,
                 key=self.key,
                 model=self.model,
@@ -595,7 +716,7 @@ class CaptureTests(unittest.TestCase):
                 preparation=case.admission,
                 job_root=root / "jobs",
             )
-            observation = devin.restore_capture(raw, **{**args, **overrides})
+            observation = capture_host.restore_capture(raw, **{**args, **overrides})
             restored.append(observation)
             return observation
 
@@ -604,7 +725,7 @@ class CaptureTests(unittest.TestCase):
             case.assertEqual(wire, case.wire)
             pin, view = case.run_stub(root, request)
             case.assertEqual(view["result"]["verdict"], "PASS")
-            return devin._pack(pin, case.dispatch, canonical_bytes(request), canonical_bytes(case.document))
+            return capture_host._pack(pin, case.dispatch, canonical_bytes(request), canonical_bytes(case.document))
 
         def new_owner():
             return FileOwner(private, case.key, case.wire, lambda: True, lambda: not calls, dispatch, reload_capture)
@@ -661,7 +782,9 @@ class CaptureTests(unittest.TestCase):
         foreign = replace(original, journal=other, operation=replace(op, operation_id="other"))
         foreign.invoke(lambda: None, input_digest=op.input_digest)
         foreign.require_recorded_dispatch()
-        with patch.object(devin, "load_external_job_attempt", side_effect=AssertionError("read before history check")):
+        with patch.object(
+            capture_host, "load_external_job_attempt", side_effect=AssertionError("read before history check")
+        ):
             for admission in (
                 None,
                 foreign,

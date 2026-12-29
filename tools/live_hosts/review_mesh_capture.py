@@ -1,4 +1,4 @@
-"""Capture and recover one tool-free Devin review under host admission.
+"""Capture Devin or recover one tool-free Devin or OpenCode review under host admission.
 
 The trusted host retains the original export and stdout privately before parsing.
 It must pin a fresh session and successful process to the acquired key outside
@@ -14,7 +14,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from tools.live_hosts.review_mesh_hosts import ReviewCommand
+from tools.live_hosts import opencode_review
+from tools.live_hosts.review_mesh_hosts import TEMPLATES, ReviewCommand
 from tools.live_hosts.review_mesh_owner import Capture
 from tools.live_hosts.review_mesh_runner import DispatchPin, Key, Observation, Route, review_job_request, run_review_job
 
@@ -58,12 +59,12 @@ class Receipt(NamedTuple):
 
 def _require(condition: bool) -> None:
     if not condition:
-        raise LifecycleError("review-devin-capture-invalid", "Expected one bound Devin review capture")
+        raise LifecycleError("review-host-capture-invalid", "Expected one bound review capture")
 
 
 def _object(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
-        raise LifecycleError("review-devin-capture-invalid", "Missing Devin capture object")
+        raise LifecycleError("review-host-capture-invalid", "Missing host capture object")
     return value
 
 
@@ -73,13 +74,13 @@ def _completed_process(raw: bytes, pin: Receipt) -> None:
     try:
         validation = validate_process_execution_receipt(receipt)
     except (AttributeError, TypeError, ValueError):
-        raise LifecycleError("review-devin-capture-invalid", "Invalid process metadata") from None
+        raise LifecycleError("review-host-capture-invalid", "Invalid process metadata") from None
     _require(validation["status"] == "PASS" and receipt["receiptDigest"] == pin.process_receipt)
     _require(type(pin.attempt_id) is str and bool(pin.attempt_id.strip()))
     for digest in (pin.command_hash, pin.process_hash):
         _require(type(digest) is str and re.fullmatch("[0-9a-f]{64}", digest) is not None)
     expected = dict(
-        adapterId="devin",
+        adapterId=pin.model.route.host,
         operationId=pin.key.assignment,
         attemptId=pin.attempt_id,
         commandIdentityHash=pin.command_hash,
@@ -124,7 +125,7 @@ def _terminal(doc: dict, packet: bytes, model: Model) -> dict:
     _require(agent.get("model_name") == model.label)
     steps = doc.get("steps")
     if not isinstance(steps, list) or len(steps) < 2:
-        raise LifecycleError("review-devin-capture-invalid", "Incomplete review steps")
+        raise LifecycleError("review-host-capture-invalid", "Incomplete review steps")
     user = False
     for index, value in enumerate(steps, 1):
         step = _object(value)
@@ -187,8 +188,23 @@ def observe(
     )
     _require(sha256_hex(export) == receipt.export and sha256_hex(stdout) == receipt.stdout)
     _require(receipt.model == model and model.route.digest() == key.route)
+    _require(model.route.host in TEMPLATES and model.route.live is True)
     _completed_process(process, receipt)
     _packet(key, packet)
+    if model.route.host == "opencode":
+        response, counts = opencode_review.decode(
+            export, stdout, packet, receipt.session, model.uid, model.route.effort
+        )
+        usage = canonical_bytes(
+            dict(
+                counts,
+                processReceiptDigest=receipt.process_receipt,
+                sessionDigest=receipt.session,
+                exportDigest=receipt.export,
+                stdoutDigest=receipt.stdout,
+            )
+        )
+        return Observation(response, usage, model.route.digest())
     doc = load_json_object(export, label="private Devin export")
     session = safe_session_identifier(doc.get("session_id"))
     _require(session is not None and sha256_hex(session.encode()) == receipt.session)
@@ -201,7 +217,7 @@ def observe(
     try:
         _require(message == stdout[:-1].decode("utf-8"))
     except UnicodeDecodeError:
-        raise LifecycleError("review-devin-capture-invalid", "Invalid review encoding") from None
+        raise LifecycleError("review-host-capture-invalid", "Invalid review encoding") from None
     return Observation(stdout[:-1], _usage(doc, last, receipt), model.route.digest())
 
 
@@ -216,13 +232,19 @@ def recover_job(
     request: bytes,
     dispatch: DispatchPin,
     preparation: JournalPreparationAdmission,
+    command: ReviewCommand | None = None,
 ) -> Observation:
     """Read a single native attempt. The host retains the approved request and
     original dispatch pin outside the job directory. Any failure
     leaves the assignment occupied. Transport PASS grants no review verdict.
     """
     _require(receipt.key == key and receipt.attempt_id == f"{key.assignment}-attempt-1")
-    _require(model.route.host == "devin")
+    _require(model.route.host in TEMPLATES)
+    if model.route.host == "opencode":
+        # Owner-supplied original command, independent of the session export.
+        if type(command) is not ReviewCommand or command.selector != model.uid:
+            raise LifecycleError("review-host-capture-invalid", "Missing OpenCode command pin")
+        _require(command_identity_hash(command.arguments(model.route)) == receipt.command_hash)
     job = review_job_request(key, model.route, request)
     _require(type(dispatch) is DispatchPin)
     dispatch.require_history(key, job, preparation)
@@ -256,7 +278,7 @@ def _empty_scratch(scratch: Path) -> Iterator[None]:
             from agent_lifecycle.contracts.windows_security import private_handle_fingerprint
 
             if directory.handle is None:
-                raise LifecycleError("review-devin-capture-invalid", "Private workspace unavailable")
+                raise LifecycleError("review-host-capture-invalid", "Private workspace unavailable")
             private_handle_fingerprint(directory.handle)
         with os.scandir(directory.fd if directory.fd is not None else scratch) as entries:
             _require(next(entries, None) is None)
@@ -384,6 +406,7 @@ def restore_capture(
     job_root: Path,
     request: bytes,
     preparation: JournalPreparationAdmission,
+    command: ReviewCommand | None = None,
 ) -> Observation:
     """FileOwner restore callback. No scratch, executable or live grant required."""
     fields = load_json_object(raw.pins, label="private host binding")
@@ -397,7 +420,7 @@ def restore_capture(
         dispatch = DispatchPin(key, fields.pop("operation_digest"), fields.pop("view_digest"))
         receipt = Receipt(key, model, **fields)
     except (KeyError, TypeError):
-        raise LifecycleError("review-devin-capture-invalid", "Incomplete private binding") from None
+        raise LifecycleError("review-host-capture-invalid", "Incomplete private binding") from None
     return recover_job(
         key=key,
         model=model,
@@ -408,4 +431,5 @@ def restore_capture(
         request=request,
         dispatch=dispatch,
         preparation=preparation,
+        command=command,
     )
