@@ -481,6 +481,8 @@ def _dispatch_mesh_import_result(args: argparse.Namespace) -> dict[str, Any]:
         allow_local_evidence_refs=args.allow_local_evidence_ref,
         remedy_evidence=_remedy_cli_evidence(args.remedy_evidence),
     )
+    if args.check_only:
+        return {"projectionValid": True}
     if args.out:
         write_json_create(Path(args.out), payload)
     return payload
