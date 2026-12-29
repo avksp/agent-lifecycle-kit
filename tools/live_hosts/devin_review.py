@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from tools.live_hosts.review_mesh_runner import Key, Observation, Route
+from tools.live_hosts.review_mesh_runner import Key, Observation, Route, review_job_request
 
 from agent_lifecycle.adapter_sessions.external_jobs import load_external_job_attempt, load_external_job_response
 from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest, load_json_object, sha256_hex
@@ -207,15 +207,8 @@ def recover_job(
     leaves the assignment occupied. Transport PASS grants no review verdict.
     """
     _require(receipt.key == key and receipt.attempt_id == f"{key.assignment}-attempt-1")
-    _require(re.fullmatch("[0-9a-f]{64}", key.assignment) is not None)
-    job = load_json_object(request, label="approved review job")
-    _require(canonical_bytes(job) == request)
-    _require(job.get("operation") == job.get("jobId") == key.assignment)
-    _require(job.get("adapterId") == "devin" and job.get("executionKind") == "PROCESS")
-    limits = _object(job.get("limits"))
-    _require(job.get("attempt") == limits.get("maxAttempts") == 1)
-    limit = limits.get("maxOutputBytes")
-    _require(type(limit) is int and 0 < limit <= MAX_JSON_INPUT_BYTES)
+    _require(model.route.host == "devin")
+    job = review_job_request(key, model.route, request)
     view = load_external_job_attempt(job, job_root=job_root)
     _require(view["status"] == "PASS" and view["viewDigest"] == view_digest)
     _require(canonical_bytes(view["request"]) == request)

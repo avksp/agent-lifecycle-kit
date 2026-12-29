@@ -6,23 +6,29 @@ import sys
 import tempfile
 import unittest
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tools.live_hosts import devin_review as devin
 from tools.live_hosts import review_mesh_runner as runner
 
+from agent_lifecycle.accounting.journal import Journal
 from agent_lifecycle.adapter_sessions.external_jobs import external_job_attempt_path, run_external_job
 from agent_lifecycle.adapter_sessions.process import run_process
+from agent_lifecycle.adapter_sessions.process_admission import JournalPreparationAdmission
 from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest, sha256_hex
 from agent_lifecycle.contracts.external_job_schemas import build_external_job_request
 from agent_lifecycle.contracts.process_execution_schemas import build_process_execution_receipt, command_identity_hash
 from agent_lifecycle.review_mesh import build_review_mesh_assignment_packet, build_review_mesh_profile
+from tests.accounting.test_journal import PROOF, open_scope
+from tests.adapter_sessions.test_process_admission import preparation_operation, qualified_context
 from tests.review_mesh.test_result_import import _raw_output
 
 
 class CaptureTests(unittest.TestCase):
     def setUp(self):
+        self.sources = {"source.txt": sha256_hex(b"synthetic")}
         self.route = runner.Route("devin", "fixture-model", "high", True)
         self.model = devin.Model(self.route, "Fixture High", "fixture-high")
         self.profile = build_review_mesh_profile(independence_required=False, live_calls_allowed=True)
@@ -124,7 +130,7 @@ class CaptureTests(unittest.TestCase):
             plan_digest="2" * 64,
             plan_lock_digest="3" * 64,
             source_revision="synthetic",
-            source_snapshot_digest="4" * 64,
+            source_snapshot_digest=canonical_digest(self.sources),
             limits=dict(
                 maxWallSeconds=1 if timeout else 10,
                 maxAttempts=1,
@@ -136,6 +142,123 @@ class CaptureTests(unittest.TestCase):
                 cancelGraceSeconds=1,
             ),
         )
+
+    def approved(self, root, request, argv):
+        (root / "source.txt").write_bytes(b"synthetic")
+        journal = self.enterContext(Journal(root / "usage.db", PROOF))
+        open_scope(journal)
+        qualification = dict(
+            requestDigest=request["requestDigest"],
+            repositoryRootDigest=canonical_digest(str(root.resolve())),
+            inputTransport="STDIN",
+            qualified=True,
+            sourceSnapshotDigest=canonical_digest(self.sources),
+            packetDigest=sha256_hex(self.wire),
+            renderedInputDigest=sha256_hex(self.wire),
+            renderedInputBytes=len(self.wire),
+            inputComplete=True,
+            providerReady=True,
+            readOnlyEnforced=True,
+            restrictionBasis="ISOLATED_WORKSPACE",
+            allowedArgvDigest=canonical_digest(argv),
+            routeDigest=self.key.route,
+            packetOnlyEnforced=True,
+            profileDigest=canonical_digest(self.profile),
+        )
+        op = replace(
+            preparation_operation(),
+            input_digest=request["requestDigest"],
+            route_qualification=replace(PROOF, digest=canonical_digest(qualification)),
+        )
+
+        def qualify(prefix):
+            return dict(
+                qualified_context(prefix),
+                inputDigest=op.input_digest,
+                routeQualificationDigest=op.route_qualification.digest,
+            )
+
+        admission = JournalPreparationAdmission(journal, op, qualify, clock=lambda: getattr(self, "now", 100))
+        return dict(
+            key=self.key,
+            packet=self.wire,
+            profile=canonical_bytes(self.profile),
+            route=self.route,
+            request=canonical_bytes(request),
+            source_pins=self.sources,
+            argv=argv,
+            repository_root=root,
+            job_root=root / "jobs",
+            qualification=lambda: dict(qualification),
+            preparation=admission,
+        )
+
+    def test_no_dispatch_on_drift_or_revocation(self):
+        for mode in (
+            "wire",
+            "route",
+            "isolation",
+            "source",
+            "grant",
+            "profile",
+            "missing",
+            "binding",
+            "input",
+            "argv",
+            "key",
+        ):
+            with self.subTest(mode=mode):
+                self.check_refusal(mode)
+
+    def check_refusal(self, mode):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.now = 100
+        args = self.approved(root, self.job_request(), ["synthetic"])
+        admission = args["preparation"]
+        observe = args["qualification"]
+        calls = []
+
+        def refresh():
+            calls.append(1)
+            result = observe()
+            if len(calls) == 2:
+                if mode == "source":
+                    (root / "source.txt").write_bytes(b"changed")
+                elif mode == "grant":
+                    self.now = 1001
+                elif mode == "route":
+                    result["routeDigest"] = "0" * 64
+                elif mode == "isolation":
+                    result["packetOnlyEnforced"] = False
+            return result
+
+        args["qualification"] = refresh
+        if mode == "wire":
+            args["packet"] += b" "
+        if mode == "missing":
+            args["preparation"] = None
+        if mode == "profile":
+            args["profile"] = canonical_bytes(dict(self.profile, liveCallsAllowed=False))
+        if mode == "key":
+            args["key"] = self.key._replace(route="0" * 64)
+        if mode == "argv":
+            args["argv"].append("changed")
+        if mode == "input":
+            args["request"] = canonical_bytes(self.job_request(timeout=True))
+        if mode == "binding":
+            args["qualification"] = lambda: dict(observe(), restrictionBasis="HOST_RESTRICTIONS")
+        launch = Mock(side_effect=AssertionError("unexpected start"))
+        with self.assertRaises(LifecycleError):
+            runner.run_review_job(**args, isolated_runner=launch)
+        launch.assert_not_called()
+        late = mode in ("source", "grant", "route", "isolation")
+        self.assertEqual(admission.journal.snapshot("run").active_reservations, 100 if late else 0)
+        if late:
+            self.assertEqual(len(calls), 2)
+            with self.assertRaises(LifecycleError):
+                runner.run_review_job(**args, isolated_runner=launch)
+            launch.assert_not_called()
+            self.assertEqual(admission.journal.snapshot("run").active_reservations, 100)
 
     def run_stub(self, root, request, *, timeout=False, verdict="PASS"):
         # Offline synthetic transport only. No provider or live admission.
@@ -151,16 +274,29 @@ class CaptureTests(unittest.TestCase):
         def launch(*args, **kwargs):
             return run_process(*args, **kwargs, strict_utf8=True, on_started=starts.append, on_input=lambda _: None)
 
-        view = run_external_job(
-            request,
-            argv,
-            job_root=root / "jobs",
-            cwd=root,
-            env={k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ},
-            verdict=verdict,
-            process_runner=launch,
-            stdin_text=self.wire.decode(),
-        )
+        env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}
+        if verdict == "PASS" and not timeout:
+            args = self.approved(root, request, argv)
+            self.admission = args["preparation"]
+            with tempfile.TemporaryDirectory() as scratch:
+
+                def isolated(*pos, **kwargs):
+                    self.assertNotIn("cwd", kwargs)
+                    self.assertNotIn("env", kwargs)
+                    return launch(*pos, **kwargs, cwd=Path(scratch), env=env)
+
+                view = runner.run_review_job(**args, isolated_runner=isolated)
+        else:
+            view = run_external_job(
+                request,
+                argv,
+                job_root=root / "jobs",
+                cwd=root,
+                env=env,
+                verdict=verdict,
+                process_runner=launch,
+                stdin_text=self.wire.decode(),
+            )
         self.assertEqual(len(starts), 1)
         self.assertEqual(starts[0]["commandIdentityHash"], command)
         native = view["processReceipt"]
@@ -291,12 +427,16 @@ class CaptureTests(unittest.TestCase):
             execute(Owner())
         self.assertTrue(capture.exists())
         self.assertFalse(published.exists())
+        self.admission.require_recorded_dispatch()
+        before = self.admission.journal.snapshot("run")
+        self.assertEqual(before.active_reservations, 100)
         for _ in range(2):
             owner = Owner()
             result = execute(owner)
             self.assertEqual(result["status"], "FAIL")
             self.assertFalse(result["roundParticipation"]["eligible"])
         self.assertEqual(calls, [self.wire])
+        self.assertEqual(self.admission.journal.snapshot("run"), before)
         self.assertEqual(owner.observation.response, self.answer)
         usage = json.loads(owner.observation.usage)
         self.assertEqual(usage["processReceiptDigest"], json.loads(process.read_bytes())["receiptDigest"])

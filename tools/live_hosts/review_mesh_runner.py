@@ -8,12 +8,16 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, NamedTuple, Protocol
 
+from agent_lifecycle.adapter_sessions.external_jobs import ProcessRunner, run_external_job
+from agent_lifecycle.adapter_sessions.process_admission import JournalPreparationAdmission
 from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest
-from agent_lifecycle.contracts.canonical import load_json_object, prepare_json_object
+from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES, load_json_object, prepare_json_object
 from agent_lifecycle.review_mesh.assignments import reviewer_packet_from_assignment
 from agent_lifecycle.review_mesh.contracts import require_review_mesh_assignment_pass, validate_review_mesh_assignment
+from agent_lifecycle.review_mesh.preflight import reviewer_preflight
 from agent_lifecycle.review_mesh.results import import_review_mesh_result
 
 
@@ -102,10 +106,9 @@ class Owner(Protocol):
         ...
 
 
-def run_assignment(
-    owner: Owner, *, packet: bytes, profile: bytes, approved_digest: str, route: Route
-) -> dict[str, Any]:
-    """Import one response. Caller supplies independent approval, not a packet self-claim."""
+def _approved(
+    *, packet: bytes, profile: bytes, approved_digest: str, route: Route
+) -> tuple[Key, bytes, dict[str, Any], dict[str, Any]]:
     document = load_json_object(packet, label="reviewer packet")
     policy = load_json_object(profile, label="review profile")
     assignment = document.get("assignment")
@@ -129,6 +132,113 @@ def run_assignment(
     ):
         raise LifecycleError("review-host-route-invalid", "Approved route differs from assignment or policy")
     _require_portable(document, route)
+    return key, wire, policy, document
+
+
+def review_job_request(key: Key, route: Route, request: bytes) -> dict[str, Any]:
+    """Same native attempt namespace and bounds for dispatch and recovery."""
+    job = load_json_object(request, label="approved review job")
+    limits = job.get("limits")
+    limit = limits.get("maxOutputBytes") if isinstance(limits, dict) else None
+    if (
+        not isinstance(limits, dict)
+        or type(limit) is not int
+        or not 0 < limit <= MAX_JSON_INPUT_BYTES
+        or canonical_bytes(job) != request
+        or route.digest() != key.route
+        or not re.fullmatch("[0-9a-f]{64}", key.assignment)
+        or job.get("operation") != key.assignment
+        or job.get("jobId") != key.assignment
+        or job.get("adapterId") != route.host
+        or job.get("executionKind") != "PROCESS"
+        or job.get("attempt") != 1
+        or limits.get("maxAttempts") != 1
+    ):
+        raise LifecycleError("review-host-job-invalid", "Expected one bound review attempt")
+    return job
+
+
+def run_review_job(
+    *,
+    key: Key,
+    packet: bytes,
+    profile: bytes,
+    route: Route,
+    request: bytes,
+    source_pins: dict[str, str],
+    argv: list[str],
+    repository_root: Path,
+    job_root: Path,
+    qualification: Callable[[], dict[str, Any]],
+    preparation: JournalPreparationAdmission,
+    isolated_runner: ProcessRunner,
+) -> dict[str, Any]:
+    """Inside a claimed Start only. The trusted host owns command, sandbox,
+    fresh qualification, and private capture. Never infer isolation from stdin.
+    The journal pins the entire qualification and the approved job request.
+    """
+    actual, wire, policy, document = _approved(packet=packet, profile=profile, approved_digest=key.packet, route=route)
+    job = review_job_request(key, route, request)
+    if (
+        actual != key
+        or packet != wire
+        or type(preparation) is not JournalPreparationAdmission
+        or preparation.operation.input_digest != job.get("requestDigest")
+        or preparation.operation.retry_ordinal != 0
+        or not callable(isolated_runner)
+    ):
+        raise LifecycleError("review-host-job-invalid", "Missing a bound review dispatch")
+    args = list(argv)
+    pins = dict(source_pins)
+    root = repository_root.resolve()
+
+    def preflight() -> dict[str, Any]:
+        current = dict(qualification())
+        if (
+            current.get("routeDigest") != key.route
+            or current.get("packetOnlyEnforced") is not True
+            or current.get("profileDigest") != canonical_digest(policy)
+            or canonical_digest(current) != preparation.operation.route_qualification.digest
+        ):
+            raise LifecycleError("REVIEW_PREFLIGHT_UNAVAILABLE", "Review qualification changed")
+        return reviewer_preflight(
+            request=job,
+            repository_root=root,
+            source_pins=pins,
+            packet=document,
+            rendered_input=wire,
+            argv=args,
+            qualification=current,
+            preparation=preparation,
+        )
+
+    def isolated(command: list[str], **options: Any) -> dict[str, Any]:
+        # Never pass repository cwd or the external-job artifact directory to a reviewer.
+        options.pop("cwd")
+        options.pop("env")
+        return isolated_runner(command, **options)
+
+    return run_external_job(
+        job,
+        args,
+        cwd=root,
+        job_root=job_root,
+        env={},
+        stdin_text=wire.decode(),
+        preparation=preparation,
+        review_preflight=preflight,
+        process_runner=isolated,
+    )
+
+
+def run_assignment(
+    owner: Owner, *, packet: bytes, profile: bytes, approved_digest: str, route: Route
+) -> dict[str, Any]:
+    """Import one response. Caller supplies independent approval, not a packet self-claim."""
+    key, wire, policy, document = _approved(
+        packet=packet, profile=profile, approved_digest=approved_digest, route=route
+    )
+    assignment = document["assignment"]
     attempt = owner.acquire(key)
     if type(attempt) not in (Start, Saved) or attempt.key != key:
         raise LifecycleError("review-host-attempt-invalid", "Expected the bound host attempt")
