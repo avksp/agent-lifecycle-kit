@@ -10,6 +10,7 @@ from agent_lifecycle.contracts.project_profile_schemas import (
     EFFECTIVE_PROJECT_PROFILE_SCHEMA,
     PROJECT_PROFILE_STAGES,
 )
+from agent_lifecycle.contracts.tier_policy import require_s_tier_policy
 from agent_lifecycle.policy.risk_execution import RISK_TIERS, resolve_risk_tier
 from agent_lifecycle.policy.thread_bridge import merge_thread_bridge_policy
 from agent_lifecycle.project.profile import (
@@ -336,6 +337,7 @@ def _plan_authority(plan: dict[str, Any] | None, lock: dict[str, Any] | None) ->
             )
         plan_digest = canonical_digest(plan)
         lock_digest = None
+    require_s_tier_policy(plan, lock)
     tier = _first_string(
         plan.get("tierResolution", {}).get("tier") if isinstance(plan.get("tierResolution"), dict) else None,
         plan.get("tier"),

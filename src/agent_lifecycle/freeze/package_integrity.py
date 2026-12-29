@@ -23,6 +23,7 @@ from agent_lifecycle.contracts.reviewer_identity_schemas import (
     REVIEWER_REQUIRED_LOCK,
     require_reviewer_attestation_authority,
 )
+from agent_lifecycle.contracts.tier_policy import require_s_tier_policy
 from agent_lifecycle.review.provenance import reviewer_observed_at, verify_reviewer_decision
 from agent_lifecycle.review.validation import (
     review_policy,
@@ -53,6 +54,7 @@ def verify_plan_lock_envelope(manifest: dict[str, Any], lock: dict[str, Any]) ->
 
     if not isinstance(lock, dict):
         raise LifecycleError("invalid-plan-lock", "plan lock must be an object")
+    require_s_tier_policy(manifest, lock)
     schema = lock.get("schemaVersion")
     policy = require_reviewer_attestation_authority(manifest)
     required = policy is not None and policy["mode"] == "required"

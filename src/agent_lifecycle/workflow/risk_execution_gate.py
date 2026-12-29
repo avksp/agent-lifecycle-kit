@@ -7,6 +7,7 @@ from typing import Any
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_json_object
 from agent_lifecycle.contracts.paths import normalize_repo_path
+from agent_lifecycle.contracts.tier_policy import require_s_tier_policy
 from agent_lifecycle.policy.quality_floor import MODES as QUALITY_MODES
 from agent_lifecycle.policy.risk_execution import (
     RISK_EXECUTION_PROFILE_SCHEMA,
@@ -124,6 +125,7 @@ def _validate_profile_lineage(
         "status"
     ) != "PASS":
         raise LifecycleError("risk-profile-invalid", "risk execution profile must be a PASS v1 profile")
+    require_s_tier_policy(profile)
     expected_digest = canonical_digest({key: value for key, value in profile.items() if key != "profileDigest"})
     if profile.get("profileDigest") != expected_digest:
         raise LifecycleError("risk-profile-digest-mismatch", "risk execution profile digest mismatch")

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest
+from agent_lifecycle.contracts.tier_policy import TIER_REQUEST_SCHEMA, require_s_tier_policy
 
 RISK_FLAGS = {
     "architecture",
@@ -18,6 +19,9 @@ S1_EMBEDDED_REQUIREMENTS_BYTES = 32768
 
 
 def resolve_sdd_tier(request: dict[str, Any]) -> dict[str, Any]:
+    if request.get("schemaVersion", TIER_REQUEST_SCHEMA) != TIER_REQUEST_SCHEMA:
+        raise LifecycleError("invalid-tier-request", "Unsupported tier request schema")
+    require_s_tier_policy(request)
     task_count = _positive_int(request.get("taskCount"), "taskCount")
     owners = _owners(request.get("executableOwners"))
     hints = set(_strings(request.get("capabilityHints", []), "capabilityHints"))
