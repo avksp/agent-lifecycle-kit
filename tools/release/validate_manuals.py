@@ -301,6 +301,17 @@ def _shows_option(relative: str, item: str, commands: list[list[str]]) -> bool:
     return False
 
 
+def manual_links(text: str) -> set[str]:
+    """Collect visible inline links and their exact destinations in maintained manuals."""
+    links: set[str] = set()
+    prose = "\n".join(line for line, _ in manual_lines(text))
+    for paragraph in prose.split("\n\n"):
+        for match in re.finditer(r"(?<![!\\])\[([^\[\]\0\\]+)\]\(([^()\s\0]+)\)", paragraph):
+            if match[1].strip():
+                links.update((match[0].replace("\n", " "), match[2]))
+    return links
+
+
 def _missing_requirements(relative: str, text: str, required: tuple[str, ...]) -> list[str]:
     tokens: set[str] | None = None
     fields: set[tuple[str, str]] = set()
@@ -315,13 +326,22 @@ def _missing_requirements(relative: str, text: str, required: tuple[str, ...]) -
                 commands[executable] = []
         return commands[executable]
 
+    links: set[str] | None = None
     scripts: set[str] | None = None
     missing = []
     for item in required:
         name = item.strip("`")
         field = FIELD_VALUE.fullmatch(name)
         inline = item.startswith("`") and item.endswith("`") and item.count("`") == 2
-        if field or inline or relative in PUBLIC_CONTRACT_PATHS or SCHEMA_NAME.fullmatch(name):
+        if item.startswith(("https://", "[")) or (item.endswith(".md") and " " not in item):
+            if links is None:
+                links = manual_links(text)
+            if item not in links:
+                missing.append(item)
+        elif relative in ADAPTER_DOCS:
+            if item not in text:
+                missing.append(item)
+        elif field or inline or relative in PUBLIC_CONTRACT_PATHS or SCHEMA_NAME.fullmatch(name):
             if tokens is None:
                 tokens = public_contract_tokens(text)
                 fields = _documented_fields(tokens)
@@ -390,11 +410,7 @@ def _check_doc(
         return check
     text = path.read_text(encoding="utf-8")
     check["identity"] = file_identity(path)
-    missing = (
-        [phrase for phrase in required if phrase not in text]
-        if relative in ADAPTER_DOCS
-        else _missing_requirements(relative, text, required)
-    )
+    missing = _missing_requirements(relative, text, required)
     if path.name in {"qualified-host-launch.md", "planning-only-launch.md"}:
         for error in _launch_version_errors(root, text, planning=path.name == "planning-only-launch.md"):
             blockers.append({"code": "docs-launch-version", "message": f"{relative} {error}"})

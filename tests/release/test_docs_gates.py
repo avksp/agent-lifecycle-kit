@@ -227,6 +227,41 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             with self.subTest(path=relative):
                 _assert_links_resolve(ROOT / relative)
 
+    def test_manual_links_require_visible_exact_destinations(self) -> None:
+        from validate_manuals import _missing_requirements
+
+        for path, target in (
+            ("README.md", "docs/reference/public-contracts.md"),
+            ("docs/reference/cli.md", "https://pypi.org/project/agent-lifecycle-kit/"),
+            ("docs/adapters/codex.md", "usage-modes.md"),
+        ):
+            link = f"[Open\nmanual]({target})"
+            self.assertEqual(_missing_requirements(path, link, (target,)), [])
+            for invalid in (
+                target,
+                f"<!-- {link} -->",
+                f"`{link}`",
+                f"```\n{link}\n```",
+                f"!{link}",
+                rf"\{link}",
+                f"> {link}",
+                f"[Open]({target}extra)",
+                rf"[Open\]({target})",
+                f"[]({target})",
+                f"[Open\n\nmanual]({target})",
+                f"[Open\n> hidden\nmanual]({target})",
+            ):
+                with self.subTest(path=path, invalid=invalid):
+                    self.assertEqual(_missing_requirements(path, invalid, (target,)), [target])
+
+        path = "docs/adapters/usage-modes.md"
+        wrapped = "[Qwen\nCode](qwen-code.md)"
+        self.assertEqual(_missing_requirements(path, wrapped, ("[Qwen Code](qwen-code.md)",)), [])
+        expected = "[Codex](codex.md)"
+        self.assertEqual(_missing_requirements(path, expected, (expected,)), [])
+        for text in ("[Other](codex.md)", f"<!-- {expected} -->"):
+            self.assertEqual(_missing_requirements(path, text, (expected,)), [expected])
+
     def test_local_link_targets_must_exist_inside_repository(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve() / "repo"
@@ -354,6 +389,8 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         self.assertIn("Исторические подтверждения остаются", russian)
 
     def test_every_adapter_page_explains_inside_host_and_command_routes(self) -> None:
+        from validate_manuals import manual_links
+
         descriptors = {
             payload["adapterId"]: payload
             for path in sorted((ROOT / "adapters").glob("*/adapter.descriptor.json"))
@@ -390,12 +427,13 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             "pi",
         }
 
-        self.assertIn("../adapters/usage-modes.md", english_quickstart)
-        self.assertIn("adapters/usage-modes.md", russian_quickstart)
+        self.assertIn("../adapters/usage-modes.md", manual_links(english_quickstart))
+        self.assertIn("adapters/usage-modes.md", manual_links(russian_quickstart))
         for text in (english_modes, russian_modes):
             self.assertIn("agent-workflow-orchestrator", text)
             self.assertIn("PLANNING_ONLY_QUALIFIED", text)
 
+        navigation = [manual_links(page) for page in (english_modes, russian_modes, english_matrix, russian_matrix)]
         for adapter_id in descriptors:
             with self.subTest(adapter=adapter_id):
                 command = f"agent-lifecycle start --adapter {adapter_id} --file task.md"
@@ -404,14 +442,12 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                 name = display_names[adapter_id]
                 self.assertIn(f"`{adapter_id}`", english_modes)
                 self.assertIn(f"`{adapter_id}`", russian_modes)
-                self.assertIn(f"[{name}]({adapter_id}.md)", english_modes)
-                self.assertIn(f"[{name}]({adapter_id}.md)", russian_modes)
-                self.assertIn(f"[{name}]({adapter_id}.md)", english_matrix)
-                self.assertIn(f"[{name}]({adapter_id}.md)", russian_matrix)
+                for links in navigation:
+                    self.assertIn(f"[{name}]({adapter_id}.md)", links)
                 self.assertIn(command, english_page)
                 self.assertIn(command, russian_page)
-                self.assertIn("usage-modes.md", english_page)
-                self.assertIn("usage-modes.md", russian_page)
+                self.assertIn("usage-modes.md", manual_links(english_page))
+                self.assertIn("usage-modes.md", manual_links(russian_page))
                 if adapter_id in inside_session_adapters:
                     self.assertIn("agent-workflow-orchestrator", english_page)
                     self.assertIn("agent-workflow-orchestrator", russian_page)
@@ -600,6 +636,8 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                 self.assertIn("agent-lifecycle start --adapter codex", text)
 
     def test_python_package_guidance_is_synchronized(self) -> None:
+        from validate_manuals import manual_links
+
         package_url = "https://pypi.org/project/agent-lifecycle-kit/"
         package_pins: list[str] = []
         for relative_path in (
@@ -613,7 +651,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         ):
             with self.subTest(path=relative_path):
                 text = (ROOT / relative_path).read_text(encoding="utf-8")
-                self.assertIn(package_url, text)
+                self.assertIn(package_url, manual_links(text))
                 self.assertIn("Python 3.11-3.15", text)
                 match = re.search(r"python -m pip install agent-lifecycle-kit==([0-9]+\.[0-9]+\.[0-9]+)", text)
                 self.assertIsNotNone(match)
@@ -1285,7 +1323,7 @@ def _write_min_docs(root: Path, *, unsupported_verified_row: bool) -> None:
             root / f"docs/adapters/{host}.md",
             adapter_doc
             + f"agent-lifecycle start --adapter {host} --file task.md.\n"
-            + "usage-modes.md.\n"
+            + "[Usage modes](usage-modes.md).\n"
             + (
                 "agent-workflow-orchestrator. Follow the full ALK lifecycle.\n"
                 if host in {"claude", "codex", "cursor", "gemini-cli", "hermes", "kimi-code", "opencode", "pi"}
