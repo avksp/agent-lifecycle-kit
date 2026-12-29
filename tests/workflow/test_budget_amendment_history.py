@@ -3,6 +3,7 @@
 import unittest
 from copy import deepcopy
 from datetime import datetime, timedelta
+from unittest.mock import patch
 
 from agent_lifecycle.accounting.contracts import canonical, digest
 from agent_lifecycle.accounting.journal import Journal, JournalUnavailable
@@ -173,7 +174,7 @@ class AmendmentHistoryTests(unittest.TestCase):
             if not current:
                 db.execute("INSERT INTO workflow_projection_outbox VALUES(?,?,?,?,?,?,?)", c.projection(generation + 1))
 
-    def running(self, ref=None):
+    def running(self, ref=None, **proposal):
         c = self.case
         return amendment.inspect_running_budget(
             c.state_path,
@@ -182,6 +183,7 @@ class AmendmentHistoryTests(unittest.TestCase):
             task_id="WS-01",
             operation_id="inspect",
             usage_identity=ref,
+            **proposal,
         )
 
     def test_current_cumulative_receipt_uses_acknowledged_limits(self):
@@ -292,6 +294,18 @@ class AmendmentHistoryTests(unittest.TestCase):
             )
             self.assertFalse(report["nativePermissionGranted"] or report["financialAdmission"])
             self.assertEqual(before, (fixture.inventory(c.root), journal._db.total_changes))
+
+    def test_comparison_preserves_previous_signed_limits_and_known_usage(self):
+        self.next_pause(running=True)
+        receipt = read_json_object(self.case.root / "work/overrun.json")
+        receipt["usage"].update(billableTokens=None, invocations=None)
+        ref = self.artifact("subscription", receipt)
+        current = self.running(ref)
+        report = self.running(ref, expected_basis_digest=current["basisDigest"], proposed_limits={"maxInvocations": 2})
+        self.assertEqual(report["proposedLimits"]["maxBillableTokens"], 1050)
+        self.assertEqual(report["knownUsageBounds"]["invocations"], 3)
+        self.assertEqual(report["limitValidation"]["status"], "UNAVAILABLE")
+        self.assertEqual(report["proposedLimitValidation"]["status"], "FAIL")
 
     def test_running_inspection_requires_completed_history(self):
         with self.assertRaises(LifecycleError):
@@ -474,7 +488,7 @@ class InitialRunningBudgetTests(unittest.TestCase):
         c.setup_store(pause=False)
         self.task = c.state["tasks"][0]
 
-    def inspect(self, ref=None):
+    def inspect(self, ref=None, **proposal):
         c = self.case
         before = fixture.inventory(c.root), c.journal._db.total_changes
         try:
@@ -485,6 +499,7 @@ class InitialRunningBudgetTests(unittest.TestCase):
                 task_id="WS-01",
                 operation_id="inspect",
                 usage_identity=ref,
+                **proposal,
             )
         finally:
             self.assertEqual(before, (fixture.inventory(c.root), c.journal._db.total_changes))
@@ -532,3 +547,62 @@ class InitialRunningBudgetTests(unittest.TestCase):
             for value in (None, {"path": "prior.json"}):
                 with self.subTest(key=key, value=value), self.assertRaises(LifecycleError):
                     _pairs(events, start, {**self.task, key: value}, running=True)
+
+    def test_compare_same_observation_without_amending_or_resetting_limits(self):
+        ref = self.receipt(1001)
+        current = self.inspect(ref)
+        changes = {"maxBillableTokens": 1050, "maxReworkRounds": 2}
+        result = self.inspect(ref, expected_basis_digest=current["basisDigest"], proposed_limits=changes)
+        self.assertEqual(result["effectiveLimits"], current["effectiveLimits"])
+        self.assertEqual(result["proposedLimits"], {**current["effectiveLimits"], **changes})
+        self.assertTrue(result["routeBudgetExceeded"])
+        self.assertEqual(result["limitValidation"]["status"], "FAIL")
+        self.assertEqual(result["proposedLimitValidation"]["status"], "PASS")
+        self.assertEqual(
+            [row["value"] for row in result["limitValidation"]["checks"]],
+            [row["value"] for row in result["proposedLimitValidation"]["checks"]],
+        )
+        self.assertFalse(result["nativePermissionGranted"] or result["financialAdmission"])
+        self.assertEqual(self.inspect(ref)["basisDigest"], current["basisDigest"])
+
+    def test_changed_usage_or_new_reservation_invalidates_comparison(self):
+        ref = self.receipt()
+        proposal = dict(expected_basis_digest=self.inspect(ref)["basisDigest"], proposed_limits={"maxInvocations": 5})
+        with self.assertRaises(LifecycleError):
+            self.inspect(self.receipt(701), **proposal)
+        self.assertEqual(self.case.journal.reserve(fixture.operation(task="WS-01")), "RESERVED")
+        with self.assertRaises(LifecycleError):
+            self.inspect(ref, **proposal)
+
+    def test_unknown_measurement_and_original_hard_bounds(self):
+        ref = self.receipt(None)
+        basis = self.inspect(ref)["basisDigest"]
+        result = self.inspect(ref, expected_basis_digest=basis, proposed_limits={"maxBillableTokens": 1020})
+        self.assertEqual(result["proposedLimitValidation"]["status"], "UNAVAILABLE")
+        self.assertNotIn("billableTokens", result["knownUsageBounds"])
+        for changes in (
+            None,
+            {},
+            {"maxBillableTokens": 1000},
+            {"maxInvocations": True},
+            {"maxWallSeconds": 99999999},
+            {"maxReworkRounds": 3},
+            {"attempt": 2},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(LifecycleError):
+                self.inspect(ref, expected_basis_digest=basis, proposed_limits=changes)
+        with self.assertRaises(LifecycleError):
+            self.inspect(ref, proposed_limits={"maxInvocations": 4})
+
+    def test_proposal_uses_original_start_and_one_final_observation(self):
+        ref = self.receipt()
+        basis = self.inspect(ref)["basisDigest"]
+        start = datetime.fromisoformat(self.task["attemptStartedAt"])
+        times = [
+            (start + timedelta(seconds=s)).isoformat(timespec="microseconds").replace("+00:00", "Z") for s in (30, 40)
+        ]
+        with patch.object(amendment, "operator_observed_at", side_effect=times):
+            report = self.inspect(ref, expected_basis_digest=basis, proposed_limits={"maxWallSeconds": 35})
+        for name, status in (("limitValidation", "PASS"), ("proposedLimitValidation", "FAIL")):
+            check = next(row for row in report[name]["checks"] if row["id"] == "maxWallSeconds")
+            self.assertEqual((check["value"], check["status"]), (40, status))

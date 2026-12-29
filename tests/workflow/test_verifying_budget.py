@@ -89,3 +89,14 @@ class VerifyingBudgetTests(unittest.TestCase):
                 amendment._submission_event(
                     amendment._AmendmentAuthority(c.root, c.state, task, history), start, observed
                 )
+
+    def test_comparison_preserves_submitted_overrun_and_result(self):
+        before = self.inspect()
+        report = self.inspect(expected_basis_digest=before["basisDigest"], proposed_limits={"maxBillableTokens": 1100})
+        self.assertEqual(report["stage"], "VERIFYING")
+        self.assertEqual(report["resultDigest"], self.result_hash)
+        self.assertEqual(report["usageReceiptDigest"], self.usage_hash)
+        self.assertEqual(report["limitValidation"]["status"], "FAIL")
+        self.assertEqual(report["proposedLimitValidation"]["status"], "PASS")
+        self.assertTrue(report["routeBudgetExceeded"])
+        self.assertFalse(report["financialAdmission"] or report["nativePermissionGranted"])

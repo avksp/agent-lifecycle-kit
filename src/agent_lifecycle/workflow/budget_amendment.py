@@ -152,8 +152,10 @@ def inspect_running_budget(
     task_id: str,
     operation_id: str,
     usage_identity: dict | None = None,
+    expected_basis_digest: str | None = None,
+    proposed_limits: dict | None = None,
 ) -> dict:
-    """Compare current usage or the last signed observation without granting authority."""
+    """Compare absolute attempt limits on one observation without changing any allowance."""
     root = artifact_root.resolve(strict=True)
     context = store.read_budget_amendment_context(task_id)
     accounting = context["accounting"]
@@ -193,7 +195,21 @@ def inspect_running_budget(
     if not utc_microseconds(observed) <= now < datetime.fromisoformat(deadline):
         raise LifecycleError(_INVALID, "Running budget inspection requires an open native clock")
     elapsed = ceil((now - datetime.fromisoformat(task["attemptStartedAt"])).total_seconds())
-    return {
+
+    def evaluate(caps: AttemptLimits) -> dict:
+        return evaluate_attempt_limits(
+            caps._asdict(),
+            receipt["usage"],
+            rework_rounds=rounds,
+            elapsed_wall_seconds=max(elapsed, bounds.get("wallSeconds", elapsed)),
+            local_invocations=bounds.get("invocations"),
+            local_tokens=bounds.get("billableTokens"),
+        )
+
+    report = {
+        "taskId": task_id,
+        "attempt": task["attempt"],
+        "deadlineAt": deadline,
         "status": "DATA_CANDIDATE",
         "stage": task["status"],
         "resultDigest": task["result"]["sha256"] if task["status"] == "VERIFYING" else None,
@@ -207,15 +223,17 @@ def inspect_running_budget(
         "routeBudgetExceeded": _has_budget_failure(route)
         or ("billableTokens" in bounds and bounds["billableTokens"] > limits.maxBillableTokens),
         "knownUsageBounds": bounds,
-        "limitValidation": evaluate_attempt_limits(
-            limits._asdict(),
-            receipt["usage"],
-            rework_rounds=rounds,
-            elapsed_wall_seconds=max(elapsed, bounds.get("wallSeconds", elapsed)),
-            local_invocations=bounds.get("invocations"),
-            local_tokens=bounds.get("billableTokens"),
-        ),
     }
+    # Bind stable evidence including the acknowledged projection, reservations
+    # and counters. Elapsed time is measured afresh from the original start.
+    basis = canonical_digest({"context": context, "attempt": report, "reworkRounds": rounds})
+    report.update(basisDigest=basis, limitValidation=evaluate(limits))
+    if proposed_limits is not None or expected_basis_digest is not None:
+        if proposed_limits is None or expected_basis_digest != basis:
+            raise LifecycleError(_INVALID, "Expected changed limits and the current attempt budget basis")
+        proposed = limits.amended(proposed_limits, wall_ceiling=wall, rework_ceiling=_rework_ceiling(state))
+        report.update(proposedLimits=proposed._asdict(), proposedLimitValidation=evaluate(proposed))
+    return report
 
 
 def _current_usage(
