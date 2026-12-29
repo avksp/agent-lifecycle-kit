@@ -50,6 +50,7 @@ def check_deadline(deadline: float) -> None:
         raise LifecycleError(
             "workflow-storage-deadline-exceeded",
             "Storage cooperative I/O deadline exceeded",
+            {"deadlineSource": "check_deadline"},
         )
 
 
