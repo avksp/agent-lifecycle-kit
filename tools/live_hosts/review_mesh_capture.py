@@ -1,4 +1,4 @@
-"""Capture Devin or recover one tool-free Devin or OpenCode review under host admission.
+"""Capture or recover one tool-free Devin or OpenCode review under host admission.
 
 The trusted host retains the original export and stdout privately before parsing.
 It must pin a fresh session and successful process to the acquired key outside
@@ -301,21 +301,29 @@ def capture_job(
     isolated_runner: ProcessRunner,
     model: Model,
     scratch: Path,
-    session_hash: str,
+    session_hash: str | None = None,
+    read_session: opencode_review.SessionReader | None = None,
 ) -> Capture:
     """FileOwner dispatch callback. Only the host can attest a fresh session
     independently of the export and enforce the isolated process boundary.
     """
     _require(
-        route == model.route and route.host == "devin" and type(argv) is ReviewCommand and argv.selector == model.uid
+        route == model.route and route.host in TEMPLATES and type(argv) is ReviewCommand and argv.selector == model.uid
     )
-    _require(type(session_hash) is str and re.fullmatch("[0-9a-f]{64}", session_hash) is not None)
+    if route.host == "opencode":
+        _require(session_hash is None and callable(read_session))
+    else:
+        _require(
+            read_session is None
+            and type(session_hash) is str
+            and re.fullmatch("[0-9a-f]{64}", session_hash) is not None
+        )
     _require(callable(isolated_runner) and type(model.label) is str and bool(model.label.strip()))
     command = argv.arguments(route)
     cmd_hash = command_identity_hash(command)
     wire_hash = sha256_hex(packet)
     attempt = f"{key.assignment}-attempt-1"
-    identity = dict(operationId=key.assignment, attemptId=attempt, adapterId="devin")
+    identity = dict(operationId=key.assignment, attemptId=attempt, adapterId=route.host)
     starts: list[str] = []
     delivered: list[str] = []
     stdout: list[str] = []
@@ -347,8 +355,26 @@ def capture_job(
         _require(canonical_bytes({k: event[k] for k in expected}) == canonical_bytes(expected))
         delivered.append(event["processIdentityHash"])
 
+    # The external job checks admission twice. Read the local store only
+    # after initial approval and before the final grant and source checks.
+    initial = True
+    checked_empty = False
+
+    def qualified() -> dict[str, Any]:
+        nonlocal initial, checked_empty
+        if read_session is not None and not initial:
+            _require(not checked_empty)
+            opencode_review.listed_session(read_session, argv.binary, scratch, before=True)
+            checked_empty = True
+        initial = False
+        evidence = dict(qualification())
+        if read_session is not None:
+            _require(evidence.get("freshSessionStore") is True)
+        return evidence
+
     def invoke(actual: list[str], **options: Any) -> dict[str, Any]:
         _require(actual == command and not starts)
+        _require(read_session is None or checked_empty)
         result = isolated_runner(
             actual, **options, cwd=scratch, strict_utf8=True, on_started=started, on_input=accepted
         )
@@ -366,7 +392,7 @@ def capture_job(
             argv=argv,
             repository_root=repository_root,
             job_root=job_root,
-            qualification=qualification,
+            qualification=qualified,
             preparation=preparation,
             isolated_runner=invoke,
         )
@@ -377,9 +403,15 @@ def capture_job(
         )
         _require(len(starts) == len(stdout) == 1 and starts == delivered)
         process = _object(view["processReceipt"])
-        pin = Receipt(key, model, session_hash, "", stdout[0], attempt, cmd_hash, starts[0], process["receiptDigest"])
+        pin = Receipt(
+            key, model, session_hash or "", "", stdout[0], attempt, cmd_hash, starts[0], process["receiptDigest"]
+        )
         _completed_process(canonical_bytes(process), pin)
-        export = read_authority_bytes(scratch / "review.atif.json", root=scratch, max_bytes=MAX_JSON_INPUT_BYTES)
+        if read_session is not None:
+            digest, export = opencode_review.read_export(read_session, argv.binary, scratch)
+            pin = pin._replace(session=digest)
+        else:
+            export = read_authority_bytes(scratch / "review.atif.json", root=scratch, max_bytes=MAX_JSON_INPUT_BYTES)
     return _pack(pin, dispatch, request, export)
 
 

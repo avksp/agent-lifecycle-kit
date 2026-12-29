@@ -11,6 +11,7 @@ from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from tools.live_hosts import opencode_review
 from tools.live_hosts import review_mesh_capture as capture_host
 from tools.live_hosts import review_mesh_runner as runner
 from tools.live_hosts.review_mesh_hosts import ReviewCommand
@@ -253,7 +254,7 @@ class CaptureTests(unittest.TestCase):
         model = dict(providerID="fixture", id="model", variant="high")
         tokens = dict(input=70, output=40, reasoning=0, cache=dict(read=30, write=0))
         agent = "alk-reviewer"
-        session = "synthetic-1"
+        session = "ses_synthetic1"
         self.document = dict(
             info=dict(id=session, agent=agent, title="alk-review", outcome="succeeded", model=model, tokens=tokens),
             messages=[
@@ -285,14 +286,40 @@ class CaptureTests(unittest.TestCase):
 
     def repin_opencode(self):
         self.stdout = b"".join(canonical_bytes(e) + b"\n" for e in self.events)
-        self.pin = self.receipt()
+        self.pin = self.receipt()._replace(session=sha256_hex(b"ses_synthetic1"))
 
     def test_opencode_replay(self):
         self.opencode_case()
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         request = self.job_request()
-        pin, _ = self.run_stub(root, request)
-        raw = capture_host._pack(pin, self.dispatch, canonical_bytes(request), canonical_bytes(self.document))
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        command = ReviewCommand(root / "opencode", "2.7.0", self.model.uid)
+        stub_args = self.stub_command(False)
+        row = dict(id="ses_synthetic1", title="alk-review", directory=str(scratch))
+        reader = Mock(side_effect=[b"[]", canonical_bytes([row]), canonical_bytes(self.document)])
+        env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}
+        with patch.object(ReviewCommand, "arguments", return_value=stub_args):
+            launch = self.approved(
+                root,
+                request,
+                command,
+                observedVersion=command.version,
+                effectiveAgent="alk-reviewer",
+                freshSessionStore=True,
+            )
+            self.admission = launch["preparation"]
+            raw = capture_host.capture_job(
+                **launch,
+                isolated_runner=partial(run_process, env=env),
+                model=self.model,
+                scratch=scratch,
+                read_session=reader,
+            )
+        listing = [str(command.binary), "session", "list", "--standalone", "--format", "json", "--max-count", "2"]
+        export = [str(command.binary), "session", "export", "--standalone", row["id"]]
+        self.assertEqual(
+            [c.args for c in reader.call_args_list], [(listing, scratch), (listing, scratch), (export, scratch)]
+        )
         self.admission.journal.close()
         self.admission = replace(
             self.admission,
@@ -301,7 +328,7 @@ class CaptureTests(unittest.TestCase):
         )
         with (
             patch.object(runner, "run_external_job", side_effect=AssertionError("second call")),
-            patch.object(ReviewCommand, "arguments", return_value=self.stub_args),
+            patch.object(ReviewCommand, "arguments", return_value=stub_args),
         ):
             args = dict(
                 key=self.key,
@@ -311,7 +338,6 @@ class CaptureTests(unittest.TestCase):
                 request=canonical_bytes(request),
                 preparation=self.admission,
             )
-            command = ReviewCommand(root / "opencode", "2.7.0", self.model.uid)
             for invalid in (None, command._replace(selector="fixture/other#high")):
                 with self.assertRaises(LifecycleError):
                     capture_host.restore_capture(raw, command=invalid, **args)
@@ -322,6 +348,72 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(result.observed_route, self.route.digest())
         usage = json.loads(result.usage)
         self.assertEqual((usage["inputTokens"], usage["cachedInputTokens"], usage["outputTokens"]), (100, 30, 40))
+
+    def test_opencode_requires_fresh_private_store(self):
+        self.opencode_case()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        command = ReviewCommand(root / "opencode", "2.7.0", self.model.uid)
+        args = self.approved(
+            root, self.job_request(), command, observedVersion=command.version, effectiveAgent="alk-reviewer"
+        )
+        launch, reader = Mock(), Mock()
+        for overrides in ({}, {"read_session": reader}, {"read_session": reader, "session_hash": self.pin.session}):
+            with self.assertRaises(LifecycleError):
+                capture_host.capture_job(**args, isolated_runner=launch, model=self.model, scratch=scratch, **overrides)
+        launch.assert_not_called()
+        reader.assert_not_called()
+
+    def test_opencode_rechecks_after_listing(self):
+        self.opencode_case()
+        for mode in ("grant", "source", "occupied"):
+            with self.subTest(mode=mode):
+                self.now = 100
+                root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                command = ReviewCommand(root / "opencode", "2.7.0", self.model.uid)
+                args = self.approved(
+                    root,
+                    self.job_request(),
+                    command,
+                    observedVersion=command.version,
+                    effectiveAgent="alk-reviewer",
+                    freshSessionStore=True,
+                )
+
+                def listing(_argv, _cwd, mode=mode, root=root):
+                    if mode == "grant":
+                        self.now = 1001
+                    if mode == "source":
+                        (root / "source.txt").write_bytes(b"changed")
+                    return b"[{}]" if mode == "occupied" else b"[]"
+
+                reader = Mock(side_effect=listing)
+                launch = Mock(side_effect=AssertionError("unexpected launch"))
+                with self.assertRaises(LifecycleError):
+                    capture_host.capture_job(
+                        **args, isolated_runner=launch, model=self.model, scratch=scratch, read_session=reader
+                    )
+                reader.assert_called_once()
+                launch.assert_not_called()
+
+    def test_opencode_ambiguous_session_never_exported(self):
+        scratch = Path.cwd()
+        binary = scratch / "opencode"
+        row = dict(id="ses_1", title="alk-review", directory=str(scratch))
+        with self.assertRaises(LifecycleError):
+            opencode_review.listed_session(Mock(return_value=canonical_bytes([row])), binary, scratch, before=True)
+        for rows in (
+            [],
+            [row, row],
+            [dict(row, id="--help")],
+            [dict(row, directory="other")],
+            [dict(row, title="other")],
+        ):
+            reader = Mock(return_value=canonical_bytes(rows))
+            with self.assertRaises(LifecycleError):
+                opencode_review.read_export(reader, binary, scratch)
+            reader.assert_called_once()
 
     def test_opencode_inconsistent_capture(self):
         self.opencode_case()
@@ -466,7 +558,7 @@ class CaptureTests(unittest.TestCase):
             launch.assert_not_called()
             self.assertEqual(admission.journal.snapshot("run").active_reservations, 100)
 
-    def run_stub(self, root, request, *, timeout=False, verdict="PASS"):
+    def stub_command(self, timeout):
         # Offline synthetic transport only. No provider or live admission.
         script = (
             "import sys,time,hashlib; "
@@ -474,7 +566,10 @@ class CaptureTests(unittest.TestCase):
             f"sys.stdout.buffer.write({self.stdout!r}); sys.stdout.buffer.flush()"
         )
         argv = [sys.executable, "-I", "-S", "-c", script + ("; time.sleep(30)" if timeout else "")]
-        self.stub_args = argv
+        return argv
+
+    def run_stub(self, root, request, *, timeout=False, verdict="PASS"):
+        argv = self.stub_command(timeout)
         command = command_identity_hash(argv)
         starts = []
 
@@ -484,16 +579,9 @@ class CaptureTests(unittest.TestCase):
         env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}
         # Keep the real journal, transport and native process receipt. Only
         # replace the CLI template with an offline, cross-platform Python stub.
-        oc = self.route.host == "opencode"
-        command_spec = ReviewCommand(root / self.route.host, "2.7.0" if oc else "3000.18.13", self.model.uid)
+        command_spec = ReviewCommand(root / "devin", "3000.18.13", self.model.uid)
         with patch.object(ReviewCommand, "arguments", return_value=argv):
-            args = self.approved(
-                root,
-                request,
-                command_spec,
-                observedVersion=command_spec.version,
-                effectiveAgent="alk-reviewer" if oc else None,
-            )
+            args = self.approved(root, request, command_spec)
         self.admission = args["preparation"]
         with tempfile.TemporaryDirectory() as scratch:
 

@@ -1,8 +1,12 @@
 """Read one tool-free OpenCode 2.7.0 review from private owner evidence."""
 
+import re
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from agent_lifecycle.contracts import LifecycleError, load_json_object, sha256_hex
+from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES
 from agent_lifecycle.host_protocol.opencode_compatibility import model_arguments
 from agent_lifecycle.host_protocol.usage_normalizers import parse_bounded_jsonl_objects, safe_session_identifier
 
@@ -100,3 +104,34 @@ def decode(
         return text.encode(), _usage(info, answer, finish)
     except UnicodeEncodeError:
         raise LifecycleError("review-opencode-capture-invalid", "Invalid review encoding") from None
+
+
+# Supplied by the trusted owner. Only successful bounded local reads with
+# attested cleanup, no provider access and the same private store are valid.
+SessionReader = Callable[[list[str], Path], bytes]
+
+
+def listed_session(read: SessionReader, binary: Path, scratch: Path, *, before: bool) -> str:
+    raw = read([str(binary), "session", "list", "--standalone", "--format", "json", "--max-count", "2"], scratch)
+    _require(type(raw) is bytes and 0 < len(raw) <= 65536)
+    # Reuse the duplicate-key and nesting checks of the object loader.
+    doc = load_json_object(b'{"sessions":' + raw + b"}")
+    rows = doc.get("sessions", [])
+    _require(set(doc) == {"sessions"} and isinstance(rows, list))
+    if before:
+        _require(not rows)
+        return ""
+    _require(len(rows) == 1)
+    item = _record(rows[0], "id title updated created projectId directory")
+    _require(item.get("directory") == str(scratch) and item.get("title") == "alk-review")
+    session = safe_session_identifier(item.get("id"))
+    if session is None or not re.fullmatch(r"ses_[A-Za-z0-9]+", session):
+        raise LifecycleError("review-opencode-capture-invalid", "Expected one local session")
+    return session
+
+
+def read_export(read: SessionReader, binary: Path, scratch: Path) -> tuple[str, bytes]:
+    session = listed_session(read, binary, scratch, before=False)
+    raw = read([str(binary), "session", "export", "--standalone", session], scratch)
+    _require(type(raw) is bytes and 0 < len(raw) <= MAX_JSON_INPUT_BYTES)
+    return sha256_hex(session.encode()), raw
