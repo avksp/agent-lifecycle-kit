@@ -7,12 +7,14 @@ the export, and reconstruct the observation from that capture on replay.
 
 from __future__ import annotations
 
+import re
 from typing import Any, NamedTuple
 
 from tools.live_hosts.review_mesh_runner import Key, Observation, Route
 
 from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest, load_json_object, sha256_hex
 from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES
+from agent_lifecycle.contracts.process_execution_schemas import validate_process_execution_receipt
 from agent_lifecycle.host_protocol.usage_normalizers import safe_session_identifier
 
 
@@ -32,7 +34,10 @@ class Receipt(NamedTuple):
     session: str
     export: str
     stdout: str
-    exit_code: int
+    attempt_id: str
+    command_hash: str
+    process_hash: str
+    process_receipt: str
 
 
 def _require(condition: bool) -> None:
@@ -44,6 +49,47 @@ def _object(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise LifecycleError("review-devin-capture-invalid", "Missing Devin capture object")
     return value
+
+
+def _completed_process(raw: bytes, pin: Receipt) -> None:
+    """Require a successful, single native process, not just a well-formed receipt."""
+    receipt = load_json_object(raw, label="private process receipt")
+    try:
+        validation = validate_process_execution_receipt(receipt)
+    except (AttributeError, TypeError, ValueError):
+        raise LifecycleError("review-devin-capture-invalid", "Invalid process metadata") from None
+    _require(validation["status"] == "PASS" and receipt["receiptDigest"] == pin.process_receipt)
+    _require(type(pin.attempt_id) is str and bool(pin.attempt_id.strip()))
+    for digest in (pin.command_hash, pin.process_hash):
+        _require(type(digest) is str and re.fullmatch("[0-9a-f]{64}", digest) is not None)
+    expected = dict(
+        adapterId="devin",
+        operationId=pin.key.assignment,
+        attemptId=pin.attempt_id,
+        commandIdentityHash=pin.command_hash,
+        processIdentityHash=pin.process_hash,
+        status="PASS",
+        exitCode=0,
+        timedOut=False,
+        cancelled=False,
+        blockers=[],
+        retry=dict(attempted=False, count=0, reason=None),
+    )
+    _require(canonical_bytes({k: receipt.get(k) for k in expected}) == canonical_bytes(expected))
+    cleanup = receipt["cleanup"]
+    _require(
+        cleanup["status"] == "PASS"
+        and cleanup.get("attestation") == "ATTESTED"
+        and cleanup.get("directChildExited") is True
+        and cleanup.get("knownDescendantsGone") is True
+    )
+    mode = cleanup.get("mode")
+    _require(mode in ("posix-session", "windows-job"))
+    _require(
+        receipt.get("groupIdentityHash") == canonical_digest(dict(mode=mode, processIdentityHash=pin.process_hash))
+    )
+    if mode == "windows-job":
+        _require(type(cleanup.get("activeProcessCount")) is int and cleanup["activeProcessCount"] == 0)
 
 
 def _packet(key: Key, raw: bytes) -> None:
@@ -87,7 +133,12 @@ def _usage(doc: dict, last: dict, pin: Receipt) -> bytes:
     step = last.get("metrics")
     totals = final if isinstance(final, dict) else {}
     metrics = step if isinstance(step, dict) else {}
-    counts: dict[str, Any] = {"sessionDigest": pin.session, "exportDigest": pin.export, "stdoutDigest": pin.stdout}
+    counts: dict[str, Any] = {
+        "processReceiptDigest": pin.process_receipt,
+        "sessionDigest": pin.session,
+        "exportDigest": pin.export,
+        "stdoutDigest": pin.stdout,
+    }
     conflicts = []
     for field, name in (
         ("prompt_tokens", "inputTokens"),
@@ -110,12 +161,17 @@ def _usage(doc: dict, last: dict, pin: Receipt) -> bytes:
     return canonical_bytes({**counts, "conflicts": conflicts})
 
 
-def observe(*, key: Key, model: Model, packet: bytes, receipt: Receipt, export: bytes, stdout: bytes) -> Observation:
+def observe(
+    *, key: Key, model: Model, packet: bytes, receipt: Receipt, process: bytes, export: bytes, stdout: bytes
+) -> Observation:
     """Compare owner evidence only. The runner still checks policy and imports the answer."""
-    _require(type(receipt.exit_code) is int and receipt.exit_code == 0 and receipt.key == key)
-    _require(all(type(raw) is bytes and 0 < len(raw) <= MAX_JSON_INPUT_BYTES for raw in (packet, export, stdout)))
+    _require(receipt.key == key)
+    _require(
+        all(type(raw) is bytes and 0 < len(raw) <= MAX_JSON_INPUT_BYTES for raw in (packet, process, export, stdout))
+    )
     _require(sha256_hex(export) == receipt.export and sha256_hex(stdout) == receipt.stdout)
     _require(receipt.model == model and model.route.digest() == key.route)
+    _completed_process(process, receipt)
     _packet(key, packet)
     doc = load_json_object(export, label="private Devin export")
     session = safe_session_identifier(doc.get("session_id"))

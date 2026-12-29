@@ -1,6 +1,8 @@
 """Offline one-call Devin export fixtures. No provider or workspace access."""
 
 import json
+import os
+import sys
 import tempfile
 import unittest
 from copy import deepcopy
@@ -10,7 +12,9 @@ from unittest.mock import patch
 from tools.live_hosts import devin_review as devin
 from tools.live_hosts import review_mesh_runner as runner
 
-from agent_lifecycle.contracts import LifecycleError, canonical_bytes, sha256_hex
+from agent_lifecycle.adapter_sessions.process import run_process
+from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest, sha256_hex
+from agent_lifecycle.contracts.process_execution_schemas import build_process_execution_receipt, command_identity_hash
 from agent_lifecycle.review_mesh import build_review_mesh_assignment_packet, build_review_mesh_profile
 from tests.review_mesh.test_result_import import _raw_output
 
@@ -57,6 +61,29 @@ class CaptureTests(unittest.TestCase):
                 total_steps=3, total_prompt_tokens=15000, total_completion_tokens=50, total_cached_tokens=12000
             ),
         )
+        self.native = build_process_execution_receipt(
+            status="PASS",
+            operation_id=self.key.assignment,
+            attempt_id="attempt-review",
+            adapter_id="devin",
+            command_identity_hash="1" * 64,
+            process_identity_hash="2" * 64,
+            group_identity_hash=canonical_digest(dict(mode="posix-session", processIdentityHash="2" * 64)),
+            elapsed_ms=10,
+            cpu_ms={},
+            peak_memory_mb={},
+            process_count={},
+            cleanup=dict(
+                status="PASS",
+                attestation="ATTESTED",
+                mode="posix-session",
+                directChildExited=True,
+                knownDescendantsGone=True,
+            ),
+            exit_code=0,
+            timed_out=False,
+            cancelled=False,
+        )
         self.pin = self.receipt()
 
     def receipt(self):
@@ -66,7 +93,10 @@ class CaptureTests(unittest.TestCase):
             sha256_hex(b"synthetic-1"),
             sha256_hex(canonical_bytes(self.document)),
             sha256_hex(self.stdout),
-            0,
+            "attempt-review",
+            "1" * 64,
+            "2" * 64,
+            self.native["receiptDigest"],
         )
 
     def observe(self, **overrides):
@@ -75,10 +105,52 @@ class CaptureTests(unittest.TestCase):
             model=self.model,
             packet=self.wire,
             receipt=self.pin,
+            process=canonical_bytes(self.native),
             export=canonical_bytes(self.document),
             stdout=self.stdout,
         )
         return devin.observe(**{**args, **overrides})
+
+    def run_stub(self, *, timeout=False):
+        # Adapter label is synthetic. No provider, workspace or credentials.
+        script = "import sys, time; sys.stdout.buffer.write(" + repr(self.stdout) + "); sys.stdout.buffer.flush()"
+        argv = [sys.executable, "-I", "-S", "-c", script + ("; time.sleep(30)" if timeout else "")]
+        command = command_identity_hash(argv)
+        starts = []
+        attempt = "fixture-timeout" if timeout else "fixture-pass"
+        with tempfile.TemporaryDirectory() as cwd:
+            result = run_process(
+                argv,
+                env={k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ},
+                cwd=Path(cwd),
+                timeout_seconds=0.5 if timeout else 10,
+                max_output_bytes=1048576,
+                strict_utf8=True,
+                operation_id=self.key.assignment,
+                adapter_id="devin",
+                attempt_id=attempt,
+                on_started=starts.append,
+                on_input=lambda _: None,
+            )
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(starts[0]["commandIdentityHash"], command)
+        self.assertIs(result["timedOut"], timeout)
+        native = result["processReceipt"]
+        stdout = result["stdout"].encode("utf-8")
+        pin = self.pin._replace(
+            attempt_id=attempt,
+            command_hash=command,
+            process_hash=starts[0]["processIdentityHash"],
+            process_receipt=native["receiptDigest"],
+            stdout=sha256_hex(stdout),
+        )
+        return pin, native, stdout
+
+    def test_native_timeout_stops_before_import(self):
+        pin, native, _ = self.run_stub(timeout=True)
+        self.assertTrue(native["timedOut"])
+        with self.assertRaises(LifecycleError):
+            devin._completed_process(canonical_bytes(native), pin)
 
     def test_capture_and_replay_through_runner(self):
         case = self
@@ -87,21 +159,49 @@ class CaptureTests(unittest.TestCase):
         calls = []
         capture = root / "export"
         stdout = root / "stdout"
+        process = root / "process"
         published = root / "result"
+        pins = root / "owner-pins"
+
+        def reload_capture():
+            fields = json.loads(pins.read_bytes())
+            fields["key"] = runner.Key(**fields["key"])
+            model = fields["model"]
+            model["route"] = runner.Route(**model["route"])
+            fields["model"] = devin.Model(**model)
+            return case.observe(
+                receipt=devin.Receipt(**fields),
+                process=process.read_bytes(),
+                export=capture.read_bytes(),
+                stdout=stdout.read_bytes(),
+            )
 
         class Owner:
             def acquire(self, key):
                 case.assertEqual(key, case.key)
                 if capture.exists():
-                    self.observation = case.observe(key=key, export=capture.read_bytes(), stdout=stdout.read_bytes())
+                    self.observation = reload_capture()
                     return runner.Saved(key, self.observation, published.read_bytes() if published.exists() else None)
                 return runner.Start(key, self.invoke)
 
             def invoke(self, wire):
                 calls.append(wire)
+                case.assertEqual(wire, case.wire)
+                pin, native, output = case.run_stub()
+                case.assertEqual(output, case.stdout)
+                process.write_bytes(canonical_bytes(native))
                 capture.write_bytes(canonical_bytes(case.document))
-                stdout.write_bytes(case.stdout)
-                return case.observe(packet=wire)
+                stdout.write_bytes(output)
+                pins.write_bytes(
+                    canonical_bytes(
+                        dict(
+                            pin._asdict(),
+                            key=pin.key._asdict(),
+                            model=dict(pin.model._asdict(), route=pin.model.route._asdict()),
+                        )
+                    )
+                )
+                return reload_capture()
 
             def save(self, key, observation):
                 case.assertEqual(key, case.key)
@@ -137,6 +237,7 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(calls, [self.wire])
         self.assertEqual(owner.observation.response, self.answer)
         usage = json.loads(owner.observation.usage)
+        self.assertEqual(usage["processReceiptDigest"], json.loads(process.read_bytes())["receiptDigest"])
         self.assertEqual(usage["inputTokens"], 15000)
         self.assertEqual(usage["cachedInputTokens"], 12000)
         self.assertEqual(usage["outputTokens"], 50)
@@ -144,8 +245,8 @@ class CaptureTests(unittest.TestCase):
 
     def test_owner_pins_and_exact_answer(self):
         for change in (
-            dict(exit_code=False),
-            dict(exit_code=1),
+            dict(process_receipt="0" * 64),
+            dict(attempt_id="other"),
             dict(session="b" * 64),
             dict(export="c" * 64),
             dict(stdout="d" * 64),
@@ -210,3 +311,46 @@ class CaptureTests(unittest.TestCase):
             self.document["final_metrics"]["total_steps"] = invalid
             with self.assertRaises(LifecycleError):
                 self.observe(receipt=self.receipt())
+
+    def test_process_outcome_required_even_with_valid_digest(self):
+        for change in (
+            dict(status="FAIL"),
+            dict(exitCode=1),
+            dict(exitCode=False),
+            dict(timedOut=True),
+            dict(cancelled=True),
+            dict(blockers=[{"code": "blocked"}]),
+            dict(retry={"attempted": True, "count": 1, "reason": "again"}),
+            dict(operationId="other"),
+            dict(attemptId="other"),
+            dict(adapterId="other"),
+            dict(commandIdentityHash="c" * 64),
+            dict(processIdentityHash="e" * 64),
+            dict(resources=[]),
+            dict(cleanup={"status": "PASS", "attestation": "NOT_STARTED"}),
+            dict(cleanup={**self.native["cleanup"], "knownDescendantsGone": False}),
+        ):
+            with self.subTest(change=change), self.assertRaises(LifecycleError):
+                native = {**self.native, **change}
+                digest = canonical_digest({k: v for k, v in native.items() if k != "receiptDigest"})
+                native["receiptDigest"] = digest
+                self.observe(receipt=self.pin._replace(process_receipt=digest), process=canonical_bytes(native))
+
+    def test_windows_job_requires_empty_process_group(self):
+        mode = "windows-job"
+        group = canonical_digest(dict(mode=mode, processIdentityHash=self.pin.process_hash))
+        for active in (0, 1, None, False):
+            cleanup = dict(self.native["cleanup"], mode=mode, activeProcessCount=active)
+            body = {**self.native, "cleanup": cleanup, "groupIdentityHash": group}
+            del body["receiptDigest"]
+            digest = canonical_digest(body)
+            args = dict(
+                receipt=self.pin._replace(process_receipt=digest),
+                process=canonical_bytes(dict(body, receiptDigest=digest)),
+            )
+            with self.subTest(active=active):
+                if type(active) is int and active == 0:
+                    self.assertEqual(self.observe(**args).response, self.answer)
+                else:
+                    with self.assertRaises(LifecycleError):
+                        self.observe(**args)
