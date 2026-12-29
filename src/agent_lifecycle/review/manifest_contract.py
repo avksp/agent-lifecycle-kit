@@ -232,7 +232,7 @@ def validate_plan_manifest_contract(manifest: dict[str, Any]) -> dict[str, Any]:
     if manifest.get("schemaVersion") != MANIFEST_SCHEMA:
         blockers.append(_blocker("plan-manifest-schema-unsupported", "plan manifest schemaVersion is unsupported"))
     _unknown_keys(manifest, _TOP_LEVEL, "manifest", blockers)
-    if manifest.get("status") not in {"DRAFT", "REOPENED", "FROZEN"}:
+    if manifest.get("status") not in ("DRAFT", "REOPENED", "FROZEN"):
         blockers.append(_blocker("plan-manifest-status-invalid", "plan manifest status is invalid"))
     revision = manifest.get("planRevision")
     if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
@@ -535,15 +535,15 @@ def _validate_nested(manifest: dict[str, Any], blockers: list[dict[str, Any]]) -
             blockers.append(_blocker("plan-manifest-package-integrity-invalid", "packageIntegrity must be an object"))
         else:
             _unknown_keys(integrity, _PACKAGE_INTEGRITY, "packageIntegrity", blockers)
-            if integrity.get("lockSchemaVersion") not in {"agent-plan-lock.v1", "agent-plan-lock.v2"}:
+            if integrity.get("lockSchemaVersion") not in ("agent-plan-lock.v1", "agent-plan-lock.v2"):
                 blockers.append(
                     _blocker("plan-manifest-lock-schema-invalid", "packageIntegrity lock schema is unsupported")
                 )
-            if integrity.get("inventorySource") not in {None, "planFiles"}:
+            if integrity.get("inventorySource") not in (None, "planFiles"):
                 blockers.append(
                     _blocker("plan-manifest-inventory-source-invalid", "package integrity inventory must use planFiles")
                 )
-            if integrity.get("undeclaredTopLevelFiles") not in {None, "reject"}:
+            if integrity.get("undeclaredTopLevelFiles") not in (None, "reject"):
                 blockers.append(
                     _blocker("plan-manifest-undeclared-policy-invalid", "undeclared top-level files must be rejected")
                 )
@@ -808,7 +808,7 @@ def _validate_security_analysis_extension(value: Any, blockers: list[dict[str, A
         blockers.append(
             _blocker("security-analysis-extension-profile-invalid", "security analysis profileId is invalid")
         )
-    if value.get("activation") not in {"read-only-by-default", "explicit-plan-opt-in"}:
+    if value.get("activation") not in ("read-only-by-default", "explicit-plan-opt-in"):
         blockers.append(
             _blocker("security-analysis-extension-activation-invalid", "security analysis activation is invalid")
         )

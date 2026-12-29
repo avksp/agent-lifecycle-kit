@@ -36,7 +36,8 @@ def prepare_review_packet(root: Path, request: ReviewPacketRequest) -> dict[str,
     subject: dict[str, Any] = {}
     stage = "candidate"
     try:
-        manifest = load_json_object(read_review_artifact(root, request.manifest), label="review manifest")
+        manifest_bytes = read_review_artifact(root, request.manifest)
+        manifest = load_json_object(manifest_bytes, label="review manifest")
         subject = {"manifest": manifest}
         package = manifest.get("package")
         if not isinstance(package, dict):
@@ -49,7 +50,7 @@ def prepare_review_packet(root: Path, request: ReviewPacketRequest) -> dict[str,
         stage = "baseline"
         baseline, reports, sizes = _packet_baseline(root, request.baseline)
         stage = "candidate"
-        subject = dict(_packet_subject(root, manifest, reports))
+        subject = dict(_packet_subject(root, manifest, manifest_bytes, reports))
         # A stable second read detects changes during inventory collection.
         bind_review_inputs(
             {
@@ -122,6 +123,7 @@ def _packet_baseline(
 def _packet_subject(
     root: Path,
     manifest: dict[str, Any],
+    manifest_bytes: bytes,
     reports: dict[str, dict[str, Any]],
 ) -> ReviewSubject:
     subjects = [r["subject"] for r in reports.values()]
@@ -142,7 +144,11 @@ def _packet_subject(
         raise LifecycleError("review-input-incomplete", "Plan inventory needed")
     if len(files) > 4096:
         raise LifecycleError("review-input-limit", "Plan inventory cap")
-    digests = {p: sha256_hex(read_review_artifact(root, p)) for p in set(files) - review_output_paths(manifest)}
+    manifest_path = manifest["package"]["planArtifactRoot"] + "/plan.manifest.json"
+    digests = {
+        p: sha256_hex(manifest_bytes if p == manifest_path else read_review_artifact(root, p))
+        for p in set(files) - review_output_paths(manifest)
+    }
     bound = make_review_subject(manifest, digests, {p: entry["sha256"] for p, entry in blobs.items()})
     return ReviewSubject(
         manifest=bound["manifest"], fileDigests=bound["fileDigests"], runtimeInputs=bound["runtimeInputs"]

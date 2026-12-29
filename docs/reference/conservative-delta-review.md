@@ -4,6 +4,12 @@ Release 2.22 can reuse complete independent plan-review coverage while asking
 each required reviewer to assess the changes and confirm current applicability.
 It selects review scope; it does not launch a model or accept a plan.
 
+Review selection accepts native `agent-plan-manifest.v1` candidates from
+`freeze-prepare` and legacy `agent-plan.v1` inputs. Keep the original schema.
+Changing schemas requires full review. The packet binds the parsed manifest
+and the exact file bytes. Selection does not replace plan validation,
+independent review or freeze admission.
+
 ## Check outputs before reviewing a revision
 
 From the package root, run this before sending the draft for independent review.

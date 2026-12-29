@@ -18,8 +18,11 @@ from agent_lifecycle.contracts.plan_delta_schemas import (
     PLAN_IMPACT_GRAPH_SCHEMA,
     REVIEW_SCOPE_SCHEMA,
 )
+from agent_lifecycle.contracts.plan_manifest_schemas import MANIFEST_SCHEMA
 from agent_lifecycle.contracts.review_verdict import open_blocking_finding_ids
 from agent_lifecycle.contracts.reviewer_identity_schemas import parse_reviewer_utc
+from agent_lifecycle.contracts.tier_policy import require_s_tier_policy
+from agent_lifecycle.review.manifest_contract import require_plan_manifest_contract
 from agent_lifecycle.review.provenance import validate_native_reviewer_provenance
 
 
@@ -386,15 +389,12 @@ def review_output_paths(manifest: dict[str, Any]) -> set[str]:
     return paths
 
 
-def make_review_subject(
-    manifest: dict[str, Any],
-    file_digests: dict[str, str],
-    runtime_inputs: dict[str, str],
-) -> dict[str, Any]:
-    """Capture explicit review inputs; this data grants no review authority."""
-    manifest = _impact_object(manifest)
+def _require_subject_manifest(manifest: dict[str, Any]) -> str:
     require_manifest_text(manifest)
-    if manifest.get("schemaVersion") != "agent-plan.v1":
+    if manifest.get("schemaVersion") == MANIFEST_SCHEMA:
+        require_plan_manifest_contract(manifest)
+        require_s_tier_policy(manifest)
+    elif manifest.get("schemaVersion") != "agent-plan.v1":
         raise LifecycleError("review-subject-unsupported", "Unsupported manifest schema")
     status = manifest.get("status")
     if not isinstance(status, str) or status not in {"DRAFT", "FROZEN"}:
@@ -413,10 +413,23 @@ def make_review_subject(
     root = package.get("planArtifactRoot")
     if not isinstance(root, str) or normalize_repo_path(root, label="plan artifact root") != root:
         raise LifecycleError("review-input-invalid", "Canonical package root needed")
+    return root
+
+
+def make_review_subject(
+    manifest: dict[str, Any],
+    file_digests: dict[str, str],
+    runtime_inputs: dict[str, str],
+) -> dict[str, Any]:
+    """Capture explicit review inputs; this data grants no review authority."""
+    manifest = _impact_object(manifest)
+    root = _require_subject_manifest(manifest)
     files = _impact_refs(manifest, "planFiles")
     if not isinstance(file_digests, dict) or not isinstance(runtime_inputs, dict):
         raise LifecycleError("review-input-invalid", "Expected input maps")
     expected = set(files) - review_output_paths(manifest)
+    if manifest.get("schemaVersion") == MANIFEST_SCHEMA and root + "/plan.manifest.json" not in expected:
+        raise LifecycleError("review-input-incomplete", "Manifest input not bound")
     if not expected or set(file_digests) != expected or not runtime_inputs:
         raise LifecycleError("review-input-incomplete", "Unbound review inputs")
     for inventory in (file_digests, runtime_inputs):
@@ -571,6 +584,8 @@ def _review_digest(value: Any) -> bool:
 def _delta_refusal_reasons(before: dict[str, Any], after: dict[str, Any]) -> set[str]:
     left, right = before["manifest"], after["manifest"]
     reasons = set()
+    if left.get("schemaVersion") != right.get("schemaVersion"):
+        reasons.add("MANIFEST_SCHEMA_CHANGED")
     if left.get("package", {}).get("id") != right.get("package", {}).get("id"):
         reasons.add("PACKAGE_MISMATCH")
     old_revision, revision = left.get("planRevision"), right.get("planRevision")
