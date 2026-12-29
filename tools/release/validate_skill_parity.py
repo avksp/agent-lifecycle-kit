@@ -20,7 +20,7 @@ from agent_plugin_package import (
     validate_required_documents,
     validate_skill_source,
 )
-from validate_docs_compat import instruction_contradictions
+from validate_manuals import instruction_contradictions
 
 _RULES = {
     "agent-first-planning": ("SDD", "ownership", "independent", "draft-only"),

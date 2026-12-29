@@ -1,13 +1,21 @@
+"""Validate maintained manuals and emit compatibility evidence without executing examples."""
+
 from __future__ import annotations
 
 import argparse
 import json
 import re
 import shlex
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from docs_compat_rules import CLI_EXAMPLES, DOC_RULES_REMAINDER, documented_commands, paired_rules
+from manual_contracts import (
+    CLI_EXAMPLES,
+    DOC_RULES,
+    OPTIONAL_DOC_RULE_PATHS,
+    PUBLIC_CONTRACT_PATHS,
+)
 from release_common import file_identity, write_json
 
 # Maintained manuals only; historical receipts and release evidence are not manuals.
@@ -64,541 +72,6 @@ def instruction_contradictions(text: str) -> list[str]:
     normalized = " ".join(text.split()).casefold()
     return [clause for clause in KNOWN_INSTRUCTION_CONTRADICTIONS if clause.casefold() in normalized]
 
-
-# Minimum public vocabulary shared by both translations. Additional names
-# are checked against the runtime registry in the release tests.
-PUBLIC_CONTRACT_PATHS = {"docs/reference/public-contracts.md", "docs/ru/reference/public-contracts.md"}
-PUBLIC_CONTRACTS = (
-    "`completionCheck`",
-    "`agent-completion-check-receipt.v1`",
-    "`agent-completion-gate-receipt.v1`",
-    "`agent-completion-gate-validation.v1`",
-    "`agent-goal-record.v1`",
-    "`agent-objective-snapshot.v1`",
-    "`agent-workflow-state.v4`",
-    "`agent-workflow-next-action.v1`",
-    "`agent-workflow-run-receipt.v1`",
-    "`agent-lifecycle-start-receipt.v1`",
-    "`agent-adapter-session-receipt.v1`",
-    "`agent-managed-adapter-launch-receipt.v1`",
-    "`agent-adapter-session-resume-receipt.v1`",
-    "`agent-no-model-call-scan.v1`",
-    "`agent-plan-completeness-profile.v1`",
-    "`agent-plan-completeness-validation.v1`",
-    "`agent-implementation-audit-report.v1`",
-    "`agent-final-implementation-audit.v1`",
-    "`agent-follow-up-register.v1`",
-    "`agent-follow-up-summary.v1`",
-    "`agent-worktree-isolation-policy.v1`",
-    "`agent-worktree-attempt-receipt.v1`",
-    "`agent-adapter-event-stream-receipt.v1`",
-    "`agent-adapter-event-capture-validation.v1`",
-    "`agent-review-verdict.v1`",
-    "`agent-review-routing-summary.v1`",
-    "`agent-optional-quality-pack.v1`",
-    "`agent-behavior-check-run.v1`",
-    "`agent-diagnostic-bundle.v1`",
-    "`agent-readonly-status-view.v1`",
-    "`agent-workflow-event-feed.v1`",
-    "`agent-lifecycle-progress-view.v1`",
-    "`agent-lifecycle-progress-watch.v1`",
-    "`agent-change-summary-receipt.v1`",
-    "`agent-progress-bridge-config.v1`",
-    "`agent-progress-bridge-receipt.v1`",
-    "`agent-progress-hook-policy.v1`",
-    "`agent-progress-hook-receipt.v1`",
-    "`agent-risk-execution-policy.v1`",
-    "`agent-risk-execution-profile.v1`",
-    "`agent-execution-strategy.v1`",
-    "`agent-execution-strategy-validation.v1`",
-    "`agent-lifecycle-quality-floor-decision.v1`",
-    "`agent-lifecycle-policy-proposal.v1`",
-    "`agent-adaptive-lifecycle-policy-request.v1`",
-    "`agent-adaptive-lifecycle-policy-decision.v1`",
-    "`agent-adaptive-lifecycle-policy-decision-validation.v1`",
-    "`agent-small-model-task-packet.v1`",
-    "`agent-small-model-output-contract.v1`",
-    "`agent-small-model-output-validation.v1`",
-    "`agent-small-model-packet-compile-result.v1`",
-    "`agent-task-outcome-index.v1`",
-    "`agent-quality-cost-signals.v1`",
-    "`agent-quality-cost-signals-summary.v1`",
-    "`agent-reference-task-comparison.v1`",
-    "`agent-reference-task-comparison-validation.v1`",
-    "`agent-review-mesh-profile.v1`",
-    "`agent-review-mesh-assignment.v1`",
-    "`agent-review-mesh-result.v1`",
-    "`agent-review-mesh-synthesis.v1`",
-    "`agent-review-mesh-quorum-receipt.v1`",
-    "`agent-review-mesh-quorum-validation.v1`",
-    "`agent-failure-classification-receipt.v1`",
-    "`agent-failure-classification-validation.v1`",
-    "`agent-external-context-import-receipt.v1`",
-    "`agent-external-context-import-validation.v1`",
-)
-
-
-DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    (
-        "README.md",
-        (
-            "`EXPERIMENTAL`",
-            "bounded live host conformance",
-            "usage/resource calibration",
-            "Public contracts",
-            "docs/reference/public-contracts.md",
-            "docs/reference/project-workflow-profile.md",
-            "project profile init",
-            "https://pypi.org/project/agent-lifecycle-kit/",
-            "Python 3.11-3.15",
-            "agent-lifecycle start --adapter",
-        ),
-    ),
-    (
-        "docs/ru/README.md",
-        (
-            "`EXPERIMENTAL` означает",
-            "калибров",
-            "Публичных контрактах",
-            "reference/public-contracts.md",
-            "reference/project-workflow-profile.md",
-            "project profile init",
-            "https://pypi.org/project/agent-lifecycle-kit/",
-            "Python 3.11-3.15",
-            "agent-lifecycle start --adapter",
-        ),
-    ),
-    (
-        "docs/reference/workflow-continuation.md",
-        (
-            "agent-lifecycle workflow continue",
-            "Projection is the default and is read-only",
-            "--projected-state-revision",
-            "--projected-action-digest",
-            "stateWritten: false",
-            "exactly one revision",
-            "Neither outcome starts a model or host process",
-        ),
-    ),
-    (
-        "docs/ru/reference/workflow-continuation.md",
-        (
-            "agent-lifecycle workflow continue",
-            "По умолчанию команда работает только для чтения",
-            "--projected-state-revision",
-            "--projected-action-digest",
-            "stateWritten: false",
-            "увеличивает ревизию состояния ровно на",
-            "инструмент не запускаются",
-        ),
-    ),
-    *paired_rules(
-        "reference/security-analysis-profile.md",
-        (
-            "agent-lifecycle quality security-profile",
-            "agent-lifecycle import security-findings",
-            "trusted: false",
-            "authorityClaimed: false",
-            "security-analysis-verification-required",
-        ),
-        en=("host-process calls are disabled",),
-        ru=("вызовы модели, сети и процессов хоста по умолчанию запрещены",),
-    ),
-    *paired_rules(
-        "reference/release-accounting.md",
-        (
-            "agent-phase-resource-input.v1",
-            "agent-phase-resource-measurement.v1",
-            "agent-release-accounting.v1",
-            "metrics phase-resources",
-            "metrics release-accounting",
-            "UNAVAILABLE",
-            "elapsedWallMs",
-            "computeMs",
-            "NON_ADDITIVE_SCOPE",
-        ),
-        en=(
-            "never becomes `ATTESTED`",
-            "cannot accept a task",
-        ),
-        ru=(
-            "не превращается в `ATTESTED`",
-            "не принимает задачу",
-        ),
-    ),
-    *paired_rules(
-        "reference/review-efficiency.md",
-        (
-            "agent-lifecycle metrics audit-efficiency",
-            "agent-audit-efficiency-input.v1",
-            "agent-audit-efficiency-report.v1",
-            "qualityFloorPreserved: true",
-            "advisoryOnly: true",
-            "autoApply: false",
-            "UNAVAILABLE",
-            "NO_COMPARISON",
-            "29,195,208",
-        ),
-        en=(
-            "Release 2.12 delta-audit baseline",
-            "FULL_AUDIT",
-        ),
-        ru=(
-            "baseline дельта-аудита Release 2.12",
-            "FULL_AUDIT",
-        ),
-    ),
-    *paired_rules(
-        "reference/evidence-independence.md",
-        (
-            "agent-independence-requirement.v1",
-            "agent-independent-evidence.v1",
-            "agent-statistical-evidence-requirement.v1",
-            "agent-statistical-evidence-set.v1",
-            "agent-statistical-evidence-validation.v1",
-            "statistical-check",
-        ),
-        en=(
-            "150 samples",
-            "300 samples",
-            "10,000",
-        ),
-        ru=(
-            "150 примеров",
-            "300 примеров",
-            "10 000",
-        ),
-    ),
-    *paired_rules(
-        "guides/phase-session-handoff.md",
-        (
-            "plan snapshot",
-            "plan handoff",
-            "context checkpoint",
-            "context restore",
-            "workflow task-snapshot",
-            "workflow task-result",
-            "implementationAuthorized: false",
-            "proofAuthority",
-        ),
-        en=(
-            "raw transcript",
-            "Do not reduce review, security, architecture or quality gates",
-        ),
-        ru=(
-            "полный transcript",
-            "Не снижайте review, security, architecture или quality gates",  # noqa: RUF001
-        ),
-    ),
-    *paired_rules(
-        "reference/phase-packets.md",
-        (
-            "agent-phase-packet.v1",
-            "PLANNING_HANDOFF",
-            "IMPLEMENTATION",
-            "TASK_AUDIT",
-            "REMEDIATION",
-            "phase-packet-required-fact-missing",
-            "phase-packet-forbidden-content",
-            "phase-packet-context-limit-exceeded",
-            "implementationAuthorized: false",
-            "proofAuthority: none",
-        ),
-    ),
-    *paired_rules(
-        "reference/validation-ladder.md",
-        (
-            "workflow validation-select",
-            "agent-validation-selection.v1",
-            "commandsExecuted: false",
-            "stateWritten: false",
-            "RELEASE_FULL",
-            "agent-release-full-validation-receipt.v1",
-            "--release-full-receipt",
-        ),
-    ),
-    *paired_rules(
-        "guides/install-and-first-run.md",
-        (
-            "git clone https://github.com/avksp/agent-lifecycle-kit.git",
-            "python3 -m venv .venv",
-            "python -m agent_lifecycle version",
-            "agent-lifecycle version",
-            "agent-lifecycle diagnose --no-install-plans",
-            "agent-lifecycle start",
-            "codex plugin",
-            "claude plugin",
-            "agent-workflow-orchestrator",
-            "PASS",
-            "REVIEW_REQUIRED",
-            "BLOCKED",
-        ),
-    ),
-    *paired_rules(
-        "guides/commands-by-task.md",
-        (
-            "agent-lifecycle start --adapter <adapter-id>",
-            "agent-lifecycle plan check",
-            "agent-lifecycle audit package",
-            "agent-lifecycle review-mesh recommend",
-            "agent-lifecycle-neutrality scan",
-            "validate_publication_versions.py",
-            "agent-lifecycle benchmark evaluate",
-        ),
-    ),
-    (
-        "docs/guides/how-alk-works.md",
-        (
-            "completion-control problem",
-            "agent-lifecycle start",
-            "--mode research",
-            "--mode plan",
-            "--mode review",
-            "--mode implement",
-            "agent-lifecycle plan completeness-check",
-            "agent-lifecycle review-mesh recommend",
-            "agent-lifecycle metrics cost-report",
-            "Review with several AI models",
-            "OpenCode/GLM",
-            "Any available combination is valid",
-            "If no alternative model is available",
-            "mandatory only for phases",
-            "does not act as a provider broker",
-            "`pipelineCompliance`",
-            "does not by itself prove",
-            "project workflow profile",
-            "project profile init",
-            "agent-guided-action-receipt.v1",
-        ),
-    ),
-    (
-        "docs/ru/guides/how-alk-works.md",
-        (
-            "управления завершением",
-            "agent-lifecycle start",
-            "--mode research",
-            "--mode plan",
-            "--mode review",
-            "--mode implement",
-            "agent-lifecycle plan completeness-check",
-            "agent-lifecycle review-mesh recommend",
-            "agent-lifecycle metrics cost-report",
-            "Проверка несколькими моделями ИИ",
-            "OpenCode/GLM",
-            "Допустимы любые доступные сочетания",
-            "Если другой модели нет",
-            "становится обязательным только для этапов",
-            "не запускает модели",
-            "Соразмерность затрат процесса",
-            "не доказывает",
-            "профиль рабочего процесса проекта",
-            "project profile init",
-            "agent-guided-action-receipt.v1",
-        ),
-    ),
-    *paired_rules(
-        "reference/project-workflow-profile.md",
-        (
-            "agent-project-workflow-profile.v1",
-            "agent-effective-project-workflow-profile.v1",
-            "agent-guided-action-receipt.v1",
-            "project profile init",
-            "project profile check",
-            "--project-profile",
-            "--no-project-profile",
-        ),
-        en=(
-            "frozen plan and matching lock",
-            "provider, account, credential, secret",
-        ),
-        ru=(
-            "зафиксированный план и соответствующий lock-файл",
-            "провайдере, аккаунте, учётных данных",
-        ),
-    ),
-    *paired_rules(
-        "reference/project-domain-language.md",
-        (
-            "agent-project-domain-language.v1",
-            "agent-project-domain-language-validation.v1",
-            "agent-project-domain-language-delta.v1",
-            "agent-project-domain-language-audit.v1",
-            "project language check",
-            "project language audit",
-            "--language-before",
-        ),
-        en=(
-            "read-only",
-            "qualification",
-            "does not grant write authority",
-        ),
-        ru=(
-            "только для чтения",
-            "qualification",
-            "не выдаёт полномочия записи",
-        ),
-    ),
-    (
-        "docs/architecture/system-architecture.md",
-        (
-            "project workflow profile",
-            "project/profile.py",
-            "agent-guided-action-receipt.v1",
-            "Project workflow profile",
-        ),
-    ),
-    (
-        "docs/ru/architecture/system-architecture.md",
-        (
-            "профиль рабочего процесса проекта",
-            "project/profile.py",
-            "agent-guided-action-receipt.v1",
-            "Профиль рабочего процесса проекта",
-        ),
-    ),
-    ("docs/reference/public-contracts.md", PUBLIC_CONTRACTS),
-    *paired_rules(
-        "reference/public-locators-and-redaction.md",
-        (
-            "agent-public-evidence-locator.v1",
-            "HTTP(S)",
-        ),
-        en=(
-            "does not fetch the URL",
-            "local absolute paths",
-            "Review Mesh",
-        ),
-        ru=(
-            "не загружает URL",
-            "локальные абсолютные пути",
-            "Review Mesh",
-        ),
-    ),
-    ("docs/ru/reference/public-contracts.md", PUBLIC_CONTRACTS),
-    (
-        "docs/reference/model-routing.md",
-        (
-            "failureSignals",
-            "no-model -> local-small-packet -> standard-implementation -> stronger-review -> optional-cross-check",
-            "optionalCrossCheckRecommended",
-            "downgradeBlocked",
-            "providerModelNamesInCore: false",
-            "`usage.invocations`",
-            "workflow task-start --risk-profile",
-        ),
-    ),
-    (
-        "docs/ru/reference/model-routing.md",
-        (
-            "`agent-lifecycle-model-usage-receipt.v1`",
-            "`usage.invocations`",
-            "workflow task-start --risk-profile",
-            "risk-aware-execution.md",
-        ),
-    ),
-    *paired_rules(
-        "reference/host-local-token-accounting.md",
-        (
-            "adapter-local-usage-normalizer.v1",
-            "agent-lifecycle-model-usage-receipt.v1",
-            "UNSUPPORTED",
-            "FIXTURE_ONLY",
-            "QUALIFIED",
-            "source: host",
-            "status: ATTESTED",
-            "usage_normalizer.py",
-            "validate_host_usage_normalizers.py",
-        ),
-        en=("one-token-per-source-byte",),
-        ru=("один токен на каждый байт",),
-    ),
-    *paired_rules(
-        "reference/risk-aware-execution.md",
-        (
-            "agent-risk-execution-profile.v1",
-            "--risk-profile-out",
-            "workflow task-start",
-            "--risk-profile",
-            "usage.invocations",
-        ),
-        en=(
-            "advisory only",
-            "does not call a model or launch an adapter host",
-        ),
-        ru=(
-            "рекомендацией",
-            "не вызывает модель",
-            "не запускает внешний инструмент",
-        ),
-    ),
-    *paired_rules(
-        "reference/execution-strategy.md",
-        (
-            "agent-lifecycle strategy resolve",
-            "`agent-execution-strategy.v1`",
-            "DEFERRED_UNTIL_FREEZE",
-            "agent-lifecycle task compile-small",
-            "agent-lifecycle benchmark compare",
-        ),
-        en=(
-            "Automatic adoption eligibility",
-            "no measurement gaps",
-            "automaticAdoptionEligible",
-            "--strategy-out",
-            "--strategy-descriptor",
-            "--strategy-capability-manifest",
-            "modelCallsStarted: false",
-            "RELEASE_FULL",
-        ),
-        ru=(
-            "Пригодность для автоматического принятия",
-            "отсутствия пробелов в измерениях",
-            "automaticAdoptionEligible",
-            "--strategy-out",
-            "--strategy-descriptor",
-            "--strategy-capability-manifest",
-            "modelCallsStarted: false",
-            "RELEASE_FULL",
-        ),
-    ),
-    *paired_rules(
-        "reference/quality-cost-learning.md",
-        (
-            "`agent-task-outcome-index.v1`",
-            "`agent-quality-cost-signals.v1`",
-            "`agent-lifecycle-recommendation.v1`",
-            "agent-lifecycle metrics outcome-index",
-            "agent-lifecycle metrics quality-signals",
-            "agent-lifecycle metrics learn-recommend",
-            "`autoApply: false`",
-            "provider/model leaderboards",
-        ),
-    ),
-    *paired_rules(
-        "reference/external-memory.md",
-        (
-            "`agent-external-context-import-receipt.v1`",
-            "`sourceOfTruth: false`",
-            "`rawContentStored: false`",
-            "`modelCallsStarted: false`",
-            "`networkCallsStarted: false`",
-            "`providerApiCallsStarted: false`",
-            "agent-lifecycle context external-import",
-            "agent-lifecycle context episode-retrieve",
-        ),
-        en=("cannot satisfy evidence, review or final proof requirements",),
-        ru=("не закрывает требования по доказательствам",),
-    ),
-)
-DOC_RULES += DOC_RULES_REMAINDER
-
-
-OPTIONAL_DOC_RULE_PATHS = {
-    "docs/reference/host-local-token-accounting.md",
-    "docs/reference/review-mesh.md",
-    "docs/ru/reference/host-local-token-accounting.md",
-    "docs/ru/reference/review-mesh.md",
-}
 
 ADAPTER_DOCS = (
     "docs/adapters/claude.md",
@@ -701,6 +174,21 @@ FIELD_VALUE = re.compile(r"([\w.]+)[ \t]*:[ \t]*([\w-]+)")
 SCHEMA_NAME = re.compile(r"(?:agent|adapter)-[a-z0-9-]+\.v[0-9]+")
 
 
+def documented_commands(text: str, executable: str = "agent-lifecycle") -> Iterator[tuple[int, list[str]]]:
+    # Consume all fence languages, including indented and unlabelled blocks.
+    for block in re.finditer(r"^ *```[^`\n]*\n(.*?)^ *```[ \t]*$", text, re.M | re.S):
+        lines = iter(enumerate(block[1].splitlines(), text.count("\n", 0, block.start(1)) + 1))
+        for number, line in lines:
+            if not line.lstrip().startswith(executable + " "):
+                continue
+            while line.endswith("\\"):
+                continuation = next(lines, None)
+                if continuation is None:
+                    raise ValueError(f"Dangling continuation on line {number}")
+                line = line[:-1] + continuation[1]
+            yield number, shlex.split(line, comments=True)[1:]
+
+
 def public_contract_tokens(text: str) -> set[str]:
     """Read single-backtick names from a manual."""
     tokens: set[str] = set()
@@ -738,11 +226,30 @@ def _documented_fields(tokens: set[str]) -> set[tuple[str, str]]:
     return {(pair[1], pair[2]) for token in tokens if (pair := FIELD_VALUE.fullmatch(token[1:-1]))}
 
 
+def _release_scripts(text: str) -> set[str]:
+    """Require a release validator invocation with its evidence destination."""
+    scripts = set()
+    try:
+        for _, argv in documented_commands(text, "python"):
+            # Only a single simple invocation can demonstrate the evidence flag.
+            if argv.count("--evidence") != 1 or {"--", "--help", "-h"} & set(argv):
+                continue
+            if any(re.search(r"[;&|()`]", arg) for arg in argv):
+                continue
+            index = argv.index("--evidence") + 1
+            if index < len(argv) and argv[index] and not argv[index].startswith("-"):
+                scripts.add(argv[0])
+    except ValueError:
+        return set()
+    return scripts
+
+
 def _missing_requirements(relative: str, text: str, required: tuple[str, ...]) -> list[str]:
     tokens: set[str] | None = None
     fields: set[tuple[str, str]] = set()
     examples = CLI_EXAMPLES if relative in {"docs/reference/cli.md", "docs/ru/reference/cli.md"} else {}
     commands: list[list[str]] | None = None
+    scripts: set[str] | None = None
     missing = []
     for item in required:
         name = item.strip("`")
@@ -763,6 +270,11 @@ def _missing_requirements(relative: str, text: str, required: tuple[str, ...]) -
             argv = shlex.split(item)[1:]
             flags = examples.get(item, set())
             if not any(cmd[: len(argv)] == argv and flags.issubset(cmd) for cmd in commands):
+                missing.append(item)
+        elif item.startswith("validate_") and item.endswith(".py"):
+            if scripts is None:
+                scripts = _release_scripts(text)
+            if f"tools/release/{item}" not in scripts:
                 missing.append(item)
         elif item not in text:
             missing.append(item)

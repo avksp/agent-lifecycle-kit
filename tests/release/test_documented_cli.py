@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import argparse
 import io
+import sys
 import tempfile
 import unittest
 from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from tools.release.docs_compat_rules import documented_commands
-
 from agent_lifecycle.cli.parsers import build_parser
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools/release"))
+from validate_manuals import documented_commands  # noqa: E402
+
 VALUES = {
     ("--expected-revision", "<n>"): "1",
     ("--expected-revision", "REV"): "1",

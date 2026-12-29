@@ -17,7 +17,7 @@ TARGET_VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf
 
 class ReleaseDocumentationGateTests(unittest.TestCase):
     def test_cookbook_requires_executable_import_example(self) -> None:
-        from validate_docs_compat import DOC_RULES, _missing_requirements
+        from validate_manuals import DOC_RULES, _missing_requirements
 
         relative = "docs/ru/guides/lifecycle-cookbook.md"
         required = dict(DOC_RULES)[relative]
@@ -28,7 +28,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         self.assertEqual(_missing_requirements(relative, prose_only, required), [command])
 
     def test_manual_registry_requires_canonical_russian_guides(self) -> None:
-        from validate_docs_compat import MANUAL_PAIRS
+        from validate_manuals import MANUAL_PAIRS
 
         for guide in ("lifecycle-cookbook", "review-mesh-workflow", "issue-to-spec"):
             self.assertEqual(dict(MANUAL_PAIRS)[f"docs/guides/{guide}.md"], (f"docs/ru/guides/{guide}.md",))
@@ -639,7 +639,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             self.assertIn("CRITICAL", (root / "review-mesh.md").read_text(encoding="utf-8"))
 
     def test_manual_fields_require_exact_inline_key_and_value(self) -> None:
-        from validate_docs_compat import _missing_requirements
+        from validate_manuals import _missing_requirements
 
         for name, value in (
             ("trusted", "false"),
@@ -717,7 +717,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                 self.assertNotRegex(text, r"деф+ект")
 
     def test_cli_reference_requires_all_options_in_one_example(self) -> None:
-        from validate_docs_compat import _missing_requirements
+        from validate_manuals import _missing_requirements
 
         command = "agent-lifecycle plan lock-create"
         options = "--review plan-review.json --repository-root . --manifest plan.manifest.json"
@@ -736,7 +736,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                     self.assertEqual(_missing_requirements(path, invalid, (command,)), [command])
 
     def test_required_examples_match_tokens_in_their_own_manual(self) -> None:
-        from validate_docs_compat import _missing_requirements
+        from validate_manuals import _missing_requirements
 
         progress = "agent-lifecycle report progress"
         start = "agent-lifecycle start --adapter <adapter-id> --file task.md"
@@ -765,7 +765,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                 )
             evidence = root / "invalid.json"
             result = _run_no_check(
-                "tools/release/validate_docs_compat.py", "--root", str(root), "--evidence", str(evidence)
+                "tools/release/validate_manuals.py", "--root", str(root), "--evidence", str(evidence)
             )
             self.assertNotEqual(result.returncode, 0)
             payload = json.loads(evidence.read_text(encoding="utf-8"))
@@ -782,11 +782,48 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                 ],
             )
 
+    def test_release_guides_require_fenced_validator_calls_in_both_languages(self) -> None:
+        from validate_manuals import DOC_RULES, _missing_requirements
+
+        for lang in ("", "ru/"):
+            for manual in ("adapters/live-promotion-runbook.md", "guides/verified-adapter-release-checklist.md"):
+                path = f"docs/{lang}{manual}"
+                requirements = dict(DOC_RULES)[path]
+                self.assertIn("validate_manuals.py", requirements)
+                if "runbook" in path:
+                    self.assertIn("validate_host_env_hygiene.py", requirements)
+                for script in requirements:
+                    if not script.endswith(".py"):
+                        continue
+                    with self.subTest(path=path, script=script):
+                        self.assertTrue((ROOT / "tools/release" / script).is_file())
+                        command = f"python tools/release/{script}"
+                        example = f"{command} --evidence report.json"
+                        for invalid in (example, f"```bash\n{command}\n```", f"```bash\n{example} --help\n```"):
+                            self.assertEqual(_missing_requirements(path, invalid, (script,)), [script])
+
+    def test_release_validator_cannot_borrow_another_commands_evidence(self) -> None:
+        from validate_manuals import _missing_requirements
+
+        path = "docs/adapters/live-promotion-runbook.md"
+        script = "validate_manuals.py"
+        for tail in (
+            " && echo --evidence report.json",
+            " --evidence && echo success",
+            ";echo --evidence report.json",
+            " --evidence|cat",
+            " -- --evidence report.json",
+            " --evidence report.json --evidence",
+        ):
+            with self.subTest(tail=tail):
+                text = f"```bash\npython tools/release/{script}{tail}\n```"
+                self.assertEqual(_missing_requirements(path, text, (script,)), [script])
+
     def test_docs_compat_evidence_passes_current_docs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             evidence = Path(tmp) / "docs-compat.json"
 
-            _run("tools/release/validate_docs_compat.py", "--evidence", str(evidence))
+            _run("tools/release/validate_manuals.py", "--evidence", str(evidence))
 
             payload = json.loads(evidence.read_text(encoding="utf-8"))
             self.assertEqual(payload["status"], "PASS")
@@ -799,7 +836,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             evidence = root / "docs-compat.json"
 
             result = _run_no_check(
-                "tools/release/validate_docs_compat.py",
+                "tools/release/validate_manuals.py",
                 "--root",
                 str(root),
                 "--evidence",
@@ -815,7 +852,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write_min_docs(root, unsupported_verified_row=False)
-            validator = "tools/release/validate_docs_compat.py"
+            validator = "tools/release/validate_manuals.py"
             baseline = root / "baseline.json"
             _run(validator, "--root", str(root), "--evidence", str(baseline))
             self.assertEqual(json.loads(baseline.read_text(encoding="utf-8"))["status"], "PASS")
@@ -861,13 +898,13 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             _write_text(root / "adapters/goose/adapter.descriptor.json", '{"adapterId":"goose","host":"goose"}\n')
             evidence = root / "docs-compat.json"
 
-            _run("tools/release/validate_docs_compat.py", "--root", str(root), "--evidence", str(evidence))
+            _run("tools/release/validate_manuals.py", "--root", str(root), "--evidence", str(evidence))
 
             payload = json.loads(evidence.read_text(encoding="utf-8"))
             self.assertEqual(payload["status"], "PASS")
 
     def test_required_schema_names_have_a_runtime_source(self) -> None:
-        from validate_docs_compat import DOC_RULES, SCHEMA_NAME
+        from validate_manuals import DOC_RULES, SCHEMA_NAME
 
         from agent_lifecycle.benchmarks.contracts import STRUCTURED_RESULT_MEASUREMENT_SCHEMA
         from agent_lifecycle.contracts.review_round_schemas import FINDING_DISPOSITION_SCHEMA
@@ -891,7 +928,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                     self.assertIn(name, known, path)
 
     def test_schema_names_must_be_declared_as_exact_inline_tokens(self) -> None:
-        from validate_docs_compat import _missing_requirements
+        from validate_manuals import _missing_requirements
 
         for lang in ("", "ru/"):
             path = f"docs/{lang}reference/project-workflow-profile.md"
@@ -912,7 +949,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                         self.assertEqual(_missing_requirements(path, text, check), [item])
 
     def test_public_contract_names_match_the_registry_or_delta_receipt(self) -> None:
-        from validate_docs_compat import public_contract_tokens
+        from validate_manuals import public_contract_tokens
 
         from agent_lifecycle.audit.delta import DELTA_AUDIT_VALIDATION_SCHEMA
         from agent_lifecycle.contracts.schemas import list_schemas
@@ -927,7 +964,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                 self.assertFalse(documented - registered - {DELTA_AUDIT_VALIDATION_SCHEMA})
 
     def test_examples_and_comments_do_not_declare_public_contracts(self) -> None:
-        from validate_docs_compat import _missing_requirements
+        from validate_manuals import _missing_requirements
 
         token = "`agent-risk-execution-profile.v1`"
         for lang in ("", "ru/"):
@@ -960,7 +997,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             evidence = root / "docs-compat.json"
 
             result = _run_no_check(
-                "tools/release/validate_docs_compat.py",
+                "tools/release/validate_manuals.py",
                 "--root",
                 str(root),
                 "--evidence",
@@ -981,7 +1018,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             evidence = root / "docs-compat.json"
 
             result = _run_no_check(
-                "tools/release/validate_docs_compat.py",
+                "tools/release/validate_manuals.py",
                 "--root",
                 str(root),
                 "--evidence",
@@ -994,7 +1031,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             self.assertIn("docs-compat-versioned-feature-prose", {item["code"] for item in payload["blockers"]})
 
     def test_required_manual_pairs_use_explicit_locations_and_refuse_missing_translation(self) -> None:
-        from validate_docs_compat import MANUAL_PAIRS, validate_manual_pairs
+        from validate_manuals import MANUAL_PAIRS, validate_manual_pairs
 
         self.assertEqual(len(MANUAL_PAIRS), 17)
         self.assertEqual(validate_manual_pairs(ROOT), [])
@@ -1017,7 +1054,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                     self.assertEqual(validate_manual_pairs(root), [])
 
     def test_qr09_exact_contradiction_refuses_despite_all_required_phrases(self) -> None:
-        from validate_docs_compat import KNOWN_INSTRUCTION_CONTRADICTIONS, _check_doc
+        from validate_manuals import KNOWN_INSTRUCTION_CONTRADICTIONS, _check_doc
 
         # Scope matches historical QR09: single document, not publication proof.
         with tempfile.TemporaryDirectory() as tmp:
@@ -1106,7 +1143,7 @@ def _assert_links_resolve(path: Path, root: Path = ROOT) -> None:
 
 
 def _copy_manual_inputs(root: Path) -> None:
-    from validate_docs_compat import DOC_RULES, MANUAL_PAIRS
+    from validate_manuals import DOC_RULES, MANUAL_PAIRS
 
     declared = {path for path, _required in DOC_RULES}
     declared.update(english for english, _russian in MANUAL_PAIRS)
