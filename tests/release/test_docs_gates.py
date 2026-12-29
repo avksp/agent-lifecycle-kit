@@ -952,6 +952,19 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             payload = json.loads(evidence.read_text(encoding="utf-8"))
             self.assertEqual(payload["status"], "PASS")
 
+    def test_mesh_contract_names_cannot_be_supplied_by_examples_or_longer_names(self) -> None:
+        from validate_manuals import DOC_RULES, _missing_requirements
+
+        for language in ("", "ru/"):
+            path = f"docs/{language}reference/review-mesh.md"
+            required = tuple(item for doc, items in DOC_RULES if doc == path for item in items)
+            text = (ROOT / path).read_text(encoding="utf-8")
+            for name in ("hostIdentityHash", "modelIdentityHash", "NO_FINAL_VERDICT", "contractDigest"):
+                with self.subTest(path=path, name=name):
+                    changed = text.replace(f"`{name}`", f"`{name}Extra`")
+                    changed += f"\n<!-- `{name}` -->\n```\n{name}\n```\n"
+                    self.assertEqual(_missing_requirements(path, changed, required), [f"`{name}`"])
+
     def test_required_schema_names_have_a_runtime_source(self) -> None:
         from validate_manuals import DOC_RULES, SCHEMA_NAME
 
