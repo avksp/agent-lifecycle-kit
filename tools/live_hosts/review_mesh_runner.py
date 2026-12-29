@@ -267,10 +267,20 @@ def run_assignment(
     owner: Owner, *, packet: bytes, profile: bytes, approved_digest: str, route: Route
 ) -> dict[str, Any]:
     """Import one response. Caller supplies independent approval, not a packet self-claim."""
+    return run_bound_assignment(
+        lambda _key, _wire: owner, packet=packet, profile=profile, approved_digest=approved_digest, route=route
+    )
+
+
+def run_bound_assignment(
+    bind: Callable[[Key, bytes], Owner], *, packet: bytes, profile: bytes, approved_digest: str, route: Route
+) -> dict[str, Any]:
+    """Bind custody only after approval, using the exact bytes to dispatch."""
     key, wire, policy, document = _approved(
         packet=packet, profile=profile, approved_digest=approved_digest, route=route
     )
     assignment = document["assignment"]
+    owner = bind(key, wire)
     attempt = owner.acquire(key)
     if type(attempt) not in (Start, Saved) or attempt.key != key:
         raise LifecycleError("review-host-attempt-invalid", "Expected the bound host attempt")

@@ -686,12 +686,68 @@ class CaptureTests(unittest.TestCase):
             with self.subTest(fault=fault):
                 self.check_template(fault)
 
+    def cli_assignment(self, root):
+        from tests.cli.helpers import _run_cli
+
+        intake = root / "intake.json"
+        profile = root / "profile.json"
+        packet = root / "packet.json"
+        intake.write_bytes(
+            canonical_bytes(
+                dict(
+                    schemaVersion="agent-adapter-task-start-receipt.v1",
+                    status="REVIEW_REQUIRED",
+                    adapterId="codex",
+                    input=dict(label="task.md"),
+                    receiptDigest="a" * 64,
+                )
+            )
+        )
+        code, self.profile = _run_cli(["review-mesh", "profile", "--allow-live-calls", "--out", str(profile)])
+        self.assertEqual(code, 0)
+        ids = self.route.identities()
+        code, doc = _run_cli(
+            [
+                "review-mesh",
+                "assign",
+                "--intake",
+                str(intake),
+                "--profile",
+                str(profile),
+                "--mode",
+                "leader-draft-multi-review",
+                "--phase",
+                "plan-review",
+                "--assignment-id",
+                "RM-1",
+                "--reviewer-id",
+                "rev",
+                "--reviewer-role",
+                "plan-reviewer",
+                "--reviewer-host-identity-hash",
+                ids["hostIdentityHash"],
+                "--reviewer-model-identity-hash",
+                ids["modelIdentityHash"],
+                "--out",
+                str(packet),
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.wire = canonical_bytes(doc)
+        self.key = runner.Key(doc["assignment"]["assignmentDigest"], doc["packetDigest"], self.route.digest())
+        return dict(packet=packet.read_bytes(), profile=profile.read_bytes())
+
     def check_template(self, fault):
         import shlex
 
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
         private = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        files = (
+            self.cli_assignment(root)
+            if fault is None
+            else dict(packet=self.wire, profile=canonical_bytes(self.profile))
+        )
         binary = root / "devin"
         # The synthetic export must contain the actual stdin bytes, not a copy from the host.
         doc = deepcopy(self.document)
@@ -722,32 +778,40 @@ class CaptureTests(unittest.TestCase):
                 kwargs["on_input"] = lambda event: accept(dict(event, acceptedSha256="0" * 64))
             return run_process(argv, env={}, **kwargs)
 
-        def dispatch(wire):
-            self.assertEqual(wire, self.wire)
-            return capture_host.capture_job(
-                **args,
-                model=self.model,
-                scratch=scratch,
-                session_hash="0" * 64 if fault == "session" else self.pin.session,
-                isolated_runner=isolated,
-            )
+        from tools.live_hosts.review_mesh_host import HostRunner, Launch
 
-        def restore(raw):
-            return capture_host.restore_capture(
-                raw,
-                key=self.key,
-                model=self.model,
-                packet=self.wire,
-                job_root=args["job_root"],
-                request=args["request"],
-                preparation=args["preparation"],
-            )
+        host = HostRunner(
+            root=private,
+            access=lambda: True,
+            approved_digest=self.key.packet,
+            model=self.model,
+            command=command,
+            request=args["request"],
+            job_root=args["job_root"],
+            preparation=args["preparation"],
+        )
+        launch = Launch(
+            repository_root=root,
+            scratch=scratch,
+            source_pins=self.sources,
+            admit=lambda: not calls,
+            qualification=args["qualification"],
+            isolated_runner=isolated,
+            session_hash="0" * 64 if fault == "session" else self.pin.session,
+        )
 
         def execute():
-            owner = FileOwner(private, self.key, self.wire, lambda: True, lambda: not calls, dispatch, restore)
-            return runner.run_assignment(
-                owner, packet=self.wire, profile=args["profile"], approved_digest=self.key.packet, route=self.route
-            )
+            return host.run(**files, launch=launch)
+
+        if fault is None:
+            with self.assertRaises(LifecycleError):
+                host.run(**files)
+            with self.assertRaises(LifecycleError):
+                replace(host, approved_digest="0" * 64).run(**files, launch=launch)
+            with self.assertRaises(LifecycleError):
+                host.run(**files, launch=replace(launch, admit=lambda: False))
+            self.assertFalse(list(private.iterdir()))
+            self.assertFalse(calls)
 
         if fault:
             for _ in range(2):
@@ -769,8 +833,30 @@ class CaptureTests(unittest.TestCase):
         export.unlink()
         scratch.rmdir()
         binary.unlink()
-        result = execute()
+        for changed in (command._replace(version="0"), command._replace(binary=root / "other" / "devin")):
+            with self.assertRaises(LifecycleError):
+                replace(host, command=changed).run(**files)
+        with self.assertRaises(LifecycleError):
+            replace(host, access=lambda: False).run(**files)
+        result = host.run(**files)
         self.assertEqual(result, execute())
+        from tests.cli.helpers import _run_cli
+
+        (root / "output.json").write_bytes(self.answer)
+        code, manual = _run_cli(
+            [
+                "review-mesh",
+                "import-result",
+                "--assignment",
+                str(root / "packet.json"),
+                "--profile",
+                str(root / "profile.json"),
+                "--reviewer-output",
+                str(root / "output.json"),
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(result, manual)
         self.assertEqual(result["status"], "FAIL")
         self.assertFalse(result["roundParticipation"]["eligible"])
         self.assertEqual(calls, [command.arguments(self.route)])

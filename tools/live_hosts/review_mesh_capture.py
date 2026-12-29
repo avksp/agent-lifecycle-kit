@@ -240,10 +240,10 @@ def recover_job(
     """
     _require(receipt.key == key and receipt.attempt_id == f"{key.assignment}-attempt-1")
     _require(model.route.host in TEMPLATES)
-    if model.route.host == "opencode":
+    if command is not None or model.route.host == "opencode":
         # Owner-supplied original command, independent of the session export.
         if type(command) is not ReviewCommand or command.selector != model.uid:
-            raise LifecycleError("review-host-capture-invalid", "Missing OpenCode command pin")
+            raise LifecycleError("review-host-capture-invalid", "Missing original command pin")
         _require(command_identity_hash(command.arguments(model.route)) == receipt.command_hash)
     job = review_job_request(key, model.route, request)
     _require(type(dispatch) is DispatchPin)
