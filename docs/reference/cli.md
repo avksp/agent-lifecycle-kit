@@ -456,8 +456,9 @@ publish `GUIDANCE_ONLY` and `NO_RECOMMENDATION`, while managed launch remains
   advisory, check identities contain no executable command text, and evidence
   records read-only execution boundaries. See [Finding-to-check adoption](finding-check-adoption.md).
 - `agent-lifecycle import plan/check`: keep imported work draft-only until
-  reviewed. `import plan --source <file-or-folder> --dialect
-  openspec|spec-kit|bmad|spec-kitty` imports OpenSpec, Spec Kit, BMAD or Spec
+  reviewed.
+  `import plan --source <file-or-folder> --dialect openspec|spec-kit|bmad|spec-kitty`
+  imports OpenSpec, Spec Kit, BMAD or Spec
   Kitty Markdown planning material with deterministic provenance.
 - `issue-to-spec` skill: convert external issues into draft-only ALK
   specification input.

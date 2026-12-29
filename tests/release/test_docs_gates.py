@@ -27,6 +27,28 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         prose_only = text.replace(command, "other import plan") + "\n" + command
         self.assertEqual(_missing_requirements(relative, prose_only, required), [command])
 
+    def test_command_examples_and_inline_references_are_distinct(self) -> None:
+        from validate_manuals import DOC_RULES, _missing_requirements
+
+        for language in ("", "ru/"):
+            path = f"docs/{language}reference/project-workflow-profile.md"
+            command = "agent-lifecycle project profile check"
+            for example in (
+                f"`{command}`",
+                f"```sh\n{command} --help\n```",
+                f"```sh\n{command} --help;\n```",
+                f"```sh\n{command} -h|cat\n```",
+                f"```sh\n{command}-extra\n```",
+            ):
+                with self.subTest(path=path, example=example):
+                    self.assertIn(command, _missing_requirements(path, example, dict(DOC_RULES)[path]))
+            path = f"docs/{language}reference/local-host-launch.md"
+            warning = "`adapter session start --launch`"
+            for text in (f"<!-- {warning} -->", f"> {warning}", f"```sh\n{warning}\n```", warning[:-1] + " --help`"):
+                with self.subTest(path=path, text=text):
+                    self.assertIn(warning, _missing_requirements(path, text, dict(DOC_RULES)[path]))
+            self.assertNotIn(warning, _missing_requirements(path, warning, dict(DOC_RULES)[path]))
+
     def test_manual_registry_requires_canonical_russian_guides(self) -> None:
         from validate_manuals import MANUAL_PAIRS
 
@@ -305,34 +327,6 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         ):
             self.assertIn(command, install)
 
-    def test_project_profile_docs_keep_the_defaults_boundary(self) -> None:
-        english = (ROOT / "docs/reference/project-workflow-profile.md").read_text(encoding="utf-8")
-        russian = (ROOT / "docs/ru/reference/project-workflow-profile.md").read_text(encoding="utf-8")
-        for text in (english, russian):
-            self.assertIn("agent-project-workflow-profile.v1", text)
-            self.assertIn("agent-effective-project-workflow-profile.v1", text)
-            self.assertIn("agent-guided-action-receipt.v1", text)
-            self.assertIn("project profile init", text)
-            self.assertIn("project profile check", text)
-            self.assertIn("--project-profile", text)
-            self.assertIn("--no-project-profile", text)
-        self.assertIn("зафиксированный план", russian)
-        self.assertIn("frozen plan", english)
-
-    def test_domain_language_docs_keep_optional_read_only_boundary(self) -> None:
-        english = (ROOT / "docs/reference/project-domain-language.md").read_text(encoding="utf-8")
-        russian = (ROOT / "docs/ru/reference/project-domain-language.md").read_text(encoding="utf-8")
-        for text in (english, russian):
-            self.assertIn("agent-project-domain-language.v1", text)
-            self.assertIn("project language check", text)
-            self.assertIn("project language audit", text)
-            self.assertIn("qualification", text)
-            self.assertIn("--language-before", text)
-        self.assertIn("read-only", english)
-        self.assertIn("только для чтения", russian)
-        self.assertIn("does not grant write authority", english)
-        self.assertIn("не выдаёт полномочия записи", russian)
-
     def test_public_locator_docs_keep_offline_security_boundary(self) -> None:
         english = (ROOT / "docs/reference/public-locators-and-redaction.md").read_text(encoding="utf-8")
         russian = (ROOT / "docs/ru/reference/public-locators-and-redaction.md").read_text(encoding="utf-8")
@@ -537,19 +531,6 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             with self.subTest(path=relative_path):
                 text = (ROOT / relative_path).read_text(encoding="utf-8")
                 self.assertIn("agent-lifecycle conformance", text)
-
-    def test_risk_aware_execution_docs_cover_profile_handoff_and_usage(self) -> None:
-        for relative_path in (
-            "docs/reference/risk-aware-execution.md",
-            "docs/ru/reference/risk-aware-execution.md",
-        ):
-            with self.subTest(path=relative_path):
-                text = (ROOT / relative_path).read_text(encoding="utf-8")
-                self.assertIn("--risk-profile-out", text)
-                self.assertIn("workflow task-start", text)
-                self.assertIn("--risk-profile", text)
-                self.assertIn("usage.invocations", text)
-                self.assertIn("agent-risk-execution-profile.v1", text)
 
     def test_reference_task_docs_cover_command_metrics_and_boundaries(self) -> None:
         for relative_path in (

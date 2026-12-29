@@ -261,6 +261,10 @@ def _release_scripts(text: str) -> set[str]:
     return scripts
 
 
+def _is_command_example(argv: list[str]) -> bool:
+    return not any(re.match(r"(?:-h|--help)(?:$|[;|&<>])", arg) for arg in argv)
+
+
 def _shows_option(relative: str, item: str, commands: list[list[str]]) -> bool:
     flag, *values = item.split()
     prefix = OPTION_COMMANDS[flag].split()
@@ -277,7 +281,7 @@ def _shows_option(relative: str, item: str, commands: list[list[str]]) -> bool:
     for argv in commands:
         if argv[: len(prefix)] != prefix or not needed.issubset(argv):
             continue
-        if {"--", "-h", "--help"} & set(argv) or any(re.search(r"[;|&#]", arg) for arg in argv):
+        if "--" in argv or not _is_command_example(argv) or any(re.search(r"[;|&#]", arg) for arg in argv):
             continue
         if flag == "--ref" and argv[len(prefix) : len(prefix) + 1] not in (
             ["avksp/agent-lifecycle-kit"],
@@ -314,7 +318,8 @@ def _missing_requirements(relative: str, text: str, required: tuple[str, ...]) -
     for item in required:
         name = item.strip("`")
         field = FIELD_VALUE.fullmatch(name)
-        if field or relative in PUBLIC_CONTRACT_PATHS or SCHEMA_NAME.fullmatch(name):
+        inline = item.startswith("`") and item.endswith("`") and item.count("`") == 2
+        if field or inline or relative in PUBLIC_CONTRACT_PATHS or SCHEMA_NAME.fullmatch(name):
             if tokens is None:
                 tokens = public_contract_tokens(text)
                 fields = _documented_fields(tokens)
@@ -328,7 +333,10 @@ def _missing_requirements(relative: str, text: str, required: tuple[str, ...]) -
         elif item.startswith("agent-lifecycle "):
             argv = shlex.split(item)[1:]
             flags = examples.get(item, set())
-            if not any(cmd[: len(argv)] == argv and flags.issubset(cmd) for cmd in invocations("agent-lifecycle")):
+            if not any(
+                cmd[: len(argv)] == argv and flags.issubset(cmd) and _is_command_example(cmd)
+                for cmd in invocations("agent-lifecycle")
+            ):
                 missing.append(item)
         elif item.startswith("validate_") and item.endswith(".py"):
             if scripts is None:
