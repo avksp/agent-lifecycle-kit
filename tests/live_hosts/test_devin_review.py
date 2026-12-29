@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from tools.live_hosts import devin_review as devin
 from tools.live_hosts import review_mesh_runner as runner
+from tools.live_hosts.review_mesh_owner import Capture, FileOwner
 
 from agent_lifecycle.accounting.journal import Journal
 from agent_lifecycle.adapter_sessions.external_jobs import external_job_attempt_path, run_external_job
@@ -344,15 +345,21 @@ class CaptureTests(unittest.TestCase):
 
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         calls = []
-        capture = root / "export"
+        private = root / "owner"
+        private.mkdir(mode=0o700)
+        scope = private / self.key.assignment
+        capture = scope / "capture/export"
+        restored = []
         request = self.job_request()
         attempt = external_job_attempt_path(request, job_root=root / "jobs")
         process = attempt / "process-receipt.json"
-        published = root / "result"
-        pins = root / "owner-pins"
+        published = scope / "import/result"
+        pins = scope / "capture/pins"
 
-        def reload_capture(**overrides):
-            fields = json.loads(pins.read_bytes())
+        def reload_capture(raw=None, **overrides):
+            if raw is None:
+                raw = Capture(pins.read_bytes(), capture.read_bytes())
+            fields = json.loads(raw.pins)
             fields["key"] = runner.Key(**fields["key"])
             model = fields["model"]
             model["route"] = runner.Route(**model["route"])
@@ -366,47 +373,29 @@ class CaptureTests(unittest.TestCase):
                 request=canonical_bytes(fields.pop("request")),
                 job_root=root / "jobs",
                 receipt=devin.Receipt(**fields),
-                export=capture.read_bytes(),
+                export=raw.export,
             )
-            return devin.recover_job(**{**args, **overrides})
+            observation = devin.recover_job(**{**args, **overrides})
+            restored.append(observation)
+            return observation
 
-        class Owner:
-            def acquire(self, key):
-                case.assertEqual(key, case.key)
-                if pins.exists() or attempt.exists():
-                    self.observation = reload_capture()
-                    return runner.Saved(key, self.observation, published.read_bytes() if published.exists() else None)
-                return runner.Start(key, self.invoke)
+        def dispatch(wire):
+            calls.append(wire)
+            case.assertEqual(wire, case.wire)
+            pin, view = case.run_stub(root, request)
+            case.assertEqual(view["result"]["verdict"], "PASS")
+            metadata = dict(
+                pin._asdict(),
+                view_digest=case.dispatch.view_digest,
+                operation_digest=case.dispatch.operation_digest,
+                request=request,
+                key=pin.key._asdict(),
+                model=dict(pin.model._asdict(), route=pin.model.route._asdict()),
+            )
+            return Capture(canonical_bytes(metadata), canonical_bytes(case.document))
 
-            def invoke(self, wire):
-                calls.append(wire)
-                case.assertEqual(wire, case.wire)
-                pin, view = case.run_stub(root, request)
-                case.assertEqual(view["result"]["verdict"], "PASS")
-                capture.write_bytes(canonical_bytes(case.document))
-                pins.write_bytes(
-                    canonical_bytes(
-                        dict(
-                            pin._asdict(),
-                            view_digest=case.dispatch.view_digest,
-                            operation_digest=case.dispatch.operation_digest,
-                            request=request,
-                            key=pin.key._asdict(),
-                            model=dict(pin.model._asdict(), route=pin.model.route._asdict()),
-                        )
-                    )
-                )
-                return reload_capture()
-
-            def save(self, key, observation):
-                case.assertEqual(key, case.key)
-                self.observation = observation
-
-            def publish(self, key, observation, result):
-                case.assertEqual(key, case.key)
-                case.assertEqual(observation, self.observation)
-                with published.open("xb") as stream:
-                    stream.write(result)
+        def new_owner():
+            return FileOwner(private, case.key, case.wire, lambda: True, lambda: not calls, dispatch, reload_capture)
 
         def execute(owner):
             return runner.run_assignment(
@@ -421,7 +410,7 @@ class CaptureTests(unittest.TestCase):
             patch.object(runner, "import_review_mesh_result", side_effect=RuntimeError),
             self.assertRaises(RuntimeError),
         ):
-            execute(Owner())
+            execute(new_owner())
         self.assertTrue(capture.exists())
         self.assertFalse(published.exists())
         # A reopened journal can prove past work without authorizing another launch.
@@ -439,14 +428,14 @@ class CaptureTests(unittest.TestCase):
         before = self.admission.journal.snapshot("run")
         self.assertEqual(before.active_reservations, 100)
         for _ in range(2):
-            owner = Owner()
+            owner = new_owner()
             result = execute(owner)
             self.assertEqual(result["status"], "FAIL")
             self.assertFalse(result["roundParticipation"]["eligible"])
         self.assertEqual(calls, [self.wire])
         self.assertEqual(self.admission.journal.snapshot("run"), before)
-        self.assertEqual(owner.observation.response, self.answer)
-        usage = json.loads(owner.observation.usage)
+        self.assertEqual(restored[-1].response, self.answer)
+        usage = json.loads(restored[-1].usage)
         self.assertEqual(usage["processReceiptDigest"], json.loads(process.read_bytes())["receiptDigest"])
         self.assertEqual(usage["inputTokens"], 15000)
         self.assertEqual(usage["cachedInputTokens"], 12000)
@@ -484,7 +473,7 @@ class CaptureTests(unittest.TestCase):
                 data = file.read_bytes()
                 file.unlink()
                 with self.assertRaises(LifecycleError):
-                    execute(Owner())
+                    execute(new_owner())
                 file.write_bytes(data)
                 file.chmod(0o600)
         self.assertEqual(calls, [self.wire])

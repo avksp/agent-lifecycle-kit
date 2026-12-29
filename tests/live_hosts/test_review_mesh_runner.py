@@ -1,106 +1,55 @@
-"""Host integration with a local fake owner. No real transport or budget."""
+"""Host custody with a synthetic adapter. No real transport or budget."""
 
-import sqlite3
+import json
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
 
 from tools.live_hosts import review_mesh_runner as runner
+from tools.live_hosts.review_mesh_owner import Capture, FileOwner
 
 from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest
-from agent_lifecycle.contracts.canonical import load_json_object
 from agent_lifecycle.review_mesh import build_review_mesh_assignment_packet, build_review_mesh_profile
 from tests.review_mesh.test_result_import import _raw_output
 
 LOCAL = runner.Route("fixture-host", "fixture-model", "high", False)
 
 
-class LocalOwner:
-    """Disposable single-scope fixture. Claim survives process loss and is never reissued."""
+class LocalOwner(FileOwner):
+    """Use synthetic capture bytes with the same custody as the host."""
 
-    def __init__(self, path):
-        self.path = path
+    def __init__(self, path, key, wire):
         self.now = 1
         self.expiry = 2
         self.capable = True
         self.isolated = True
         self.actual = LOCAL
         self.output = dict(_raw_output(), liveCallsStarted=False)
-        with closing(sqlite3.connect(path)) as db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY, packet TEXT, route TEXT, response BLOB, usage BLOB, observed TEXT, result BLOB)"
-            )
-            db.execute("CREATE TABLE IF NOT EXISTS calls(id TEXT PRIMARY KEY)")
 
-    def acquire(self, key):
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT packet,route,response,usage,observed,result FROM attempts WHERE id=?", (key.assignment,)
-            ).fetchone()
-            if row:
-                packet, route, response, usage, observed, result = row
-                if packet != key.packet or route != key.route or response is None:
-                    raise LifecycleError("uncertain", "Reconciliation required")
-                return runner.Saved(key, runner.Observation(response, usage, observed), result)
-            if self.now >= self.expiry or not self.capable or not self.isolated or key.route != LOCAL.digest():
-                raise LifecycleError("denied", "Cannot start")
-            db.execute("INSERT INTO attempts(id,packet,route) VALUES(?,?,?)", key)
-            return runner.Start(key, lambda packet: self.invoke(key, packet))
+        def admit():
+            return self.now < self.expiry and self.capable and self.isolated and key.route == LOCAL.digest()
 
-    def invoke(self, key, packet):
-        document = load_json_object(packet)
-        if (
-            document.get("packetDigest") != key.packet
-            or canonical_bytes(document) != packet
-            or canonical_digest({k: v for k, v in document.items() if k != "packetDigest"}) != key.packet
-            or document["assignment"]["assignmentDigest"] != key.assignment
-        ):
-            raise LifecycleError("denied", "Packet differs")
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            if self.now >= self.expiry or not self.capable or not self.isolated or key.route != LOCAL.digest():
-                raise LifecycleError("denied", "Admission expired")
-            change = db.execute(
-                "INSERT OR IGNORE INTO calls SELECT id FROM attempts WHERE id=? AND packet=? AND route=? AND response IS NULL",
-                key,
+        def dispatch(_wire):
+            with (path / "call").open("xb") as stream:
+                stream.write(b"1")
+            return Capture(
+                canonical_bytes({"route": self.actual.digest() if self.actual else None, "tokens": None}),
+                canonical_bytes(self.output),
             )
-            if change.rowcount != 1:
-                raise LifecycleError("denied", "Start unavailable")
-        return runner.Observation(
-            canonical_bytes(self.output), b'{"tokens":null}', self.actual.digest() if self.actual else None
-        )
 
-    def save(self, key, observation):
-        with closing(sqlite3.connect(self.path)) as db, db:
-            changed = db.execute(
-                "UPDATE attempts SET response=?,usage=?,observed=? WHERE id=? AND packet=? AND route=? AND response IS NULL",
-                (*observation, *key),
-            )
-            if changed.rowcount != 1:
-                raise LifecycleError("conflict", "Response already stored")
+        def restore(capture):
+            fields = json.loads(capture.pins)
+            return runner.Observation(capture.export, canonical_bytes({"tokens": fields["tokens"]}), fields["route"])
 
-    def publish(self, key, observation, result):
-        with closing(sqlite3.connect(self.path)) as db, db:
-            changed = db.execute(
-                "UPDATE attempts SET result=? WHERE id=? AND packet=? AND route=? AND response=? AND usage=? AND observed=? AND result IS NULL",
-                (result, *key, *observation),
-            )
-            if not changed.rowcount and db.execute(
-                "SELECT result FROM attempts WHERE id=? AND packet=? AND route=? AND response=? AND usage=? AND observed=?",
-                (*key, *observation),
-            ).fetchone() != (result,):
-                raise LifecycleError("conflict", "Different stored result")
+        super().__init__(path, key, wire, lambda: True, admit, dispatch, restore)
 
 
 class RunnerTests(unittest.TestCase):
     def setUp(self):
-        self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "test.db"
-        self.host = LocalOwner(self.path)
+        self.path = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.route = LOCAL
         self.profile = build_review_mesh_profile(independence_required=False)
         self.packet = build_review_mesh_assignment_packet(
@@ -115,10 +64,16 @@ class RunnerTests(unittest.TestCase):
             reviewer_model_identity_hash=LOCAL.identities()["modelIdentityHash"],
         )
         self.pin = self.packet["packetDigest"]
+        self.key = runner.Key(self.packet["assignment"]["assignmentDigest"], self.pin, self.route.digest())
+        self.scope = self.path / self.key.assignment
+        self.host = self.open_owner()
 
-    def execute(self):
+    def open_owner(self):
+        return LocalOwner(self.path, self.key, canonical_bytes(self.packet))
+
+    def execute(self, owner=None):
         return runner.run_assignment(
-            self.host,
+            owner or self.host,
             packet=canonical_bytes(self.packet),
             profile=canonical_bytes(self.profile),
             approved_digest=self.pin,
@@ -126,10 +81,75 @@ class RunnerTests(unittest.TestCase):
         )
 
     def counts(self):
-        with closing(sqlite3.connect(self.path)) as db:
-            return db.execute(
-                "SELECT (SELECT count(*) FROM calls),count(*),count(response),count(usage),count(result) FROM attempts"
-            ).fetchone()
+        return tuple(
+            int(path.is_file())
+            for path in (
+                self.path / "call",
+                self.scope / "claim",
+                self.scope / "capture/export",
+                self.scope / "capture/pins",
+                self.scope / "import/result",
+            )
+        )
+
+    def test_interrupted_capture_publication(self):
+        from agent_lifecycle.contracts import authority_io
+
+        original = authority_io._write_fd
+
+        def fault(fd, data, **kwargs):
+            if data == canonical_bytes(self.host.output):
+                original(fd, data[:8], **kwargs)
+                raise OSError("interrupted")
+            original(fd, data, **kwargs)
+
+        with patch.object(authority_io, "_write_fd", fault), self.assertRaises(LifecycleError):
+            self.execute()
+        self.host = self.open_owner()
+        with self.assertRaises(LifecycleError):
+            self.execute()
+        self.assertEqual(self.counts(), (1, 1, 0, 0, 0))
+
+    def test_interrupted_import_reuses_capture(self):
+        from agent_lifecycle.contracts import authority_io
+
+        original = authority_io._write_fd
+
+        def fault(fd, data, **kwargs):
+            if b'"resultDigest"' in data:
+                original(fd, data[:8], **kwargs)
+                raise OSError("interrupted")
+            original(fd, data, **kwargs)
+
+        with patch.object(authority_io, "_write_fd", fault), self.assertRaises(LifecycleError):
+            self.execute()
+        self.assertEqual(self.counts(), (1, 1, 1, 1, 0))
+        self.assertEqual(self.execute(self.open_owner()), self.execute(self.open_owner()))
+        self.assertEqual(self.counts(), (1, 1, 1, 1, 1))
+
+    def test_revoked_access_prevents_recovery(self):
+        self.execute()
+        self.host.access = lambda: False
+        with patch.object(self.host, "restore", side_effect=AssertionError), self.assertRaises(LifecycleError):
+            self.execute()
+
+    def test_concurrent_reimport(self):
+        with (
+            patch.object(runner, "import_review_mesh_result", side_effect=RuntimeError),
+            self.assertRaises(RuntimeError),
+        ):
+            self.execute()
+        barrier = Barrier(2)
+        original = FileOwner.publish
+
+        def publish(owner, *args):
+            barrier.wait(timeout=5)
+            return original(owner, *args)
+
+        with patch.object(FileOwner, "publish", publish), ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda owner: self.execute(owner), [self.open_owner(), self.open_owner()]))
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(self.counts(), (1, 1, 1, 1, 1))
 
     def test_competition(self):
         gate = Barrier(2)
@@ -137,9 +157,9 @@ class RunnerTests(unittest.TestCase):
         def run():
             gate.wait(timeout=5)
             try:
-                return self.execute()
+                return self.execute(self.open_owner())
             except LifecycleError as error:
-                self.assertEqual(error.code, "uncertain")
+                self.assertEqual(error.code, "review-start-uncertain")
                 return None
 
         with ThreadPoolExecutor(2) as pool:
@@ -158,13 +178,20 @@ class RunnerTests(unittest.TestCase):
         ):
             self.execute()
         self.assertEqual(self.counts(), (1, 1, 1, 1, 0))
-        self.host = LocalOwner(self.path)
+        self.host = self.open_owner()
         self.host.now = self.host.expiry
         self.assertEqual(self.execute(), self.execute())
         self.assertEqual(self.counts(), (1, 1, 1, 1, 1))
 
     def test_uncertain_after_call(self):
-        with patch.object(self.host, "save", side_effect=RuntimeError), self.assertRaises(RuntimeError):
+        with self.assertRaises(RuntimeError):
+
+            def fail(wire):
+                original(wire)
+                raise RuntimeError
+
+            original = self.host.dispatch
+            self.host.dispatch = fail
             self.execute()
         with self.assertRaises(LifecycleError):
             self.execute()
@@ -200,8 +227,13 @@ class RunnerTests(unittest.TestCase):
 
     def test_conflicting_saved_result_is_not_replaced(self):
         self.execute()
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("UPDATE attempts SET result=?", (b"{}",))
+        path = self.scope / "import/result"
+        changed = path.read_bytes() + b" "
+        path.write_bytes(changed)
+        with self.assertRaises(LifecycleError):
+            self.execute()
+        self.assertEqual(path.read_bytes(), changed)
+        path.write_bytes(b"{}")
         with self.assertRaises(LifecycleError):
             self.execute()
         self.assertEqual(self.counts(), (1, 1, 1, 1, 1))
@@ -231,14 +263,14 @@ class RunnerTests(unittest.TestCase):
         invoke(canonical_bytes(self.packet))
         with self.assertRaises(LifecycleError):
             invoke(canonical_bytes(self.packet))
-        self.assertEqual(self.counts(), (1, 1, 0, 0, 0))
+        self.assertEqual(self.counts(), (1, 1, 1, 1, 0))
 
     def test_unexpected_model_keeps_response_without_import_or_retry(self):
         self.host.actual = self.host.actual._replace(model="other")
         for _ in range(2):
             with self.assertRaisesRegex(LifecycleError, "Observed route"):
                 self.execute()
-            self.host = LocalOwner(self.path)
+            self.host = self.open_owner()
             self.assertEqual(self.counts(), (1, 1, 1, 1, 0))
 
     def test_pinned_host_model_and_live_permission_checked_before_acquisition(self):
@@ -251,8 +283,9 @@ class RunnerTests(unittest.TestCase):
     def test_replay_requires_observed_route(self):
         self.execute()
         for actual in (None, LOCAL._replace(host="other"), LOCAL._replace(effort="max"), LOCAL._replace(live=True)):
-            with closing(sqlite3.connect(self.path)) as db, db:
-                db.execute("UPDATE attempts SET observed=?", (actual.digest() if actual else None,))
+            (self.scope / "capture/pins").write_bytes(
+                canonical_bytes(dict(route=actual.digest() if actual else None, tokens=None))
+            )
             with self.assertRaisesRegex(LifecycleError, "Observed route"):
                 self.execute()
         self.assertEqual(self.counts(), (1, 1, 1, 1, 1))
@@ -277,8 +310,7 @@ class RunnerTests(unittest.TestCase):
         for name in (LOCAL.host, LOCAL.model):
             self.assertNotIn(name.encode(), canonical_bytes(self.packet))
             self.assertNotIn(name.encode(), canonical_bytes(result))
-        with closing(sqlite3.connect(self.path)) as db:
-            self.assertEqual(db.execute("SELECT usage FROM attempts").fetchone(), (b'{"tokens":null}',))
+        self.assertEqual(self.host.acquire(self.key).observation.usage, b'{"tokens":null}')
 
     def test_private_host_in_approved_reviewer_label_stops_before_claim(self):
         from agent_lifecycle.review_mesh.assignments import reviewer_packet_from_assignment
@@ -299,5 +331,5 @@ class RunnerTests(unittest.TestCase):
         for _ in range(2):
             with self.assertRaisesRegex(LifecycleError, "Private route"):
                 self.execute()
-            self.host = LocalOwner(self.path)
+            self.host = self.open_owner()
             self.assertEqual(self.counts(), (1, 1, 1, 1, 0))

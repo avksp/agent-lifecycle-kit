@@ -113,12 +113,9 @@ class Owner(Protocol):
         capabilities, authority, clock and funding
         and durably recording an uncertain attempt. Never reissue a lost start.
         The callback must check the approved packet, recheck admission and
-        consume its bound invocation once at dispatch.
+        consume its bound invocation once at dispatch. Persist the raw
+        response and usage evidence together before returning an observation.
         """
-        ...
-
-    def save(self, key: Key, observation: Observation) -> None:
-        """Persist private response and usage together once before any parsing."""
         ...
 
     def publish(self, key: Key, observation: Observation, result: bytes) -> None:
@@ -265,7 +262,6 @@ def run_assignment(
         raise LifecycleError("review-host-attempt-invalid", "Expected the bound host attempt")
     if isinstance(attempt, Start):
         observation = attempt.invoke(wire)
-        owner.save(key, observation)
         previous = None
     else:
         observation = attempt.observation
