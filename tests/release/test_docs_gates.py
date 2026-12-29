@@ -551,20 +551,27 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         self.assertIn("never mandatory by installation", english_reference)
         self.assertIn("не делают Review Mesh обязательным", russian_reference)
 
-    def test_plugin_update_guidance_covers_pinned_codex_and_claude_flows(self) -> None:
-        for relative_path in (
-            "docs/adapters/install.md",
-            "docs/ru/adapters/install.md",
-            "docs/reference/plugin-publication.md",
-            "docs/ru/reference/plugin-publication.md",
-        ):
-            with self.subTest(path=relative_path):
-                text = (ROOT / relative_path).read_text(encoding="utf-8")
-                self.assertIn("codex plugin marketplace remove agent-lifecycle-kit", text)
-                self.assertIn("--ref vX.Y.Z", text)
-                self.assertIn("codex plugin marketplace upgrade", text)
-                self.assertIn("claude plugin marketplace update agent-lifecycle-kit", text)
-                self.assertIn("claude plugin update agent-lifecycle-kit@agent-lifecycle-kit", text)
+    def test_install_and_update_commands_require_exact_fenced_arguments(self) -> None:
+        from manual_contracts import DOC_RULES, INSTALL_COMMANDS, PLUGIN_UPDATE, UPDATE_COMMANDS
+        from validate_manuals import _missing_requirements
+
+        rules = dict(DOC_RULES)
+        for language in ("", "ru/"):
+            self.assertLessEqual(set(INSTALL_COMMANDS), set(rules[f"docs/{language}guides/install-and-first-run.md"]))
+            for path in ("adapters/install.md", "reference/plugin-publication.md"):
+                self.assertLessEqual(set(PLUGIN_UPDATE), set(rules[f"docs/{language}{path}"]))
+        for item in (*INSTALL_COMMANDS, *UPDATE_COMMANDS):
+            with self.subTest(command=item):
+                valid = f"```sh\n{item}  # user's note\n```"
+                self.assertEqual(_missing_requirements("manual.md", valid, (item,)), [])
+                for invalid in (
+                    item,
+                    f"```sh\n{item}-other\n```",
+                    f"```sh\n{item} --help\n```",
+                    f"```sh\n{item}#other\n```",
+                    f'```sh\n{item} "#other"\n```',
+                ):
+                    self.assertEqual(_missing_requirements("manual.md", invalid, (item,)), [item])
 
     def test_comparison_and_cli_cover_current_strategy_surface(self) -> None:
         comparisons = (

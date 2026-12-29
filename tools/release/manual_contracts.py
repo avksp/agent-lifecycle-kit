@@ -11,6 +11,20 @@ def pair(path: str, *common: str, en: tuple[str, ...] = (), ru: tuple[str, ...] 
     return (f"docs/{path}", common + en), (f"docs/ru/{path}", common + ru)
 
 
+INSTALL_COMMANDS = (
+    "git clone https://github.com/avksp/agent-lifecycle-kit.git",
+    "python3 -m venv .venv",
+    "python -m agent_lifecycle version",
+    "codex plugin add agent-lifecycle-kit@agent-lifecycle-kit",
+    "claude plugin install agent-lifecycle-kit@agent-lifecycle-kit",
+)
+UPDATE_COMMANDS = (
+    "codex plugin marketplace remove agent-lifecycle-kit",
+    "claude plugin marketplace update agent-lifecycle-kit",
+    "claude plugin update agent-lifecycle-kit@agent-lifecycle-kit",
+)
+PLUGIN_UPDATE = (*UPDATE_COMMANDS, "--ref vX.Y.Z", "`codex plugin marketplace upgrade`")
+
 CLI_EXAMPLES = {
     "agent-lifecycle start": {"--adapter", "--file"},
     "agent-lifecycle tier resolve": {"--request"},
@@ -322,14 +336,10 @@ DOC_RULES: tuple[Manual, ...] = (
     ),
     *pair(
         "guides/install-and-first-run.md",
-        "git clone https://github.com/avksp/agent-lifecycle-kit.git",
-        "python3 -m venv .venv",
-        "python -m agent_lifecycle version",
+        *INSTALL_COMMANDS,
         "agent-lifecycle version",
         "agent-lifecycle diagnose --no-install-plans",
         "agent-lifecycle start",
-        "codex plugin",
-        "claude plugin",
         "agent-workflow-orchestrator",
         "`PASS`",
         "`REVIEW_REQUIRED`",
@@ -850,10 +860,7 @@ DOC_RULES: tuple[Manual, ...] = (
         "`agent-adapter-session-receipt.v1`",
         "`managedLaunch.status: WRAPPER_ONLY`",
         "`docs/adapters/managed-session-support.md`",
-        "codex plugin marketplace remove agent-lifecycle-kit",
-        "--ref vX.Y.Z",
-        "claude plugin marketplace update agent-lifecycle-kit",
-        "claude plugin update agent-lifecycle-kit@agent-lifecycle-kit",
+        *PLUGIN_UPDATE,
         "Restart the host session",
     ),
     manual(
@@ -874,10 +881,7 @@ DOC_RULES: tuple[Manual, ...] = (
         "`agent-adapter-session-receipt.v1`",
         "`managedLaunch.status: WRAPPER_ONLY`",
         "`docs/ru/adapters/managed-session-support.md`",
-        "codex plugin marketplace remove agent-lifecycle-kit",
-        "--ref vX.Y.Z",
-        "claude plugin marketplace update agent-lifecycle-kit",
-        "claude plugin update agent-lifecycle-kit@agent-lifecycle-kit",
+        *PLUGIN_UPDATE,
         "перезапустите сессию хоста",
     ),
     manual(
@@ -894,10 +898,7 @@ DOC_RULES: tuple[Manual, ...] = (
     *pair(
         "reference/plugin-publication.md",
         "agent-publication-manifest.v1",
-        "codex plugin marketplace remove agent-lifecycle-kit",
-        "`codex plugin marketplace upgrade`",
-        "claude plugin marketplace update agent-lifecycle-kit",
-        "claude plugin update agent-lifecycle-kit@agent-lifecycle-kit",
+        *PLUGIN_UPDATE,
         en=("Restart the host session",),
         ru=("перезапустите сессию хоста",),
     ),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import re
 import shlex
@@ -13,10 +14,12 @@ from typing import Any
 from manual_contracts import (
     CLI_EXAMPLES,
     DOC_RULES,
+    INSTALL_COMMANDS,
     OPTION_COMMANDS,
     OPTION_PROGRAMS,
     OPTIONAL_DOC_RULE_PATHS,
     PUBLIC_CONTRACT_PATHS,
+    UPDATE_COMMANDS,
 )
 from release_common import file_identity, write_json
 
@@ -172,6 +175,7 @@ def main() -> int:
     return 0 if not blockers else 1
 
 
+SHELL_COMMENT = re.compile(r"[ \t]*#")
 FIELD_VALUE = re.compile(r"([\w.]+)[ \t]*:[ \t]*([\w-]+)")
 SCHEMA_NAME = re.compile(r"(?:agent|adapter)-[a-z0-9-]+\.v[0-9]+")
 
@@ -188,7 +192,18 @@ def documented_commands(text: str, executable: str = "agent-lifecycle") -> Itera
                 if continuation is None:
                     raise ValueError(f"Dangling continuation on line {number}")
                 line = line[:-1] + continuation[1]
-            yield number, shlex.split(line, comments=True)[1:]
+            # A shell comment starts at a word boundary, never inside a package name.
+            stream = io.StringIO(line)
+            lexer = shlex.shlex(stream, posix=True)
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            args = []
+            while not SHELL_COMMENT.match(line, stream.tell()):
+                word = lexer.get_token()
+                if word is None:
+                    break
+                args.append(word)
+            yield number, args[1:]
 
 
 def public_contract_tokens(text: str) -> set[str]:
@@ -351,6 +366,10 @@ def _missing_requirements(relative: str, text: str, required: tuple[str, ...]) -
         elif item.startswith("--"):
             program = OPTION_PROGRAMS.get(item.split()[0], "agent-lifecycle")
             if not _shows_option(relative, item, invocations(program)):
+                missing.append(item)
+        elif item in INSTALL_COMMANDS or item in UPDATE_COMMANDS:
+            executable, *arguments = shlex.split(item)
+            if arguments not in invocations(executable):
                 missing.append(item)
         elif item.startswith("agent-lifecycle "):
             argv = shlex.split(item)[1:]
