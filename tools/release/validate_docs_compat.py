@@ -192,30 +192,20 @@ DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "инструмент не запускаются",
         ),
     ),
-    (
-        "docs/reference/security-analysis-profile.md",
+    *paired_rules(
+        "reference/security-analysis-profile.md",
         (
             "agent-lifecycle quality security-profile",
             "agent-lifecycle import security-findings",
             "trusted: false",
             "authorityClaimed: false",
             "security-analysis-verification-required",
-            "host-process calls are disabled",
         ),
+        en=("host-process calls are disabled",),
+        ru=("вызовы модели, сети и процессов хоста по умолчанию запрещены",),
     ),
-    (
-        "docs/ru/reference/security-analysis-profile.md",
-        (
-            "agent-lifecycle quality security-profile",
-            "agent-lifecycle import security-findings",
-            "trusted: false",
-            "authorityClaimed: false",
-            "security-analysis-verification-required",
-            "вызовы модели, сети и процессов хоста по умолчанию запрещены",
-        ),
-    ),
-    (
-        "docs/reference/release-accounting.md",
+    *paired_rules(
+        "reference/release-accounting.md",
         (
             "agent-phase-resource-input.v1",
             "agent-phase-resource-measurement.v1",
@@ -226,28 +216,18 @@ DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "elapsedWallMs",
             "computeMs",
             "NON_ADDITIVE_SCOPE",
+        ),
+        en=(
             "never becomes `ATTESTED`",
             "cannot accept a task",
         ),
-    ),
-    (
-        "docs/ru/reference/release-accounting.md",
-        (
-            "agent-phase-resource-input.v1",
-            "agent-phase-resource-measurement.v1",
-            "agent-release-accounting.v1",
-            "metrics phase-resources",
-            "metrics release-accounting",
-            "UNAVAILABLE",
-            "elapsedWallMs",
-            "computeMs",
-            "NON_ADDITIVE_SCOPE",
+        ru=(
             "не превращается в `ATTESTED`",
             "не принимает задачу",
         ),
     ),
-    (
-        "docs/reference/review-efficiency.md",
+    *paired_rules(
+        "reference/review-efficiency.md",
         (
             "agent-lifecycle metrics audit-efficiency",
             "agent-audit-efficiency-input.v1",
@@ -258,28 +238,18 @@ DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "UNAVAILABLE",
             "NO_COMPARISON",
             "29,195,208",
+        ),
+        en=(
             "Release 2.12 delta-audit baseline",
             "FULL_AUDIT",
         ),
-    ),
-    (
-        "docs/ru/reference/review-efficiency.md",
-        (
-            "agent-lifecycle metrics audit-efficiency",
-            "agent-audit-efficiency-input.v1",
-            "agent-audit-efficiency-report.v1",
-            "qualityFloorPreserved: true",
-            "advisoryOnly: true",
-            "autoApply: false",
-            "UNAVAILABLE",
-            "NO_COMPARISON",
-            "29,195,208",
+        ru=(
             "baseline дельта-аудита Release 2.12",
             "FULL_AUDIT",
         ),
     ),
-    (
-        "docs/reference/evidence-independence.md",
+    *paired_rules(
+        "reference/evidence-independence.md",
         (
             "agent-independence-requirement.v1",
             "agent-independent-evidence.v1",
@@ -287,27 +257,20 @@ DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "agent-statistical-evidence-set.v1",
             "agent-statistical-evidence-validation.v1",
             "statistical-check",
+        ),
+        en=(
             "150 samples",
             "300 samples",
             "10,000",
         ),
-    ),
-    (
-        "docs/ru/reference/evidence-independence.md",
-        (
-            "agent-independence-requirement.v1",
-            "agent-independent-evidence.v1",
-            "agent-statistical-evidence-requirement.v1",
-            "agent-statistical-evidence-set.v1",
-            "agent-statistical-evidence-validation.v1",
-            "statistical-check",
+        ru=(
             "150 примеров",
             "300 примеров",
             "10 000",
         ),
     ),
-    (
-        "docs/guides/phase-session-handoff.md",
+    *paired_rules(
+        "guides/phase-session-handoff.md",
         (
             "plan snapshot",
             "plan handoff",
@@ -317,21 +280,12 @@ DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "workflow task-result",
             "implementationAuthorized: false",
             "proofAuthority",
+        ),
+        en=(
             "raw transcript",
             "Do not reduce review, security, architecture or quality gates",
         ),
-    ),
-    (
-        "docs/ru/guides/phase-session-handoff.md",
-        (
-            "plan snapshot",
-            "plan handoff",
-            "context checkpoint",
-            "context restore",
-            "workflow task-snapshot",
-            "workflow task-result",
-            "implementationAuthorized: false",
-            "proofAuthority",
+        ru=(
             "полный transcript",
             "Не снижайте review, security, architecture или quality gates",  # noqa: RUF001
         ),
@@ -442,8 +396,8 @@ DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "agent-guided-action-receipt.v1",
         ),
     ),
-    (
-        "docs/reference/project-workflow-profile.md",
+    *paired_rules(
+        "reference/project-workflow-profile.md",
         (
             "agent-project-workflow-profile.v1",
             "agent-effective-project-workflow-profile.v1",
@@ -452,26 +406,18 @@ DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "project profile check",
             "--project-profile",
             "--no-project-profile",
+        ),
+        en=(
             "frozen plan and matching lock",
             "provider, account, credential, secret",
         ),
-    ),
-    (
-        "docs/ru/reference/project-workflow-profile.md",
-        (
-            "agent-project-workflow-profile.v1",
-            "agent-effective-project-workflow-profile.v1",
-            "agent-guided-action-receipt.v1",
-            "project profile init",
-            "project profile check",
-            "--project-profile",
-            "--no-project-profile",
+        ru=(
             "зафиксированный план и соответствующий lock-файл",
             "провайдере, аккаунте, учётных данных",
         ),
     ),
-    (
-        "docs/reference/project-domain-language.md",
+    *paired_rules(
+        "reference/project-domain-language.md",
         (
             "agent-project-domain-language.v1",
             "agent-project-domain-language-validation.v1",
@@ -480,21 +426,13 @@ DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "project language check",
             "project language audit",
             "--language-before",
+        ),
+        en=(
             "read-only",
             "qualification",
             "does not grant write authority",
         ),
-    ),
-    (
-        "docs/ru/reference/project-domain-language.md",
-        (
-            "agent-project-domain-language.v1",
-            "agent-project-domain-language-validation.v1",
-            "agent-project-domain-language-delta.v1",
-            "agent-project-domain-language-audit.v1",
-            "project language check",
-            "project language audit",
-            "--language-before",
+        ru=(
             "только для чтения",
             "qualification",
             "не выдаёт полномочия записи",
@@ -519,21 +457,18 @@ DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     ("docs/reference/public-contracts.md", PUBLIC_CONTRACTS),
-    (
-        "docs/reference/public-locators-and-redaction.md",
+    *paired_rules(
+        "reference/public-locators-and-redaction.md",
         (
             "agent-public-evidence-locator.v1",
             "HTTP(S)",
+        ),
+        en=(
             "does not fetch the URL",
             "local absolute paths",
             "Review Mesh",
         ),
-    ),
-    (
-        "docs/ru/reference/public-locators-and-redaction.md",
-        (
-            "agent-public-evidence-locator.v1",
-            "HTTP(S)",
+        ru=(
             "не загружает URL",
             "локальные абсолютные пути",
             "Review Mesh",
@@ -561,8 +496,8 @@ DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "risk-aware-execution.md",
         ),
     ),
-    (
-        "docs/reference/host-local-token-accounting.md",
+    *paired_rules(
+        "reference/host-local-token-accounting.md",
         (
             "adapter-local-usage-normalizer.v1",
             "agent-lifecycle-model-usage-receipt.v1",
@@ -573,57 +508,39 @@ DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "status: ATTESTED",
             "usage_normalizer.py",
             "validate_host_usage_normalizers.py",
-            "one-token-per-source-byte",
         ),
+        en=("one-token-per-source-byte",),
+        ru=("один токен на каждый байт",),
     ),
-    (
-        "docs/ru/reference/host-local-token-accounting.md",
-        (
-            "adapter-local-usage-normalizer.v1",
-            "agent-lifecycle-model-usage-receipt.v1",
-            "UNSUPPORTED",
-            "FIXTURE_ONLY",
-            "QUALIFIED",
-            "source: host",
-            "status: ATTESTED",
-            "usage_normalizer.py",
-            "validate_host_usage_normalizers.py",
-            "один токен на каждый байт",
-        ),
-    ),
-    (
-        "docs/reference/risk-aware-execution.md",
+    *paired_rules(
+        "reference/risk-aware-execution.md",
         (
             "agent-risk-execution-profile.v1",
             "--risk-profile-out",
             "workflow task-start",
             "--risk-profile",
             "usage.invocations",
+        ),
+        en=(
             "advisory only",
             "does not call a model or launch an adapter host",
         ),
-    ),
-    (
-        "docs/ru/reference/risk-aware-execution.md",
-        (
-            "agent-risk-execution-profile.v1",
-            "--risk-profile-out",
-            "workflow task-start",
-            "--risk-profile",
-            "usage.invocations",
+        ru=(
             "рекомендацией",
             "не вызывает модель",
             "не запускает внешний инструмент",
         ),
     ),
-    (
-        "docs/reference/execution-strategy.md",
+    *paired_rules(
+        "reference/execution-strategy.md",
         (
             "agent-lifecycle strategy resolve",
             "`agent-execution-strategy.v1`",
             "DEFERRED_UNTIL_FREEZE",
             "agent-lifecycle task compile-small",
             "agent-lifecycle benchmark compare",
+        ),
+        en=(
             "Automatic adoption eligibility",
             "no measurement gaps",
             "automaticAdoptionEligible",
@@ -633,15 +550,7 @@ DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "modelCallsStarted: false",
             "RELEASE_FULL",
         ),
-    ),
-    (
-        "docs/ru/reference/execution-strategy.md",
-        (
-            "agent-lifecycle strategy resolve",
-            "`agent-execution-strategy.v1`",
-            "DEFERRED_UNTIL_FREEZE",
-            "agent-lifecycle task compile-small",
-            "agent-lifecycle benchmark compare",
+        ru=(
             "Пригодность для автоматического принятия",
             "отсутствия пробелов в измерениях",
             "automaticAdoptionEligible",
@@ -665,8 +574,8 @@ DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "provider/model leaderboards",
         ),
     ),
-    (
-        "docs/reference/external-memory.md",
+    *paired_rules(
+        "reference/external-memory.md",
         (
             "`agent-external-context-import-receipt.v1`",
             "`sourceOfTruth: false`",
@@ -676,8 +585,9 @@ DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "`providerApiCallsStarted: false`",
             "agent-lifecycle context external-import",
             "agent-lifecycle context episode-retrieve",
-            "cannot satisfy evidence, review or final proof requirements",
         ),
+        en=("cannot satisfy evidence, review or final proof requirements",),
+        ru=("не закрывает требования по доказательствам",),
     ),
 )
 DOC_RULES += DOC_RULES_REMAINDER
@@ -787,12 +697,19 @@ def main() -> int:
     return 0 if not blockers else 1
 
 
+SCHEMA_NAME = re.compile(r"(?:agent|adapter)-[a-z0-9-]+\.v[0-9]+")
+
+
 def public_contract_tokens(text: str) -> set[str]:
-    """Read single-backtick names from the public contract manuals."""
+    """Read single-backtick names from a manual."""
     tokens: set[str] = set()
     fence = ""
     delimiter = ""
     for line in text.splitlines():
+        # Only the manual's own prose can declare a name. Ignore quoted
+        # examples and indented code, including tab-indented lines.
+        if line.expandtabs(4).startswith("    ") or line.lstrip().startswith(">"):
+            continue
         stripped = line.strip()
         if fence:
             if stripped.startswith(fence) and not stripped.strip(fence[0]):
@@ -802,7 +719,7 @@ def public_contract_tokens(text: str) -> set[str]:
             fence = opening[0]
             continue
         start = None
-        for marker in re.finditer(r"<!--|-->|`+", line):
+        for marker in re.finditer(r"\\[\\`]|<!--|-->|`+", line):
             if delimiter:
                 if marker[0] == delimiter:
                     if delimiter == "`" and start is not None:
@@ -817,14 +734,18 @@ def public_contract_tokens(text: str) -> set[str]:
 
 
 def _missing_requirements(relative: str, text: str, required: tuple[str, ...]) -> list[str]:
-    if relative in PUBLIC_CONTRACT_PATHS:
-        tokens = public_contract_tokens(text)
-        return [item for item in required if item not in tokens]
+    tokens: set[str] | None = None
     examples = CLI_EXAMPLES if relative in {"docs/reference/cli.md", "docs/ru/reference/cli.md"} else {}
     commands: list[list[str]] | None = None
     missing = []
     for item in required:
-        if item.startswith("agent-lifecycle "):
+        name = item.strip("`")
+        if relative in PUBLIC_CONTRACT_PATHS or SCHEMA_NAME.fullmatch(name):
+            if tokens is None:
+                tokens = public_contract_tokens(text)
+            if f"`{name}`" not in tokens:
+                missing.append(item)
+        elif item.startswith("agent-lifecycle "):
             if commands is None:
                 try:
                     commands = [argv for _, argv in documented_commands(text)]

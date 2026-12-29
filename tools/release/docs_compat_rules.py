@@ -5,8 +5,10 @@ import shlex
 from collections.abc import Iterator
 
 
-def paired_rules(path: str, requirements: tuple[str, ...]) -> tuple[tuple[str, tuple[str, ...]], ...]:
-    return ((f"docs/{path}", requirements), (f"docs/ru/{path}", requirements))
+def paired_rules(
+    path: str, requirements: tuple[str, ...], *, en: tuple[str, ...] = (), ru: tuple[str, ...] = ()
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    return ((f"docs/{path}", requirements + en), (f"docs/ru/{path}", requirements + ru))
 
 
 def documented_commands(text: str) -> Iterator[tuple[int, list[str]]]:
@@ -32,20 +34,6 @@ CLI_EXAMPLES = {
 
 
 DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
-    (
-        "docs/ru/reference/external-memory.md",
-        (
-            "`agent-external-context-import-receipt.v1`",
-            "`sourceOfTruth: false`",
-            "`rawContentStored: false`",
-            "`modelCallsStarted: false`",
-            "`networkCallsStarted: false`",
-            "`providerApiCallsStarted: false`",
-            "agent-lifecycle context external-import",
-            "agent-lifecycle context episode-retrieve",
-            "не закрывает требования по доказательствам",
-        ),
-    ),
     *paired_rules(
         "reference/small-model-packets.md",
         (
@@ -58,28 +46,22 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "write scope",
         ),
     ),
-    (
-        "docs/reference/adaptive-lifecycle-policy.md",
+    *paired_rules(
+        "reference/adaptive-lifecycle-policy.md",
         (
             "`agent-lifecycle-quality-floor-decision.v1`",
             "`agent-adaptive-lifecycle-policy-decision.v1`",
             "agent-lifecycle policy adaptive-decision",
             "agent-lifecycle policy adaptive-check",
             "tokens-and-resources",
+        ),
+        en=(
             "`monetaryFieldsUsed` is always `false`",
             "quality floor",
             "quality-cost learning",
             "Failure signals",
         ),
-    ),
-    (
-        "docs/ru/reference/adaptive-lifecycle-policy.md",
-        (
-            "`agent-lifecycle-quality-floor-decision.v1`",
-            "`agent-adaptive-lifecycle-policy-decision.v1`",
-            "agent-lifecycle policy adaptive-decision",
-            "agent-lifecycle policy adaptive-check",
-            "tokens-and-resources",
+        ru=(
             "`monetaryFieldsUsed: false`",
             "quality floor",
         ),
@@ -215,46 +197,39 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "`agent-worktree-writeback-receipt.v1`",
         ),
     ),
-    (
-        "docs/reference/adapter-event-capture.md",
+    *paired_rules(
+        "reference/adapter-event-capture.md",
         (
             "`adapter-event-stream`",
             "`agent-adapter-event.v1`",
             "`agent-adapter-event-stream-receipt.v1`",
+        ),
+        en=(
             "`agent-adapter-event-capture-validation.v1`",
             "`adapter-owned`",
             "Hook ownership",
             "Adapter event capture matrix",
             "fails closed",
         ),
-    ),
-    (
-        "docs/ru/reference/adapter-event-capture.md",
-        (
-            "`adapter-event-stream`",
-            "`agent-adapter-event.v1`",
-            "`agent-adapter-event-stream-receipt.v1`",
+        ru=(
             "`adapter-owned`",
             "Владелец настройки hook",
             "матрице захвата событий адаптеров",
         ),
     ),
-    (
-        "docs/adapters/event-capture-matrix.md",
+    *paired_rules(
+        "adapters/event-capture-matrix.md",
         (
             "`agent-adapter-event.v1`",
             "`agent-adapter-event-stream-receipt.v1`",
+        ),
+        en=(
             "Hook ownership",
             "`adapter-owned`",
             "conformance/adapters/codex/event-stream-receipt.json",
             "conformance/adapters/qwen-code/event-stream-receipt.json",
         ),
-    ),
-    (
-        "docs/ru/adapters/event-capture-matrix.md",
-        (
-            "`agent-adapter-event.v1`",
-            "`agent-adapter-event-stream-receipt.v1`",
+        ru=(
             "Владелец настройки",
             "`adapter-owned`",
             "conformance/adapters/codex/event-stream-receipt.json",
@@ -293,8 +268,8 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "agent-lifecycle diagnostics bundle",
         ),
     ),
-    (
-        "docs/reference/read-only-status-view.md",
+    *paired_rules(
+        "reference/read-only-status-view.md",
         (
             "`agent-readonly-status-view.v1`",
             "`agent-workflow-event-feed.v1`",
@@ -302,6 +277,8 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "`agent-lifecycle-progress-watch.v1`",
             "`agent-change-summary-receipt.v1`",
             "`agent-progress-bridge-receipt.v1`",
+        ),
+        en=(
             "not source of truth",
             "small local model",
             "agent-lifecycle report status-view",
@@ -313,16 +290,7 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "--terminal",
             "host-specific telemetry",
         ),
-    ),
-    (
-        "docs/ru/reference/read-only-status-view.md",
-        (
-            "`agent-readonly-status-view.v1`",
-            "`agent-workflow-event-feed.v1`",
-            "`agent-lifecycle-progress-view.v1`",
-            "`agent-lifecycle-progress-watch.v1`",
-            "`agent-change-summary-receipt.v1`",
-            "`agent-progress-bridge-receipt.v1`",
+        ru=(
             "не является источником правды",
             "agent-lifecycle report progress-bridge",
             "--watch",
@@ -374,8 +342,8 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "Исторические подтверждения остаются",
         ),
     ),
-    (
-        "docs/reference/external-verification-checks.md",
+    *paired_rules(
+        "reference/external-verification-checks.md",
         (
             "agent-lifecycle quality external-check",
             "import-boundaries",
@@ -383,29 +351,22 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "declared-dependencies",
             "UNAVAILABLE",
             "authorityClaimed",
+        ),
+        en=(
             "shell-free",
             "Raw stdout and stderr are not persisted",
             "source snapshot",
             "frozen plan",
         ),
-    ),
-    (
-        "docs/ru/reference/external-verification-checks.md",
-        (
-            "agent-lifecycle quality external-check",
-            "import-boundaries",
-            "module-dependencies",
-            "declared-dependencies",
-            "UNAVAILABLE",
-            "authorityClaimed",
+        ru=(
             "без оболочки",
             "Сырые stdout и stderr не сохраняются",
             "снимок исходного дерева",
             "зафиксированный план",
         ),
     ),
-    (
-        "docs/reference/external-tool-jobs.md",
+    *paired_rules(
+        "reference/external-tool-jobs.md",
         (
             "agent-external-job-request.v1",
             "adapter external-job run",
@@ -419,26 +380,13 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "productionPromotionClaimed: false",
             "ALK_EXTERNAL_JOB_ARTIFACT_DIR",
             "cancelGraceSeconds * 3",
+        ),
+        en=(
             "shell-free",
             "Ordinary workflows do not allocate external-job state",
             "provider client",
         ),
-    ),
-    (
-        "docs/ru/reference/external-tool-jobs.md",
-        (
-            "agent-external-job-request.v1",
-            "adapter external-job run",
-            "QUEUED",
-            "EXPIRED",
-            ".alk/external-jobs",
-            "0700",
-            "0600",
-            "NO_FINAL_VERDICT",
-            "authorityClaimed: false",
-            "productionPromotionClaimed: false",
-            "ALK_EXTERNAL_JOB_ARTIFACT_DIR",
-            "cancelGraceSeconds * 3",
+        ru=(
             "без оболочки",
             "Обычный workflow не создаёт состояние внешнего задания",
             "клиента провайдера",
@@ -540,30 +488,20 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "[Qwen Code](qwen-code.md)",
         ),
     ),
-    (
-        "docs/reference/plugin-publication.md",
+    *paired_rules(
+        "reference/plugin-publication.md",
         (
             "agent-publication-manifest.v1",
             "codex plugin marketplace remove agent-lifecycle-kit",
             "codex plugin marketplace upgrade",
             "claude plugin marketplace update agent-lifecycle-kit",
             "claude plugin update agent-lifecycle-kit@agent-lifecycle-kit",
-            "Restart the host session",
         ),
+        en=("Restart the host session",),
+        ru=("перезапустите сессию хоста",),
     ),
-    (
-        "docs/ru/reference/plugin-publication.md",
-        (
-            "agent-publication-manifest.v1",
-            "codex plugin marketplace remove agent-lifecycle-kit",
-            "codex plugin marketplace upgrade",
-            "claude plugin marketplace update agent-lifecycle-kit",
-            "claude plugin update agent-lifecycle-kit@agent-lifecycle-kit",
-            "перезапустите сессию хоста",
-        ),
-    ),
-    (
-        "docs/reference/automatic-progress-bridge.md",
+    *paired_rules(
+        "reference/automatic-progress-bridge.md",
         (
             "`agent-progress-bridge-receipt.v1`",
             "`agent-progress-bridge-config.v1`",
@@ -572,20 +510,12 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "tokenSpendForProgress: false",
             "hostTelemetryParsedInCore: false",
             "agent-lifecycle report progress-bridge",
+        ),
+        en=(
             "does not infer missing counts",
             "Host adapters remain responsible",
         ),
-    ),
-    (
-        "docs/ru/reference/automatic-progress-bridge.md",
-        (
-            "`agent-progress-bridge-receipt.v1`",
-            "`agent-progress-bridge-config.v1`",
-            "readOnly: true",
-            "modelCallsStarted: false",
-            "tokenSpendForProgress: false",
-            "hostTelemetryParsedInCore: false",
-            "agent-lifecycle report progress-bridge",
+        ru=(
             "не вычисляет токены",
             "Адаптеры хостов отвечают",
         ),
@@ -827,8 +757,8 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "приводит к отказу",
         ),
     ),
-    (
-        "docs/reference/review-mesh.md",
+    *paired_rules(
+        "reference/review-mesh.md",
         (
             "`agent-review-mesh-profile.v1`",
             "`agent-review-mesh-assignment.v1`",
@@ -840,6 +770,8 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "leader-draft-multi-review",
             "parallel-research-synthesis",
             "implementation-audit-panel",
+        ),
+        en=(
             "several independent AI models",
             "different adapter/model binding",
             "any available bindings",
@@ -858,20 +790,7 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "NO_FINAL_VERDICT",
             "Reviewer text never becomes argv",
         ),
-    ),
-    (
-        "docs/ru/reference/review-mesh.md",
-        (
-            "`agent-review-mesh-profile.v1`",
-            "`agent-review-mesh-assignment.v1`",
-            "`agent-review-mesh-result.v1`",
-            "`agent-review-mesh-synthesis.v1`",
-            "`agent-review-mesh-quorum-receipt.v1`",
-            "`agent-review-mesh-quorum-validation.v1`",
-            "`agent-review-mesh-prepare-receipt.v1`",
-            "leader-draft-multi-review",
-            "parallel-research-synthesis",
-            "implementation-audit-panel",
+        ru=(
             "несколькими моделями ИИ",
             "отдельную связку адаптера и модели",
             "любые доступные",
@@ -934,8 +853,8 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "Матрица показывает точный способ работы",
         ),
     ),
-    (
-        "docs/reference/neutrality.md",
+    *paired_rules(
+        "reference/neutrality.md",
         (
             "`tracked-release`",
             "git ls-files -z --stage --cached",
@@ -943,37 +862,22 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "`localArtifactRoots`",
             "`recoveredReadRaces`",
             "`deprecatedScope: true`",
-            "without following",
         ),
+        en=("without following",),
+        ru=("без перехода к цели",),
     ),
-    (
-        "docs/ru/reference/neutrality.md",
-        (
-            "`tracked-release`",
-            "git ls-files -z --stage --cached",
-            "--include-local-artifacts",
-            "`localArtifactRoots`",
-            "`recoveredReadRaces`",
-            "`deprecatedScope: true`",
-            "без перехода к цели",
-        ),
-    ),
-    (
-        "docs/reference/source-of-truth.md",
+    *paired_rules(
+        "reference/source-of-truth.md",
         (
             "`CHANGELOG.md`",
             "GitHub Releases",
             "`release/candidate/`",
+        ),
+        en=(
             "ignored generated output",
             "never become source authority",
         ),
-    ),
-    (
-        "docs/ru/reference/source-of-truth.md",
-        (
-            "`CHANGELOG.md`",
-            "GitHub Releases",
-            "`release/candidate/`",
+        ru=(
             "игнорируемый генерируемый инвентарь",
             "не являются источником",
         ),
@@ -1008,12 +912,14 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "GitHub Releases",
         ),
     ),
-    (
-        "docs/reference/reference-task-evaluation.md",
+    *paired_rules(
+        "reference/reference-task-evaluation.md",
         (
             "agent-lifecycle benchmark evaluate",
             "`agent-reference-task-evaluation.v1`",
             "`agent-reference-task-submission.v1`",
+        ),
+        en=(
             "`ATTESTED`, `ESTIMATED`, and `MISSING`",
             "falseAcceptanceCount",
             "does not call a model",
@@ -1022,13 +928,7 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "`agent-reference-task-comparison.v1`",
             "remediation loops",
         ),
-    ),
-    (
-        "docs/ru/reference/reference-task-evaluation.md",
-        (
-            "agent-lifecycle benchmark evaluate",
-            "`agent-reference-task-evaluation.v1`",
-            "`agent-reference-task-submission.v1`",
+        ru=(
             "`ATTESTED`, `ESTIMATED` и `MISSING`",
             "falseAcceptanceCount",
             "не вызывает модель",
@@ -1038,58 +938,42 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "циклов исправления",
         ),
     ),
-    (
-        "docs/guides/reference-task-evaluation.md",
+    *paired_rules(
+        "guides/reference-task-evaluation.md",
         (
             "agent-lifecycle benchmark evaluate",
             "benchmarks/reference-tasks/manifest.json",
             "accepted-pass.json",
             "accepted-false.json",
             "falseAcceptanceCount",
-            "No model account or external CLI is required",
         ),
+        en=("No model account or external CLI is required",),
+        ru=("Учётная запись модели и внешний инструмент не требуются",),
     ),
-    (
-        "docs/ru/guides/reference-task-evaluation.md",
-        (
-            "agent-lifecycle benchmark evaluate",
-            "benchmarks/reference-tasks/manifest.json",
-            "accepted-pass.json",
-            "accepted-false.json",
-            "falseAcceptanceCount",
-            "Учётная запись модели и внешний инструмент не требуются",
-        ),
-    ),
-    (
-        "docs/reference/structured-result-qualification.md",
+    *paired_rules(
+        "reference/structured-result-qualification.md",
         (
             "agent-structured-result-capability.v1",
             "agent-structured-result-selection.v1",
             "agent-structured-result-validation.v1",
             "agent-structured-result-measurement.v1",
             "SCHEMA_ENFORCED",
+        ),
+        en=(
             "maximum of two attempts",
             "NO_RECOMMENDATION",
             "advisory",
             "cannot accept a workflow task",
         ),
-    ),
-    (
-        "docs/ru/reference/structured-result-qualification.md",
-        (
-            "agent-structured-result-capability.v1",
-            "agent-structured-result-selection.v1",
-            "agent-structured-result-validation.v1",
-            "agent-structured-result-measurement.v1",
-            "SCHEMA_ENFORCED",
+        ru=(
             "разрешены максимум",
             "NO_RECOMMENDATION",
             "рекомендательным",
             "не может принять задачу",
         ),
     ),
-    (
-        "docs/reference/safe-artifact-authoring.md",
+    *paired_rules(
+        "reference/safe-artifact-authoring.md",
         (
             "task artifact-create",
             "task artifact-inspect",
@@ -1097,19 +981,12 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "--compact",
             "--scope core",
             "262144",
+        ),
+        en=(
             "unknown",
             "review",
         ),
-    ),
-    (
-        "docs/ru/reference/safe-artifact-authoring.md",
-        (
-            "task artifact-create",
-            "task artifact-inspect",
-            "plan freeze-prepare",
-            "--compact",
-            "--scope core",
-            "262144",
+        ru=(
             "null",
             "review",
         ),

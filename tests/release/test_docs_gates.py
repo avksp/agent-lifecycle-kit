@@ -950,6 +950,51 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             payload = json.loads(evidence.read_text(encoding="utf-8"))
             self.assertEqual(payload["status"], "PASS")
 
+    def test_required_schema_names_have_a_runtime_source(self) -> None:
+        from validate_docs_compat import DOC_RULES, SCHEMA_NAME
+
+        from agent_lifecycle.benchmarks.contracts import STRUCTURED_RESULT_MEASUREMENT_SCHEMA
+        from agent_lifecycle.contracts.review_round_schemas import FINDING_DISPOSITION_SCHEMA
+        from agent_lifecycle.contracts.schemas import list_schemas
+        from agent_lifecycle.host_protocol.usage_normalizers import USAGE_NORMALIZER_CONTRACT
+        from agent_lifecycle.review_mesh.operator_templates import REVIEW_MESH_PREPARE_RECEIPT_SCHEMA
+
+        known = {row["id"] for row in list_schemas()["schemas"]}
+        known.update(
+            {
+                STRUCTURED_RESULT_MEASUREMENT_SCHEMA,
+                FINDING_DISPOSITION_SCHEMA,
+                USAGE_NORMALIZER_CONTRACT,
+                REVIEW_MESH_PREPARE_RECEIPT_SCHEMA,
+            }
+        )
+        for path, required in DOC_RULES:
+            for item in required:
+                name = item.strip("`")
+                if SCHEMA_NAME.fullmatch(name):
+                    self.assertIn(name, known, path)
+
+    def test_schema_names_must_be_declared_as_exact_inline_tokens(self) -> None:
+        from validate_docs_compat import _missing_requirements
+
+        for lang in ("", "ru/"):
+            path = f"docs/{lang}reference/project-workflow-profile.md"
+            name = "agent-project-workflow-profile.v1"
+            for item in (name, f"`{name}`"):
+                with self.subTest(path=path, requirement=item):
+                    check = (item,)
+                    self.assertEqual(_missing_requirements(path, f"Profile `{name}`.", check), [])
+                    for text in (
+                        f"`{name}0`",
+                        f"<!-- `{name}` -->",
+                        f"```json\n{item}\n```",
+                        f"    `{name}`",
+                        f"\t`{name}`",
+                        rf"\`{name}`",
+                        f"> ~~~text\n> `{name}`\n> ~~~",
+                    ):
+                        self.assertEqual(_missing_requirements(path, text, check), [item])
+
     def test_public_contract_names_match_the_registry_or_delta_receipt(self) -> None:
         from validate_docs_compat import public_contract_tokens
 
