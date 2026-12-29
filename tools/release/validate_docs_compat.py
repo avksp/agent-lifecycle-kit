@@ -65,6 +65,79 @@ def instruction_contradictions(text: str) -> list[str]:
     return [clause for clause in KNOWN_INSTRUCTION_CONTRADICTIONS if clause.casefold() in normalized]
 
 
+# Minimum public vocabulary shared by both translations. Additional names
+# are checked against the runtime registry in the release tests.
+PUBLIC_CONTRACT_PATHS = {"docs/reference/public-contracts.md", "docs/ru/reference/public-contracts.md"}
+PUBLIC_CONTRACTS = (
+    "`completionCheck`",
+    "`agent-completion-check-receipt.v1`",
+    "`agent-completion-gate-receipt.v1`",
+    "`agent-completion-gate-validation.v1`",
+    "`agent-goal-record.v1`",
+    "`agent-objective-snapshot.v1`",
+    "`agent-workflow-state.v4`",
+    "`agent-workflow-next-action.v1`",
+    "`agent-workflow-run-receipt.v1`",
+    "`agent-lifecycle-start-receipt.v1`",
+    "`agent-adapter-session-receipt.v1`",
+    "`agent-managed-adapter-launch-receipt.v1`",
+    "`agent-adapter-session-resume-receipt.v1`",
+    "`agent-no-model-call-scan.v1`",
+    "`agent-plan-completeness-profile.v1`",
+    "`agent-plan-completeness-validation.v1`",
+    "`agent-implementation-audit-report.v1`",
+    "`agent-final-implementation-audit.v1`",
+    "`agent-follow-up-register.v1`",
+    "`agent-follow-up-summary.v1`",
+    "`agent-worktree-isolation-policy.v1`",
+    "`agent-worktree-attempt-receipt.v1`",
+    "`agent-adapter-event-stream-receipt.v1`",
+    "`agent-adapter-event-capture-validation.v1`",
+    "`agent-review-verdict.v1`",
+    "`agent-review-routing-summary.v1`",
+    "`agent-optional-quality-pack.v1`",
+    "`agent-behavior-check-run.v1`",
+    "`agent-diagnostic-bundle.v1`",
+    "`agent-readonly-status-view.v1`",
+    "`agent-workflow-event-feed.v1`",
+    "`agent-lifecycle-progress-view.v1`",
+    "`agent-lifecycle-progress-watch.v1`",
+    "`agent-change-summary-receipt.v1`",
+    "`agent-progress-bridge-config.v1`",
+    "`agent-progress-bridge-receipt.v1`",
+    "`agent-progress-hook-policy.v1`",
+    "`agent-progress-hook-receipt.v1`",
+    "`agent-risk-execution-policy.v1`",
+    "`agent-risk-execution-profile.v1`",
+    "`agent-execution-strategy.v1`",
+    "`agent-execution-strategy-validation.v1`",
+    "`agent-lifecycle-quality-floor-decision.v1`",
+    "`agent-lifecycle-policy-proposal.v1`",
+    "`agent-adaptive-lifecycle-policy-request.v1`",
+    "`agent-adaptive-lifecycle-policy-decision.v1`",
+    "`agent-adaptive-lifecycle-policy-decision-validation.v1`",
+    "`agent-small-model-task-packet.v1`",
+    "`agent-small-model-output-contract.v1`",
+    "`agent-small-model-output-validation.v1`",
+    "`agent-small-model-packet-compile-result.v1`",
+    "`agent-task-outcome-index.v1`",
+    "`agent-quality-cost-signals.v1`",
+    "`agent-quality-cost-signals-summary.v1`",
+    "`agent-reference-task-comparison.v1`",
+    "`agent-reference-task-comparison-validation.v1`",
+    "`agent-review-mesh-profile.v1`",
+    "`agent-review-mesh-assignment.v1`",
+    "`agent-review-mesh-result.v1`",
+    "`agent-review-mesh-synthesis.v1`",
+    "`agent-review-mesh-quorum-receipt.v1`",
+    "`agent-review-mesh-quorum-validation.v1`",
+    "`agent-failure-classification-receipt.v1`",
+    "`agent-failure-classification-validation.v1`",
+    "`agent-external-context-import-receipt.v1`",
+    "`agent-external-context-import-validation.v1`",
+)
+
+
 DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "README.md",
@@ -445,79 +518,7 @@ DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "Профиль рабочего процесса проекта",
         ),
     ),
-    (
-        "docs/reference/public-contracts.md",
-        (
-            "`completionCheck`",
-            "`agent-completion-check-receipt.v1`",
-            "`agent-completion-gate-receipt.v1`",
-            "`agent-completion-gate-validation.v1`",
-            "`agent-goal-record.v1`",
-            "`agent-objective-snapshot.v1`",
-            "`agent-workflow-state.v4`",
-            "`agent-workflow-next-action.v1`",
-            "`agent-workflow-run-receipt.v1`",
-            "`agent-lifecycle-start-receipt.v1`",
-            "`agent-adapter-session-receipt.v1`",
-            "`agent-managed-adapter-launch-receipt.v1`",
-            "`agent-adapter-session-resume-receipt.v1`",
-            "`agent-no-model-call-scan.v1`",
-            "`agent-plan-completeness-profile.v1`",
-            "`agent-plan-completeness-validation.v1`",
-            "`agent-implementation-audit-report.v1`",
-            "`agent-final-implementation-audit.v1`",
-            "`agent-follow-up-register.v1`",
-            "`agent-follow-up-summary.v1`",
-            "`agent-worktree-isolation-policy.v1`",
-            "`agent-worktree-attempt-receipt.v1`",
-            "`agent-adapter-event-stream-receipt.v1`",
-            "`agent-adapter-event-capture-validation.v1`",
-            "`agent-review-verdict.v1`",
-            "`agent-review-routing-summary.v1`",
-            "`agent-optional-quality-pack.v1`",
-            "`agent-behavior-check-run.v1`",
-            "`agent-diagnostic-bundle.v1`",
-            "`agent-readonly-status-view.v1`",
-            "`agent-workflow-event-feed.v1`",
-            "`agent-lifecycle-progress-view.v1`",
-            "`agent-lifecycle-progress-watch.v1`",
-            "`agent-change-summary-receipt.v1`",
-            "`agent-progress-bridge-config.v1`",
-            "`agent-progress-bridge-receipt.v1`",
-            "`agent-progress-hook-policy.v1`",
-            "`agent-progress-hook-receipt.v1`",
-            "`agent-risk-execution-policy.v1`",
-            "`agent-risk-execution-profile.v1`",
-            "`agent-execution-strategy.v1`",
-            "`agent-execution-strategy-validation.v1`",
-            "`agent-lifecycle-quality-floor-decision.v1`",
-            "`agent-lifecycle-policy-proposal.v1`",
-            "`agent-adaptive-lifecycle-policy-request.v1`",
-            "`agent-adaptive-lifecycle-policy-decision.v1`",
-            "`agent-adaptive-lifecycle-policy-decision-validation.v1`",
-            "`agent-small-model-task-packet.v1`",
-            "`agent-small-model-output-contract.v1`",
-            "`agent-small-model-output-validation.v1`",
-            "`agent-small-model-packet-compile-result.v1`",
-            "`agent-task-outcome-index.v1`",
-            "`agent-quality-cost-signals.v1`",
-            "`agent-quality-cost-signals-summary.v1`",
-            "`agent-reference-task-comparison.v1`",
-            "`agent-reference-task-comparison-validation.v1`",
-            "`agent-review-mesh-profile.v1`",
-            "`agent-review-mesh-assignment.v1`",
-            "`agent-review-mesh-result.v1`",
-            "`agent-review-mesh-synthesis.v1`",
-            "`agent-review-mesh-quorum-receipt.v1`",
-            "`agent-review-mesh-quorum-validation.v1`",
-            "`agent-failure-classification-receipt.v1`",
-            "`agent-failure-classification-validation.v1`",
-            "`agent-external-context-import-receipt.v1`",
-            "`agent-external-context-import-validation.v1`",
-            "Quality-cost learning",
-            "provider/model leaderboards",
-        ),
-    ),
+    ("docs/reference/public-contracts.md", PUBLIC_CONTRACTS),
     (
         "docs/reference/public-locators-and-redaction.md",
         (
@@ -538,79 +539,7 @@ DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "Review Mesh",
         ),
     ),
-    (
-        "docs/ru/reference/public-contracts.md",
-        (
-            "`completionCheck`",
-            "`agent-completion-check-receipt.v1`",
-            "`agent-completion-gate-receipt.v1`",
-            "`agent-completion-gate-validation.v1`",
-            "`agent-goal-record.v1`",
-            "`agent-objective-snapshot.v1`",
-            "`agent-workflow-state.v4`",
-            "`agent-workflow-next-action.v1`",
-            "`agent-workflow-run-receipt.v1`",
-            "`agent-lifecycle-start-receipt.v1`",
-            "`agent-adapter-session-receipt.v1`",
-            "`agent-managed-adapter-launch-receipt.v1`",
-            "`agent-adapter-session-resume-receipt.v1`",
-            "`agent-no-model-call-scan.v1`",
-            "`agent-plan-completeness-profile.v1`",
-            "`agent-plan-completeness-validation.v1`",
-            "`agent-implementation-audit-report.v1`",
-            "`agent-final-implementation-audit.v1`",
-            "`agent-follow-up-register.v1`",
-            "`agent-follow-up-summary.v1`",
-            "`agent-worktree-isolation-policy.v1`",
-            "`agent-worktree-attempt-receipt.v1`",
-            "`agent-adapter-event-stream-receipt.v1`",
-            "`agent-adapter-event-capture-validation.v1`",
-            "`agent-review-verdict.v1`",
-            "`agent-review-routing-summary.v1`",
-            "`agent-optional-quality-pack.v1`",
-            "`agent-behavior-check-run.v1`",
-            "`agent-diagnostic-bundle.v1`",
-            "`agent-readonly-status-view.v1`",
-            "`agent-workflow-event-feed.v1`",
-            "`agent-lifecycle-progress-view.v1`",
-            "`agent-lifecycle-progress-watch.v1`",
-            "`agent-change-summary-receipt.v1`",
-            "`agent-progress-bridge-config.v1`",
-            "`agent-progress-bridge-receipt.v1`",
-            "`agent-progress-hook-policy.v1`",
-            "`agent-progress-hook-receipt.v1`",
-            "`agent-risk-execution-policy.v1`",
-            "`agent-risk-execution-profile.v1`",
-            "`agent-execution-strategy.v1`",
-            "`agent-execution-strategy-validation.v1`",
-            "`agent-lifecycle-quality-floor-decision.v1`",
-            "`agent-lifecycle-policy-proposal.v1`",
-            "`agent-adaptive-lifecycle-policy-request.v1`",
-            "`agent-adaptive-lifecycle-policy-decision.v1`",
-            "`agent-adaptive-lifecycle-policy-decision-validation.v1`",
-            "`agent-small-model-task-packet.v1`",
-            "`agent-small-model-output-contract.v1`",
-            "`agent-small-model-output-validation.v1`",
-            "`agent-small-model-packet-compile-result.v1`",
-            "`agent-task-outcome-index.v1`",
-            "`agent-quality-cost-signals.v1`",
-            "`agent-quality-cost-signals-summary.v1`",
-            "`agent-reference-task-comparison.v1`",
-            "`agent-reference-task-comparison-validation.v1`",
-            "`agent-review-mesh-profile.v1`",
-            "`agent-review-mesh-assignment.v1`",
-            "`agent-review-mesh-result.v1`",
-            "`agent-review-mesh-synthesis.v1`",
-            "`agent-review-mesh-quorum-receipt.v1`",
-            "`agent-review-mesh-quorum-validation.v1`",
-            "`agent-failure-classification-receipt.v1`",
-            "`agent-failure-classification-validation.v1`",
-            "`agent-external-context-import-receipt.v1`",
-            "`agent-external-context-import-validation.v1`",
-            "Локальная статистика качества и расхода",
-            "рейтинги провайдеров",
-        ),
-    ),
+    ("docs/ru/reference/public-contracts.md", PUBLIC_CONTRACTS),
     (
         "docs/reference/model-routing.md",
         (
@@ -834,10 +763,7 @@ def main() -> int:
         if relative in OPTIONAL_DOC_RULE_PATHS and not (root / relative).is_file():
             checks.append({"path": relative, "status": "SKIPPED", "required": list(required), "identity": None})
             continue
-        if (
-            relative in {"docs/reference/public-contracts.md", "docs/ru/reference/public-contracts.md"}
-            and not review_mesh_docs_available
-        ):
+        if relative in PUBLIC_CONTRACT_PATHS and not review_mesh_docs_available:
             required = tuple(item for item in required if "agent-review-mesh" not in item)
         if relative == "docs/adapters/support-matrix.md" and not host_local_token_docs_available:
             required = tuple(
@@ -861,7 +787,39 @@ def main() -> int:
     return 0 if not blockers else 1
 
 
+def public_contract_tokens(text: str) -> set[str]:
+    """Read single-backtick names from the public contract manuals."""
+    tokens: set[str] = set()
+    fence = ""
+    delimiter = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if fence:
+            if stripped.startswith(fence) and not stripped.strip(fence[0]):
+                fence = ""
+            continue
+        if not delimiter and (opening := re.match(r"`{3,}|~{3,}", stripped)):
+            fence = opening[0]
+            continue
+        start = None
+        for marker in re.finditer(r"<!--|-->|`+", line):
+            if delimiter:
+                if marker[0] == delimiter:
+                    if delimiter == "`" and start is not None:
+                        tokens.add(line[start : marker.end()])
+                    delimiter = ""
+            elif marker[0] == "<!--":
+                delimiter = "-->"
+            elif marker[0].startswith("`"):
+                delimiter = marker[0]
+                start = marker.start()
+    return tokens
+
+
 def _missing_requirements(relative: str, text: str, required: tuple[str, ...]) -> list[str]:
+    if relative in PUBLIC_CONTRACT_PATHS:
+        tokens = public_contract_tokens(text)
+        return [item for item in required if item not in tokens]
     inline_paths = {"docs/reference/cli.md", "docs/ru/reference/cli.md"}
     inline_phrases = {
         "agent-lifecycle plan lock-create",

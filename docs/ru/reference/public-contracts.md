@@ -73,7 +73,8 @@
 - `agent-finding-impact-scope.v1`: зафиксированная машинная область находки.
 - `agent-finding-impact-scope-validation.v1`: проверка области находки.
 - `agent-rework-delta-audit-receipt.v1`: read-only дельта-аудит соседних попыток.
-- `agent-rework-delta-audit-receipt-validation.v1`: проверка дельта-аудита.
+- `agent-rework-delta-audit-receipt-validation.v1` обозначает результат проверки
+  дельта-аудита. Отдельной схемы этого результата в реестре нет.
 - `agent-implementation-audit-report.v1`: отчёт аудита реализации по задаче.
 - `agent-implementation-audit-report-validation.v1`: проверка отчёта аудита
   реализации.

@@ -932,6 +932,43 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             payload = json.loads(evidence.read_text(encoding="utf-8"))
             self.assertEqual(payload["status"], "PASS")
 
+    def test_public_contract_names_match_the_registry_or_delta_receipt(self) -> None:
+        from validate_docs_compat import public_contract_tokens
+
+        from agent_lifecycle.audit.delta import DELTA_AUDIT_VALIDATION_SCHEMA
+        from agent_lifecycle.contracts.schemas import list_schemas
+
+        registered = {row["id"] for row in list_schemas()["schemas"]}
+        for lang in ("", "ru/"):
+            path = ROOT / f"docs/{lang}reference/public-contracts.md"
+            with self.subTest(path=path):
+                tokens = public_contract_tokens(path.read_text(encoding="utf-8"))
+                documented = {item[1:-1] for item in tokens if item.startswith("`agent-")}
+                self.assertIn(DELTA_AUDIT_VALIDATION_SCHEMA, documented)
+                self.assertFalse(documented - registered - {DELTA_AUDIT_VALIDATION_SCHEMA})
+
+    def test_examples_and_comments_do_not_declare_public_contracts(self) -> None:
+        from validate_docs_compat import _missing_requirements
+
+        token = "`agent-risk-execution-profile.v1`"
+        for lang in ("", "ru/"):
+            path = f"docs/{lang}reference/public-contracts.md"
+            for hidden in (
+                f"<!--\n{token}\n-->",
+                f"``use {token} for field``",
+                token.replace("risk", "ri<!-- comment -->sk"),
+                f"~~~\n~~~<!-- comment -->\n{token}\n~~~",
+                f"````\n```\n{token}\n````",
+                f"``sample\n{token}\n``",
+                f"```text\n{token}\n```",
+                f"~~~~\n~~~\n{token}\n~~~~",
+                f"```\n{token}",
+                f"`prefix {token[1:]}",
+            ):
+                with self.subTest(path=path, hidden=hidden):
+                    self.assertEqual(_missing_requirements(path, hidden, (token,)), [token])
+            self.assertEqual(_missing_requirements(path, f"- {token} (API)", (token,)), [])
+
     def test_docs_compat_rejects_missing_public_contract_id(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
