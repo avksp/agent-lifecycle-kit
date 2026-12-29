@@ -5789,16 +5789,19 @@ class DevDispatchTests(unittest.TestCase):
         _init_git_repo(repo)
         subprocess.run(["git", "-C", str(repo), "config", "core.fileMode", "false"], check=True)
         readme = repo / "README.md"
+        original_mode = stat.S_IMODE(readme.stat().st_mode)
         baseline, error = dev_dispatch.workspace_fingerprint(repo)
         self.assertIsNone(error)
         views = self._git_views(dev_dispatch, repo)
 
-        readme.chmod(0o755)
-        self.assertEqual(self._git_views(dev_dispatch, repo), views)
-        executable, error = dev_dispatch.workspace_fingerprint(repo)
-        self.assertIsNone(error)
-        self.assertNotEqual(executable, baseline)
-        readme.chmod(0o644)
+        try:
+            readme.chmod(0o755)
+            self.assertEqual(self._git_views(dev_dispatch, repo), views)
+            executable, error = dev_dispatch.workspace_fingerprint(repo)
+            self.assertIsNone(error)
+            self.assertNotEqual(executable, baseline)
+        finally:
+            readme.chmod(original_mode)
         self.assertEqual(dev_dispatch.workspace_fingerprint(repo), (baseline, None))
 
     @unittest.skipIf(not hasattr(os, "mkfifo"), "fifo and socket nodes need a POSIX filesystem")
@@ -6400,13 +6403,14 @@ class DevDispatchTests(unittest.TestCase):
         _init_git_repo(repo)
         locked = repo / "locked.txt"
         locked.write_text("payload\n", encoding="utf-8")
+        original_mode = stat.S_IMODE(locked.stat().st_mode)
         baseline, error = dev_dispatch.workspace_fingerprint(repo)
         self.assertIsNone(error)
         locked.chmod(0o000)
         try:
             fingerprint, error = dev_dispatch.workspace_fingerprint(repo)
         finally:
-            locked.chmod(0o644)
+            locked.chmod(original_mode)
         self.assertIsNone(fingerprint)
         self.assertTrue(str(error).startswith("walk_failed:locked.txt:"), error)
         self.assertEqual(dev_dispatch.workspace_fingerprint(repo), (baseline, None))
