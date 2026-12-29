@@ -1,4 +1,4 @@
-"""Read one already captured, tool-free Devin review. No launch or admission.
+"""Capture and recover one tool-free Devin review under host admission.
 
 The trusted host retains the original export and stdout privately before parsing.
 It must pin a fresh session and successful process to the acquired key outside
@@ -7,17 +7,30 @@ the export, and reconstruct the observation from that capture on replay.
 
 from __future__ import annotations
 
+import os
 import re
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from tools.live_hosts.review_mesh_runner import DispatchPin, Key, Observation, Route, review_job_request
+from tools.live_hosts.review_mesh_hosts import ReviewCommand
+from tools.live_hosts.review_mesh_owner import Capture
+from tools.live_hosts.review_mesh_runner import DispatchPin, Key, Observation, Route, review_job_request, run_review_job
 
-from agent_lifecycle.adapter_sessions.external_jobs import load_external_job_attempt, load_external_job_response
+from agent_lifecycle.adapter_sessions.external_jobs import (
+    ProcessRunner,
+    load_external_job_attempt,
+    load_external_job_response,
+)
 from agent_lifecycle.adapter_sessions.process_admission import JournalPreparationAdmission
 from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest, load_json_object, sha256_hex
+from agent_lifecycle.contracts.authority_io import hold_authority_directory, read_authority_bytes
 from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES
-from agent_lifecycle.contracts.process_execution_schemas import validate_process_execution_receipt
+from agent_lifecycle.contracts.process_execution_schemas import (
+    command_identity_hash,
+    validate_process_execution_receipt,
+)
 from agent_lifecycle.host_protocol.usage_normalizers import safe_session_identifier
 
 
@@ -228,4 +241,171 @@ def recover_job(
         export=export,
         process=canonical_bytes(_object(view["processReceipt"])),
         stdout=response["stdout"].encode(),
+    )
+
+
+@contextmanager
+def _empty_scratch(scratch: Path) -> Iterator[None]:
+    """The trusted host supplies a fresh private workspace in its sandbox."""
+    _require(scratch.is_absolute())
+    with hold_authority_directory(scratch) as directory:
+        if directory.fd is not None:
+            info = os.fstat(directory.fd)
+            _require(info.st_uid == os.geteuid() and not info.st_mode & 0o077)
+        else:
+            from agent_lifecycle.contracts.windows_security import private_handle_fingerprint
+
+            if directory.handle is None:
+                raise LifecycleError("review-devin-capture-invalid", "Private workspace unavailable")
+            private_handle_fingerprint(directory.handle)
+        with os.scandir(directory.fd if directory.fd is not None else scratch) as entries:
+            _require(next(entries, None) is None)
+        yield
+
+
+def capture_job(
+    *,
+    key: Key,
+    packet: bytes,
+    profile: bytes,
+    route: Route,
+    request: bytes,
+    source_pins: dict[str, str],
+    argv: ReviewCommand,
+    repository_root: Path,
+    job_root: Path,
+    qualification: Callable[[], dict[str, Any]],
+    preparation: JournalPreparationAdmission,
+    isolated_runner: ProcessRunner,
+    model: Model,
+    scratch: Path,
+    session_hash: str,
+) -> Capture:
+    """FileOwner dispatch callback. Only the host can attest a fresh session
+    independently of the export and enforce the isolated process boundary.
+    """
+    _require(
+        route == model.route and route.host == "devin" and type(argv) is ReviewCommand and argv.selector == model.uid
+    )
+    _require(type(session_hash) is str and re.fullmatch("[0-9a-f]{64}", session_hash) is not None)
+    _require(callable(isolated_runner) and type(model.label) is str and bool(model.label.strip()))
+    command = argv.arguments(route)
+    cmd_hash = command_identity_hash(command)
+    wire_hash = sha256_hex(packet)
+    attempt = f"{key.assignment}-attempt-1"
+    identity = dict(operationId=key.assignment, attemptId=attempt, adapterId="devin")
+    starts: list[str] = []
+    delivered: list[str] = []
+    stdout: list[str] = []
+
+    def started(event: dict[str, Any]) -> None:
+        expected = dict(
+            identity,
+            argv=command,
+            commandIdentityHash=cmd_hash,
+            cwd=str(scratch),
+            plannedStdinBytes=len(packet),
+            plannedStdinSha256=wire_hash,
+        )
+        _require(not starts and all(event.get(k) == v for k, v in expected.items()))
+        starts.append(event["processIdentityHash"])
+
+    def accepted(event: dict[str, Any]) -> None:
+        _require(len(starts) == 1 and not delivered)
+        expected = dict(
+            identity,
+            processIdentityHash=starts[0],
+            status="COMPLETE",
+            expectedBytes=len(packet),
+            acceptedBytes=len(packet),
+            acceptedSha256=wire_hash,
+            closeSucceeded=True,
+            errorType=None,
+        )
+        _require(canonical_bytes({k: event[k] for k in expected}) == canonical_bytes(expected))
+        delivered.append(event["processIdentityHash"])
+
+    def invoke(actual: list[str], **options: Any) -> dict[str, Any]:
+        _require(actual == command and not starts)
+        result = isolated_runner(
+            actual, **options, cwd=scratch, strict_utf8=True, on_started=started, on_input=accepted
+        )
+        stdout.append(sha256_hex(result["stdout"].encode()))
+        return result
+
+    with _empty_scratch(scratch):
+        view, dispatch = run_review_job(
+            key=key,
+            packet=packet,
+            profile=profile,
+            route=route,
+            request=request,
+            source_pins=source_pins,
+            argv=argv,
+            repository_root=repository_root,
+            job_root=job_root,
+            qualification=qualification,
+            preparation=preparation,
+            isolated_runner=invoke,
+        )
+        _require(
+            view["jobStatus"]["state"] == "SUCCEEDED"
+            and view["result"]["verdict"] == "PASS"
+            and view["result"]["complete"] is True
+        )
+        _require(len(starts) == len(stdout) == 1 and starts == delivered)
+        process = _object(view["processReceipt"])
+        pin = Receipt(key, model, session_hash, "", stdout[0], attempt, cmd_hash, starts[0], process["receiptDigest"])
+        _completed_process(canonical_bytes(process), pin)
+        export = read_authority_bytes(scratch / "review.atif.json", root=scratch, max_bytes=MAX_JSON_INPUT_BYTES)
+    return _pack(pin, dispatch, request, export)
+
+
+def _pack(pin: Receipt, dispatch: DispatchPin, request: bytes, export: bytes) -> Capture:
+    _require(pin.key == dispatch.key)
+    metadata = dict(
+        pin._asdict(),
+        export=sha256_hex(export),
+        key=pin.key._asdict(),
+        model=canonical_digest(pin.model),
+        operation_digest=dispatch.operation_digest,
+        view_digest=dispatch.view_digest,
+        request=sha256_hex(request),
+    )
+    return Capture(canonical_bytes(metadata), export)
+
+
+def restore_capture(
+    raw: Capture,
+    *,
+    key: Key,
+    model: Model,
+    packet: bytes,
+    job_root: Path,
+    request: bytes,
+    preparation: JournalPreparationAdmission,
+) -> Observation:
+    """FileOwner restore callback. No scratch, executable or live grant required."""
+    fields = load_json_object(raw.pins, label="private host binding")
+    _require(canonical_bytes(fields) == raw.pins)
+    _require(
+        fields.pop("key", None) == key._asdict()
+        and fields.pop("model", None) == canonical_digest(model)
+        and fields.pop("request", None) == sha256_hex(request)
+    )
+    try:
+        dispatch = DispatchPin(key, fields.pop("operation_digest"), fields.pop("view_digest"))
+        receipt = Receipt(key, model, **fields)
+    except (KeyError, TypeError):
+        raise LifecycleError("review-devin-capture-invalid", "Incomplete private binding") from None
+    return recover_job(
+        key=key,
+        model=model,
+        packet=packet,
+        receipt=receipt,
+        export=raw.export,
+        job_root=job_root,
+        request=request,
+        dispatch=dispatch,
+        preparation=preparation,
     )

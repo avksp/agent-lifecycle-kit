@@ -454,6 +454,118 @@ class CaptureTests(unittest.TestCase):
                 preparation=self.admission,
             )
 
+    def test_refuse_reused_export_before_dispatch(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        old = scratch / "review.atif.json"
+        old.write_bytes(b"previous")
+        args = self.approved(root, self.job_request(), ReviewCommand(root / "devin", "3000.18.13", self.model.uid))
+        launch = Mock(side_effect=AssertionError("unexpected launch"))
+        with self.assertRaises(LifecycleError):
+            devin.capture_job(
+                **args, model=self.model, scratch=scratch, session_hash=self.pin.session, isolated_runner=launch
+            )
+        launch.assert_not_called()
+        self.assertEqual(old.read_bytes(), b"previous")
+        self.assertEqual(args["preparation"].journal.snapshot("run").active_reservations, 0)
+
+    @unittest.skipUnless(os.name == "posix", "Executable fixture uses a POSIX interpreter line")
+    def test_unmodified_template_to_recovered_import(self):
+        for fault in ("missing", "wrong", "session", None):
+            with self.subTest(fault=fault):
+                self.check_template(fault)
+
+    def check_template(self, fault):
+        import shlex
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        private = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        binary = root / "devin"
+        # The synthetic export must contain the actual stdin bytes, not a copy from the host.
+        doc = deepcopy(self.document)
+        doc["steps"][0]["message"] = None
+        script = (
+            "import sys,json,pathlib; "
+            f"doc={doc!r}; "
+            "doc['steps'][0]['message']=sys.stdin.buffer.read().decode(); "
+            "assert sys.argv[sys.argv.index('--model')+1]==doc['steps'][-1]['model_name']; "
+            "out=pathlib.Path(sys.argv[sys.argv.index('--export')+1]); "
+            "out.open('xb').write(json.dumps(doc,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()); "
+            "sys.stdout.buffer.write(doc['steps'][-1]['message'].encode()+b'\\n')"
+        )
+        binary.write_text(
+            "#!/bin/sh\nexec " + shlex.join([sys.executable, "-I", "-S", "-c", script]) + ' "$@"\n', encoding="utf-8"
+        )
+        binary.chmod(0o700)
+        command = ReviewCommand(binary, "3000.18.13", self.model.uid)
+        args = self.approved(root, self.job_request(), command)
+        calls = []
+
+        def isolated(argv, **kwargs):
+            calls.append(argv)
+            accept = kwargs["on_input"]
+            if fault == "missing":
+                kwargs["on_input"] = lambda _: None
+            if fault == "wrong":
+                kwargs["on_input"] = lambda event: accept(dict(event, acceptedSha256="0" * 64))
+            return run_process(argv, env={}, **kwargs)
+
+        def dispatch(wire):
+            self.assertEqual(wire, self.wire)
+            return devin.capture_job(
+                **args,
+                model=self.model,
+                scratch=scratch,
+                session_hash="0" * 64 if fault == "session" else self.pin.session,
+                isolated_runner=isolated,
+            )
+
+        def restore(raw):
+            return devin.restore_capture(
+                raw,
+                key=self.key,
+                model=self.model,
+                packet=self.wire,
+                job_root=args["job_root"],
+                request=args["request"],
+                preparation=args["preparation"],
+            )
+
+        def execute():
+            owner = FileOwner(private, self.key, self.wire, lambda: True, lambda: not calls, dispatch, restore)
+            return runner.run_assignment(
+                owner, packet=self.wire, profile=args["profile"], approved_digest=self.key.packet, route=self.route
+            )
+
+        if fault:
+            for _ in range(2):
+                with self.assertRaises(LifecycleError):
+                    execute()
+            self.assertEqual(calls, [command.arguments(self.route)])
+            self.assertFalse((private / self.key.assignment / "import").exists())
+            return
+        with (
+            patch.object(runner, "import_review_mesh_result", side_effect=RuntimeError("interrupted")),
+            self.assertRaisesRegex(RuntimeError, "interrupted"),
+        ):
+            execute()
+        snapshot = args["preparation"].journal.snapshot("run")
+        export = scratch / "review.atif.json"
+        stored = private / self.key.assignment / "capture"
+        self.assertEqual((stored / "export").read_bytes(), export.read_bytes())
+        self.assertEqual(json.loads(export.read_bytes())["steps"][0]["message"].encode(), self.wire)
+        export.unlink()
+        scratch.rmdir()
+        binary.unlink()
+        result = execute()
+        self.assertEqual(result, execute())
+        self.assertEqual(result["status"], "FAIL")
+        self.assertFalse(result["roundParticipation"]["eligible"])
+        self.assertEqual(calls, [command.arguments(self.route)])
+        self.assertEqual(args["preparation"].journal.snapshot("run"), snapshot)
+        self.assertNotIn(str(root).encode(), (stored / "pins").read_bytes())
+
     def test_capture_and_replay_through_runner(self):
         case = self
 
@@ -473,23 +585,15 @@ class CaptureTests(unittest.TestCase):
         def reload_capture(raw=None, **overrides):
             if raw is None:
                 raw = Capture(pins.read_bytes(), capture.read_bytes())
-            fields = json.loads(raw.pins)
-            fields["key"] = runner.Key(**fields["key"])
-            model = fields["model"]
-            model["route"] = runner.Route(**model["route"])
-            fields["model"] = devin.Model(**model)
             args = dict(
                 key=case.key,
                 model=case.model,
                 packet=case.wire,
-                dispatch=runner.DispatchPin(fields["key"], fields.pop("operation_digest"), fields.pop("view_digest")),
+                request=canonical_bytes(request),
                 preparation=case.admission,
-                request=canonical_bytes(fields.pop("request")),
                 job_root=root / "jobs",
-                receipt=devin.Receipt(**fields),
-                export=raw.export,
             )
-            observation = devin.recover_job(**{**args, **overrides})
+            observation = devin.restore_capture(raw, **{**args, **overrides})
             restored.append(observation)
             return observation
 
@@ -498,15 +602,7 @@ class CaptureTests(unittest.TestCase):
             case.assertEqual(wire, case.wire)
             pin, view = case.run_stub(root, request)
             case.assertEqual(view["result"]["verdict"], "PASS")
-            metadata = dict(
-                pin._asdict(),
-                view_digest=case.dispatch.view_digest,
-                operation_digest=case.dispatch.operation_digest,
-                request=request,
-                key=pin.key._asdict(),
-                model=dict(pin.model._asdict(), route=pin.model.route._asdict()),
-            )
-            return Capture(canonical_bytes(metadata), canonical_bytes(case.document))
+            return devin._pack(pin, case.dispatch, canonical_bytes(request), canonical_bytes(case.document))
 
         def new_owner():
             return FileOwner(private, case.key, case.wire, lambda: True, lambda: not calls, dispatch, reload_capture)
@@ -573,14 +669,19 @@ class CaptureTests(unittest.TestCase):
             ):
                 with self.assertRaises(LifecycleError):
                     reload_capture(preparation=admission)
+        fields = json.loads(pins.read_bytes())
         for change in (
-            dict(dispatch=self.dispatch._replace(view_digest="0" * 64)),
-            dict(dispatch=self.dispatch._replace(operation_digest="0" * 64)),
-            dict(dispatch=self.dispatch._replace(key=self.key._replace(route="0" * 64))),
-            dict(request=canonical_bytes(self.job_request(timeout=True))),
+            dict(view_digest="0" * 64),
+            dict(operation_digest="0" * 64),
+            dict(key=self.key._replace(route="0" * 64)._asdict()),
+            dict(session="0" * 64),
+            dict(model="0" * 64),
+            dict(unexpected=True),
         ):
             with self.assertRaises(LifecycleError):
-                reload_capture(**change)
+                reload_capture(Capture(canonical_bytes(dict(fields, **change)), capture.read_bytes()))
+        with self.assertRaises(LifecycleError):
+            reload_capture(request=canonical_bytes(self.job_request(timeout=True)))
         for name in ("response.stdout", "process-receipt.json", "result.json"):
             with self.subTest(name=name):
                 file = attempt / name
