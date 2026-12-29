@@ -42,7 +42,10 @@ agent-lifecycle adapter run \
   --state <workflow-state.json> \
   --manifest <plan.manifest.json> \
   --lock <plan.lock.json> \
-  --task <task-id>
+  --task <task-id> \
+  --operation-id <operation-id> \
+  --expected-revision <n> \
+  --source-revision <git-sha>
 ```
 
 `WRAPPER_ONLY` означает, что ALK связывает сессию с подтверждением жизненного

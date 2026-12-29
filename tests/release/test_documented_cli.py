@@ -1,0 +1,87 @@
+"""Parse documented commands without dispatching them or reading the user's profile."""
+
+from __future__ import annotations
+
+import io
+import re
+import shlex
+import tempfile
+import unittest
+from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
+from pathlib import Path
+
+from agent_lifecycle.cli.parsers import build_parser
+
+ROOT = Path(__file__).resolve().parents[2]
+VALUES = {
+    ("--expected-revision", "<n>"): "1",
+    ("--expected-revision", "REV"): "1",
+    ("--attempt", "<n>"): "1",
+    ("--now", "<unix-seconds>"): "1700000000",
+    ("--support-level", "<AUTO|WATCH|MANUAL|UNSUPPORTED>"): "WATCH",
+    ("--hook-point", "<hook-point>"): "after-workflow-run",
+}
+
+
+def _examples(text):
+    # Consume all fence languages, including indented and unlabelled blocks.
+    for block in re.finditer(r"^ *```[^`\n]*\n(.*?)^ *```[ \t]*$", text, re.M | re.S):
+        lines = iter(enumerate(block[1].splitlines(), text.count("\n", 0, block.start(1)) + 1))
+        for number, line in lines:
+            if not line.lstrip().startswith("agent-lifecycle "):
+                continue
+            while line.endswith("\\"):
+                continuation = next(lines, None)
+                if continuation is None:
+                    raise ValueError(f"Dangling continuation on line {number}")
+                line = line[:-1] + continuation[1]
+            yield number, shlex.split(line, comments=True)[1:]
+
+
+class DocumentedCliTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.parser = build_parser()
+
+    def _check(self, args):
+        argv = [VALUES.get((args[i - 1], arg), arg) if i else arg for i, arg in enumerate(args)]
+        stream = io.StringIO()
+        with redirect_stdout(stream), redirect_stderr(stream):
+            try:
+                self.parser.parse_args(argv)
+            except SystemExit as exc:
+                if exc.code or argv[-1:] != ["--help"]:
+                    self.fail(stream.getvalue())
+
+    def test_documented_commands_parse(self):
+        manuals = [ROOT / "README.md", ROOT / "INSTALL_FOR_AGENTS.md", *sorted((ROOT / "docs").rglob("*.md"))]
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            project = Path(tmp) / "project"
+            (project / ".alk").mkdir(parents=True)
+            # Only the documented implicit-profile examples depend on profile presence.
+            (project / ".alk/project-profile.json").touch()
+            seen = set()
+            for path in manuals:
+                relative = path.relative_to(ROOT).as_posix()
+                for line, args in _examples(path.read_text(encoding="utf-8")):
+                    seen.add(relative)
+                    implicit = (
+                        relative
+                        in {
+                            "docs/reference/project-workflow-profile.md",
+                            "docs/ru/reference/project-workflow-profile.md",
+                        }
+                        and len(args) == 3
+                        and args[:2] in (["start", "--file"], ["start", "--text"])
+                    )
+                    with self.subTest(path=relative, line=line), chdir(project) if implicit else nullcontext():
+                        self._check(args)
+            for language in ("", "ru/"):
+                self.assertIn(f"docs/{language}guides/commands-by-task.md", seen)
+
+    def test_incomplete_examples_are_rejected(self):
+        sample = "   ```bash\n   agent-lifecycle adapter run \\\n     --adapter codex\n   ```\n"
+        self.assertEqual(list(_examples(sample)), [(2, ["adapter", "run", "--adapter", "codex"])])
+        for args in (["adapter", "run", "--adapter", "codex"], ["version", "--unknown-option"]):
+            with self.subTest(args=args), self.assertRaises(AssertionError):
+                self._check(args)
