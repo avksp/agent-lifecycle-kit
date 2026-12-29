@@ -8,6 +8,7 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/release"))
@@ -157,101 +158,50 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             self.assertIn(adapter, russian)
 
     def test_release_entry_docs_have_resolving_links(self) -> None:
-        for relative in (
-            "README.md",
+        # These entry points are not individually required by the compatibility rules.
+        required = {
             "docs/README.md",
-            "docs/guides/code-review-workflows.md",
-            "docs/guides/lifecycle-cookbook.md",
+            "docs/guides/README.ru.md",
             "docs/guides/bug-forensics-workflows.md",
             "docs/guides/production-resource-security.md",
-            "docs/guides/reference-task-evaluation.md",
-            "docs/guides/README.ru.md",
-            "docs/guides/how-alk-works.md",
             "docs/guides/quickstart.md",
-            "docs/guides/install-and-first-run.md",
-            "docs/guides/commands-by-task.md",
-            "docs/reference/project-workflow-profile.md",
-            "docs/reference/project-domain-language.md",
-            "docs/reference/external-verification-checks.md",
-            "docs/reference/security-analysis-profile.md",
-            "docs/reference/release-accounting.md",
-            "docs/reference/review-efficiency.md",
-            "docs/reference/evidence-independence.md",
-            "docs/guides/phase-session-handoff.md",
-            "docs/reference/phase-packets.md",
-            "docs/reference/validation-ladder.md",
             "docs/guides/quickstart.ru.md",
-            "docs/ru/README.md",
-            "docs/ru/architecture/system-architecture.md",
-            "docs/ru/code-review-workflows.md",
-            "docs/ru/guides/how-alk-works.md",
-            "docs/ru/guides/lifecycle-cookbook.md",
-            "docs/ru/guides/bug-forensics-workflows.md",
-            "docs/ru/quickstart.md",
-            "docs/ru/guides/install-and-first-run.md",
-            "docs/ru/guides/commands-by-task.md",
-            "docs/ru/reference/project-workflow-profile.md",
-            "docs/ru/reference/project-domain-language.md",
-            "docs/ru/reference/external-verification-checks.md",
-            "docs/ru/reference/security-analysis-profile.md",
-            "docs/ru/reference/release-accounting.md",
-            "docs/ru/reference/review-efficiency.md",
-            "docs/ru/reference/evidence-independence.md",
-            "docs/ru/guides/phase-session-handoff.md",
-            "docs/ru/reference/phase-packets.md",
-            "docs/ru/reference/validation-ladder.md",
-            "docs/ru/reference/public-locators-and-redaction.md",
-            "docs/ru/guides/production-resource-security.md",
-            "docs/ru/guides/reference-task-evaluation.md",
-            "docs/ru/adapters/install.md",
-            "docs/ru/adapters/usage-modes.md",
-            "docs/ru/adapters/progress-bridge-matrix.md",
-            "docs/ru/adapters/support-matrix.md",
-            "docs/ru/reference/automatic-progress-bridge.md",
-            "docs/ru/reference/cli.md",
-            "docs/ru/reference/execution-strategy.md",
-            "docs/ru/reference/external-memory.md",
-            "docs/ru/reference/import-mappers.md",
-            "docs/ru/reference/episode-retrieval.md",
-            "docs/ru/reference/project-comparison.md",
-            "docs/ru/reference/source-of-truth.md",
-            "docs/ru/reference/public-contracts.md",
-            "docs/ru/reference/adaptive-lifecycle-policy.md",
-            "docs/ru/reference/small-model-packets.md",
-            "docs/ru/reference/quality-cost-learning.md",
-            "docs/ru/reference/readiness-diagnostics.md",
-            "docs/ru/reference/reference-task-evaluation.md",
-            "docs/ru/reference/lifecycle-cost.md",
-            "docs/ru/reference/local-host-launch.md",
-            "docs/ru/reference/planning-only-launch.md",
-            "docs/ru/reference/qualified-host-launch.md",
-            "docs/ru/reference/model-routing.md",
-            "docs/ru/reference/risk-aware-execution.md",
-            "docs/ru/security/release-security.md",
-            "docs/adapters/install.md",
-            "docs/adapters/usage-modes.md",
-            "docs/adapters/progress-bridge-matrix.md",
-            "docs/architecture/system-architecture.md",
-            "docs/reference/automatic-progress-bridge.md",
-            "docs/reference/cli.md",
-            "docs/reference/execution-strategy.md",
-            "docs/reference/external-memory.md",
-            "docs/reference/import-mappers.md",
             "docs/reference/episode-retrieval.md",
-            "docs/reference/project-comparison.md",
-            "docs/reference/source-of-truth.md",
-            "docs/reference/adaptive-lifecycle-policy.md",
-            "docs/reference/model-routing.md",
-            "docs/reference/risk-aware-execution.md",
-            "docs/reference/small-model-packets.md",
-            "docs/reference/local-host-launch.md",
-            "docs/reference/planning-only-launch.md",
-            "docs/reference/qualified-host-launch.md",
-            "docs/reference/readiness-diagnostics.md",
-            "docs/reference/reference-task-evaluation.md",
-        ):
+            "docs/ru/adapters/support-matrix.md",
+            "docs/ru/code-review-workflows.md",
+            "docs/ru/guides/bug-forensics-workflows.md",
+            "docs/ru/guides/production-resource-security.md",
+            "docs/ru/quickstart.md",
+            "docs/ru/reference/episode-retrieval.md",
+            "docs/ru/security/release-security.md",
+        }
+        manuals = {path.relative_to(ROOT).as_posix() for path in (ROOT / "docs").rglob("*.md")}
+        self.assertFalse(required - manuals, sorted(required - manuals))
+        for relative in sorted(manuals | {"README.md", "INSTALL_FOR_AGENTS.md"}):
             with self.subTest(path=relative):
                 _assert_links_resolve(ROOT / relative)
+
+    def test_local_link_targets_must_exist_inside_repository(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "repo"
+            root.mkdir()
+            source = root / "index.md"
+            (root / "my guide.md").touch()
+            (root.parent / "outside.md").touch()
+            source.write_text(
+                "[manual](my%20guide.md?q=1#usage) [section](#usage) [site](https://example.org)",
+                encoding="utf-8",
+            )
+            _assert_links_resolve(source, root)
+            source.write_text("[long\nlabel](missing.md)", encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, "missing.md"):
+                _assert_links_resolve(source, root)
+            for target in ("missing.md", "../outside.md", "%2e%2e/outside.md"):
+                with self.subTest(target=target):
+                    source.write_text(f"[manual]({target})", encoding="utf-8")
+                    with self.assertRaises(AssertionError) as failure:
+                        _assert_links_resolve(source, root)
+                    self.assertIn(target, str(failure.exception))
 
     def test_adapter_evidence_index_covers_current_descriptors(self) -> None:
         descriptor_ids = {
@@ -1101,20 +1051,18 @@ def _run_no_check(script: str, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run([sys.executable, script, *args], cwd=ROOT, check=False, text=True, capture_output=True)
 
 
-def _assert_links_resolve(path: Path) -> None:
-    text = path.read_text(encoding="utf-8")
+def _assert_links_resolve(path: Path, root: Path = ROOT) -> None:
     missing = []
-    for match in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", text):
+    for match in re.finditer(r"\[[^\]]*\]\(([^)]+)\)", path.read_text(encoding="utf-8")):
         target = match.group(1).strip()
-        if not target or target.startswith(("#", "http://", "https://", "mailto:")):
+        link = urlsplit(target)
+        if link.scheme in {"https", "http", "mailto"} or not link.path:
             continue
-        target_path = target.split("#", 1)[0]
-        if not target_path:
-            continue
-        if not (path.parent / target_path).resolve().exists():
+        resolved = (path.parent / unquote(link.path)).resolve()
+        if link.scheme or link.netloc or not resolved.is_relative_to(root) or not resolved.exists():
             missing.append(target)
     if missing:
-        raise AssertionError(f"{path.relative_to(ROOT).as_posix()} has missing links: {missing}")
+        raise AssertionError(f"{path.relative_to(root).as_posix()} has invalid links: {missing}")
 
 
 def _copy_manual_inputs(root: Path) -> None:
