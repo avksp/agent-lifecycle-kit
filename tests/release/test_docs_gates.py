@@ -247,7 +247,8 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         }
         manuals = {path.relative_to(ROOT).as_posix() for path in (ROOT / "docs").rglob("*.md")}
         self.assertFalse(required - manuals, sorted(required - manuals))
-        for relative in sorted(manuals | {"README.md", "INSTALL_FOR_AGENTS.md"}):
+        self.assertLessEqual(len((ROOT / "AGENTS.md").read_text(encoding="utf-8").splitlines()), 70)
+        for relative in sorted(manuals | {"README.md", "INSTALL_FOR_AGENTS.md", "AGENTS.md"}):
             with self.subTest(path=relative):
                 _assert_links_resolve(ROOT / relative)
 

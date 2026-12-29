@@ -19,6 +19,7 @@ from validate_manuals import documented_commands  # noqa: E402
 VALUES = {
     ("--expected-revision", "<n>"): "1",
     ("--expected-revision", "REV"): "1",
+    ("--expected-revision", "$REV"): "1",
     ("--attempt", "<n>"): "1",
     ("--now", "<unix-seconds>"): "1700000000",
     ("--support-level", "<AUTO|WATCH|MANUAL|UNSUPPORTED>"): "WATCH",
@@ -47,14 +48,21 @@ class DocumentedCliTests(unittest.TestCase):
         stream = io.StringIO()
         with redirect_stdout(stream), redirect_stderr(stream):
             try:
-                self.parser.parse_args(argv)
+                parsed = self.parser.parse_args(argv)
+                if argv[:2] == ["workflow", "continue"] and not parsed.until_blocked:
+                    self.assertTrue(parsed.operation_id, "One-step continuation requires --operation-id")
             except SystemExit as exc:
                 # argparse exits at --help even when it has already seen unknown options.
                 if exc.code or argv[-1:] != ["--help"] or tuple(argv[:-1]) not in self.help_paths:
                     self.fail(stream.getvalue())
 
     def test_documented_commands_parse(self):
-        manuals = [ROOT / "README.md", ROOT / "INSTALL_FOR_AGENTS.md", *sorted((ROOT / "docs").rglob("*.md"))]
+        manuals = [
+            ROOT / "AGENTS.md",
+            ROOT / "README.md",
+            ROOT / "INSTALL_FOR_AGENTS.md",
+            *sorted((ROOT / "docs").rglob("*.md")),
+        ]
         with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
             project = Path(tmp) / "project"
             (project / ".alk").mkdir(parents=True)
@@ -76,6 +84,7 @@ class DocumentedCliTests(unittest.TestCase):
                     )
                     with self.subTest(path=relative, line=line), chdir(project) if implicit else nullcontext():
                         self._check(args)
+            self.assertIn("AGENTS.md", seen)
             for language in ("", "ru/"):
                 self.assertIn(f"docs/{language}guides/commands-by-task.md", seen)
 
@@ -120,6 +129,20 @@ class DocumentedCliTests(unittest.TestCase):
         self.assertEqual(list(documented_commands(sample)), [(2, ["adapter", "run", "--adapter", "codex"])])
         for args in (
             ["adapter", "run", "--adapter", "codex"],
+            [
+                "workflow",
+                "continue",
+                "--state",
+                "state",
+                "--manifest",
+                "plan",
+                "--expected-revision",
+                "1",
+                "--source-revision",
+                "sha",
+                "--reason",
+                "inspect",
+            ],
             ["version", "--unknown-option"],
             ["tier", "resolve", "--req", "request.json"],
             ["version", "--unknown-option", "--help"],

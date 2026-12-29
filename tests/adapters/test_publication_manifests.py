@@ -8,7 +8,6 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
 PLUGIN_NAME = "agent-lifecycle-kit"
@@ -27,7 +26,6 @@ SKILL_NAMES = {
     "bug-forensics",
     "issue-to-spec",
 }
-
 
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -68,8 +66,11 @@ class PublicationManifestTests(unittest.TestCase):
             "defaultPrompt",
         ):
             self.assertIn(field, interface)
-        self.assertLessEqual(len(interface["defaultPrompt"]), 3)
-        self.assertTrue(all(len(prompt) <= 128 for prompt in interface["defaultPrompt"]))
+        prompts = interface["defaultPrompt"]
+        self.assertEqual(len(prompts), 3)
+        self.assertEqual(len(set(prompts)), len(prompts))
+        self.assertTrue(all(isinstance(prompt, str) and prompt.strip() and len(prompt) <= 128 for prompt in prompts))
+        self.assertTrue(any("read-only" in prompt.lower() for prompt in prompts))
 
         marketplace = load_json(ROOT / ".agents" / "plugins" / "marketplace.json")
         self.assertEqual(marketplace["name"], PLUGIN_NAME)
@@ -103,11 +104,7 @@ class PublicationManifestTests(unittest.TestCase):
 
     def test_hermes_skills_index_covers_all_lifecycle_skills(self) -> None:
         index = load_json(ROOT / "skills.sh.json")
-        listed = {
-            skill
-            for grouping in index["groupings"]
-            for skill in grouping.get("skills", [])
-        }
+        listed = {skill for grouping in index["groupings"] for skill in grouping.get("skills", [])}
         self.assertEqual(listed, SKILL_NAMES)
         self.assertEqual({path.name for path in (ROOT / "skills").iterdir() if path.is_dir()}, SKILL_NAMES)
 
@@ -132,8 +129,12 @@ class PublicationManifestTests(unittest.TestCase):
                 self.assertEqual(adapter_manifest["version"], root_manifest["version"])
                 self.assertEqual(adapter_manifest["license"], root_manifest["license"])
                 self.assertEqual(adapter_manifest["skills"], root_manifest["skills"])
-                self.assertEqual(adapter_manifest["interface"]["displayName"], root_manifest["interface"]["displayName"])
-                self.assertEqual(adapter_manifest["interface"]["developerName"], root_manifest["interface"]["developerName"])
+                self.assertEqual(
+                    adapter_manifest["interface"]["displayName"], root_manifest["interface"]["displayName"]
+                )
+                self.assertEqual(
+                    adapter_manifest["interface"]["developerName"], root_manifest["interface"]["developerName"]
+                )
                 self.assertEqual(adapter_manifest["interface"]["category"], root_manifest["interface"]["category"])
                 for optional_field in ("capabilities", "defaultPrompt", "brandColor"):
                     if optional_field in root_manifest["interface"] or optional_field in adapter_manifest["interface"]:

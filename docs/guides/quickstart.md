@@ -79,15 +79,18 @@ risk profiles, resume, audits, imports and release checks, see
 
 ## Use ALK inside a host CLI
 
-Install the plugin or shared skill using the instructions for the selected
-adapter, then open the target repository in that host. Give the host this
-request:
+Install the plugin or shared skill for your host and open the target repository.
+For an investigation, request read-only findings. For a small fix, check scope
+and risk first, then use the lightest route allowed by project policy.
+An existing ALK run keeps its plan, review and approval requirements.
+
+For managed work, give the host a request like this one.
 
 ```
-Use the agent-workflow-orchestrator skill for this task.
-Follow the full ALK lifecycle: clarify the request, create and independently
-review the plan, freeze it before implementation, audit the implementation,
-and finish only with accepted evidence and final proof.
+Use agent-workflow-orchestrator. Resume the current run if one exists.
+For new work, assess risk, prepare a proportionate plan and obtain independent
+review. Freeze before implementation and stay within the approved scope.
+Audit the result and finish only with accepted evidence and final proof.
 Task: <describe the task or name the Markdown file to read>
 ```
 
