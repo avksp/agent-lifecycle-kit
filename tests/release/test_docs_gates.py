@@ -363,8 +363,6 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         russian_modes = (ROOT / "docs/ru/adapters/usage-modes.md").read_text(encoding="utf-8")
         english_matrix = (ROOT / "docs/adapters/support-matrix.md").read_text(encoding="utf-8")
         russian_matrix = (ROOT / "docs/ru/adapters/support-matrix.md").read_text(encoding="utf-8")
-        english_launch = (ROOT / "docs/reference/qualified-host-launch.md").read_text(encoding="utf-8")
-        russian_launch = (ROOT / "docs/ru/reference/qualified-host-launch.md").read_text(encoding="utf-8")
         english_quickstart = (ROOT / "docs/guides/quickstart.md").read_text(encoding="utf-8")
         russian_quickstart = (ROOT / "docs/ru/quickstart.md").read_text(encoding="utf-8")
         display_names = {
@@ -398,7 +396,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             self.assertIn("agent-workflow-orchestrator", text)
             self.assertIn("PLANNING_ONLY_QUALIFIED", text)
 
-        for adapter_id, descriptor in descriptors.items():
+        for adapter_id in descriptors:
             with self.subTest(adapter=adapter_id):
                 command = f"agent-lifecycle start --adapter {adapter_id} --file task.md"
                 english_page = (ROOT / f"docs/adapters/{adapter_id}.md").read_text(encoding="utf-8")
@@ -410,8 +408,6 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                 self.assertIn(f"[{name}]({adapter_id}.md)", russian_modes)
                 self.assertIn(f"[{name}]({adapter_id}.md)", english_matrix)
                 self.assertIn(f"[{name}]({adapter_id}.md)", russian_matrix)
-                self.assertIn(f"[{name}](../adapters/{adapter_id}.md)", english_launch)
-                self.assertIn(f"[{name}](../adapters/{adapter_id}.md)", russian_launch)
                 self.assertIn(command, english_page)
                 self.assertIn(command, russian_page)
                 self.assertIn("usage-modes.md", english_page)
@@ -424,9 +420,6 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                 else:
                     self.assertIn("command creates ALK intake", english_page)
                     self.assertIn("Команда создаёт входные артефакты ALK", russian_page)
-                version = descriptor["qualifiedLaunch"]["expectedHostVersion"]
-                self.assertIn(version, english_launch)
-                self.assertIn(version, russian_launch)
 
         self.assertEqual(len(descriptors), 12)
         self.assertIn(
@@ -435,6 +428,41 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         self.assertIn(
             "## Проверенные профили", (ROOT / "docs/ru/reference/qualified-host-launch.md").read_text(encoding="utf-8")
         )
+
+    def test_launch_versions_are_bound_to_visible_adapter_rows(self) -> None:
+        from validate_manuals import DOC_RULES, _check_doc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _copy_manual_inputs(root)
+            for language in ("", "ru/"):
+                for guide in ("qualified-host-launch", "planning-only-launch"):
+                    path = f"docs/{language}reference/{guide}.md"
+                    text = (ROOT / path).read_text(encoding="utf-8")
+                    codex, claude = (
+                        next(line for line in text.splitlines() if line.startswith("| ") and name in line)
+                        for name in ("Codex", "Claude Code")
+                    )
+                    version, other = (row.split("|")[2].strip() for row in (codex, claude))
+                    swapped = text.replace(codex, codex.replace(version, other)).replace(
+                        claude, claude.replace(other, version)
+                    )
+                    cases = {
+                        "swapped": swapped,
+                        "hidden": text.replace(codex, f"<!--\n{codex}\n-->"),
+                        "hidden cells": text.replace(codex, f"<!--\n{codex} --> | visible |"),
+                        "same label": text.replace(codex, f"<!--\n{codex} --> {codex.replace(version, '`stale`')}"),
+                        "wrong cell": text.replace(codex, codex.replace(version, f"<!-- --> | {version}")),
+                        "duplicate": text.replace(codex, f"{codex}\n{codex}"),
+                        "example": text.replace(codex, f"```\n{codex}\n```"),
+                    }
+                    for case, candidate in cases.items():
+                        with self.subTest(path=path, case=case):
+                            _write_text(root / path, candidate)
+                            blockers = []
+                            check = _check_doc(root, path, dict(DOC_RULES)[path], blockers, set())
+                            self.assertEqual(check["status"], "FAIL")
+                            self.assertIn("docs-launch-version", {b["code"] for b in blockers})
 
     def test_task_flow_docs_define_completion_and_cost_boundaries(self) -> None:
         english = (ROOT / "docs/guides/how-alk-works.md").read_text(encoding="utf-8")
@@ -917,7 +945,6 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                     }
                 ),
             )
-            _write_text(root / "adapters/goose/adapter.descriptor.json", '{"adapterId":"goose","host":"goose"}\n')
             evidence = root / "docs-compat.json"
 
             _run("tools/release/validate_manuals.py", "--root", str(root), "--evidence", str(evidence))
@@ -1167,6 +1194,8 @@ def _assert_links_resolve(path: Path, root: Path = ROOT) -> None:
 def _copy_manual_inputs(root: Path) -> None:
     from validate_manuals import DOC_RULES, MANUAL_PAIRS
 
+    for descriptor in (ROOT / "adapters").glob("*/adapter.descriptor.json"):
+        _write_text(root / descriptor.relative_to(ROOT), descriptor.read_text(encoding="utf-8"))
     declared = {path for path, _required in DOC_RULES}
     declared.update(english for english, _russian in MANUAL_PAIRS)
     declared.update(path for _english, paths in MANUAL_PAIRS for path in paths)

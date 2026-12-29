@@ -137,17 +137,6 @@ PROMOTION_CHECKS = (
 )
 RELEASE_CHECKS = ("validate_adapter_conformance.py", "validate_manuals.py", "validate_support_matrix.py")
 
-HOST_VERSIONS = (
-    "2026.07.23",
-    "0.46.0",
-    "1.45.0",
-    "0.2.118",
-    "0.19.0",
-    "0.30.0",
-    "0.0.34",
-    "0.83.0",
-    "0.21.8",
-)
 MANAGED_SESSION = (
     "`agent-adapter-session-receipt.v1`",
     "`agent-managed-adapter-launch-receipt.v1`",
@@ -175,10 +164,6 @@ LOCAL_LAUNCH = (
 QUALIFIED_LAUNCH = (
     "agent-host-launch-qualification-receipt.v1",
     "agent-lifecycle adapter launch-profile",
-    "0.147.0",
-    "2.1.226",
-    "1.18.15",
-    *HOST_VERSIONS,
 )
 PLANNING_LAUNCH = (
     "agent-lifecycle start",
@@ -192,7 +177,6 @@ PLANNING_LAUNCH = (
     ".alk/planning-sessions",
     "DRAFT_PLAN_REVIEW",
     "modelCallsStarted",
-    *HOST_VERSIONS,
 )
 
 # A manual can have multiple obligations. Preserve their order in evidence.

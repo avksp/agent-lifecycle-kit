@@ -196,8 +196,8 @@ def public_contract_tokens(text: str) -> set[str]:
     return {token for _, tokens in manual_lines(text) for token in tokens}
 
 
-def manual_lines(text: str) -> Iterator[tuple[str, tuple[str, ...]]]:
-    """Yield prose and single-backtick tokens separately, preserving line boundaries."""
+def manual_lines(text: str, *, keep_inline: bool = False) -> Iterator[tuple[str, tuple[str, ...]]]:
+    """Yield prose and tokens, optionally retaining single-backtick cells in place."""
     fence = ""
     delimiter = ""
     for line in text.splitlines():
@@ -225,6 +225,8 @@ def manual_lines(text: str) -> Iterator[tuple[str, tuple[str, ...]]]:
                 if marker[0] == delimiter:
                     if delimiter == "`" and start is not None:
                         tokens.append(line[start : marker.end()])
+                        if keep_inline:
+                            visible[-1] = visible[-1][:-1] + tokens[-1]
                     delimiter = ""
                     cursor = marker.end()
             elif marker[0] == "<!--":
@@ -348,6 +350,31 @@ def _missing_requirements(relative: str, text: str, required: tuple[str, ...]) -
     return missing
 
 
+def _launch_version_errors(root: Path, text: str, *, planning: bool) -> list[str]:
+    rows: dict[str, list[str]] = {}
+    for visible, _ in manual_lines(text, keep_inline=True):
+        cells = visible.split("|", 3)
+        if len(cells) == 4 and not cells[0]:
+            rows.setdefault(cells[1].strip(), []).append(cells[2].strip())
+
+    errors = []
+    for page in ADAPTER_DOCS:
+        adapter = Path(page).stem
+        name = HOST_DISPLAY_NAMES[adapter]
+        if planning:
+            label = f"{name} Agent" if adapter in {"cursor", "hermes"} else name
+        else:
+            label = f"[{name}](../adapters/{adapter}.md)"
+        descriptor = _read_descriptor(root, adapter)
+        launch = descriptor.get("qualifiedLaunch")
+        version = launch.get("expectedHostVersion") if isinstance(launch, dict) else None
+        if descriptor.get("adapterId") != adapter or not isinstance(version, str) or not version:
+            errors.append(f"{adapter} missing version declaration")
+        elif rows.get(label) != [f"`{version}`"]:
+            errors.append(f"{adapter} expected one row for {version}")
+    return errors
+
+
 def _check_doc(
     root: Path,
     relative: str,
@@ -368,6 +395,10 @@ def _check_doc(
         if relative in ADAPTER_DOCS
         else _missing_requirements(relative, text, required)
     )
+    if path.name in {"qualified-host-launch.md", "planning-only-launch.md"}:
+        for error in _launch_version_errors(root, text, planning=path.name == "planning-only-launch.md"):
+            blockers.append({"code": "docs-launch-version", "message": f"{relative} {error}"})
+            check["status"] = "FAIL"
     if missing:
         blockers.append(
             {"code": "docs-compat-required-text-missing", "message": f"{relative} missing: {', '.join(missing)}"}
