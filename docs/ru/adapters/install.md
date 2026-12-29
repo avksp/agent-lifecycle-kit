@@ -162,6 +162,9 @@ opencode --version
 agent-lifecycle adapter install-plan --descriptor adapters/opencode/adapter.descriptor.json
 ```
 
+Предварительный план показывает копирование навыков. Размещение плагина,
+дескриптора и документации описано в [руководстве OpenCode](opencode.md).
+
 Отображение прогресса: `WATCH`; нормализация телеметрии хоста остаётся в адаптере
 OpenCode.
 

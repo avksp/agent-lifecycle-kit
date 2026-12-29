@@ -8,10 +8,14 @@
 Текущий уровень поддержки: `VERIFIED` для OpenCode CLI `1.18.9` в указанной
 локальной связке хоста, провайдера и модели.
 
-Локальная установка зависит от конфигурации OpenCode: скопируйте `skills/*` в
-`.opencode/skills/` или `~/.config/opencode/skills/`, а
-`adapters/opencode/plugins/agent-lifecycle-kit.js` — в соответствующий каталог
-`.opencode/plugins/`.
+OpenCode загружает плагины и навыки отдельно. Для новой установки в проекте
+следуйте инструкции `INSTALL_FOR_AGENTS.md` в корне рабочей копии ALK.
+Команда `adapter install-plan` показывает копирование только навыков.
+Разместите `skills/` и `docs/` рядом в `.opencode/`, чтобы относительные ссылки
+навыков работали. Поместите `adapters/opencode/plugins/agent-lifecycle-kit.js`
+в `.opencode/plugins/`, а его дескриптор в `.opencode/adapter.descriptor.json`.
+Для установки на уровне пользователя сохраните эту структуру в
+`~/.config/opencode/`. Перед обновлением проверьте существующие файлы.
 
 Проверка:
 

@@ -202,6 +202,30 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             self.assertIn(adapter, english)
             self.assertIn(adapter, russian)
 
+    def test_opencode_source_install_includes_skill_dependencies(self) -> None:
+        import shlex
+
+        guide = (ROOT / "INSTALL_FOR_AGENTS.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(guide.splitlines()), 25)
+        self.assertNotIn("work/release-0-5", guide)
+        self.assertNotIn("v0.5.0", guide)
+        (archive,) = (line for line in guide.splitlines() if " archive " in line)
+        argv = shlex.split(archive.partition("|")[0])
+        self.assertEqual(argv[:5], ["git", "-C", "$KIT", "archive", "$KIT_REV"])
+        self.assertCountEqual(
+            argv[5:],
+            [
+                "skills",
+                "docs",
+                "adapters/opencode/adapter.descriptor.json",
+                "adapters/opencode/plugins/agent-lifecycle-kit.js",
+            ],
+        )
+        for source in argv[5:]:
+            self.assertTrue((ROOT / source).exists(), source)
+        self.assertIn("mkdir .opencode", guide)
+        self.assertIn("mv .opencode/adapters/opencode/{adapter.descriptor.json,plugins} .opencode/", guide)
+
     def test_release_entry_docs_have_resolving_links(self) -> None:
         # These entry points are not individually required by the compatibility rules.
         required = {
