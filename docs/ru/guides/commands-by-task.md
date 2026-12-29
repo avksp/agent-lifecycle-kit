@@ -66,7 +66,8 @@ agent-lifecycle plan check \
   --manifest tasks/release-<version>/plan.manifest.json \
   --lock tasks/release-<version>/plan.lock.json
 agent-lifecycle plan acceptance-check \
-  --manifest tasks/release-<version>/plan.manifest.json
+  --manifest tasks/release-<version>/plan.manifest.json \
+  --acceptance tasks/release-<version>/acceptance-criteria.md
 agent-lifecycle plan refs-check \
   --manifest tasks/release-<version>/plan.manifest.json
 agent-lifecycle plan completeness-check \
@@ -108,16 +109,33 @@ agent-lifecycle start \
   --adapter <adapter-id> \
   --mode implement \
   --risk auto \
-  --risk-profile-out work/risk-profile.json \
-  --file work/run/adapter-run-request.json
+  --file tasks/my-release/plan.manifest.json \
+  --state work/my-release/run.state.json \
+  --lock tasks/my-release/plan.lock.json \
+  --task WS-01 \
+  --operation-id start-WS-01-attempt-1 \
+  --expected-revision 3 \
+  --source-revision "$(git rev-parse HEAD)" \
+  --host-model-profile <host-model-profile.json> \
+  --risk-profile-out work/my-release/WS-01/risk-profile.json
 
 agent-lifecycle workflow task-start \
-  --risk-profile work/risk-profile.json
+  --state work/my-release/run.state.json \
+  --task WS-01 \
+  --operation-id start-WS-01-attempt-1 \
+  --expected-revision 3 \
+  --source-revision "$(git rev-parse HEAD)" \
+  --risk-profile work/my-release/WS-01/risk-profile.json \
+  --reason "start risk-aware attempt"
 ```
 
-Профиль выбирает нейтральный к провайдеру маршрут модели, ограничения по
-токенам и времени и подтверждения использования для заявленного уровня риска.
-Он не выбирает провайдера внешнего инструмента и не обходится стороной
+Выберите профиль, соответствующий адаптеру. В обеих командах укажите
+текущие разрешённые ревизии состояния и исходного кода. `start` только вычисляет профиль и не изменяет состояние
+workflow. `workflow task-start` проверяет тот же идентификатор операции и связи
+происхождения, затем изменяет состояние, чтобы авторизовать попытку. Профиль
+выбирает нейтральный к провайдеру маршрут модели, ограничения по токенам и
+времени и подтверждения использования для заявленного уровня риска. Он не
+выбирает провайдера внешнего инструмента и не обходится стороной
 зафиксированный план.
 
 Возобновление управляемой ALK-сессии выполняется с проверкой её связей:
@@ -235,10 +253,17 @@ agent-lifecycle project profile check
 ```
 agent-lifecycle report progress --state work/state.json --terminal
 agent-lifecycle report progress --state work/state.json --watch --terminal
-agent-lifecycle report status-view --state work/state.json
-agent-lifecycle context check --state work/state.json
-agent-lifecycle goal check --state work/state.json
-agent-lifecycle goal summarize --state work/state.json
+agent-lifecycle report status-view --project-root .
+agent-lifecycle context check \
+  --profile profiles/small-context-profile.v1.json \
+  --task-packet work/context/task-packet.json \
+  --summary work/context/summary.json
+agent-lifecycle goal check \
+  --record work/goal-record.json \
+  --state work/state.json
+agent-lifecycle goal summarize \
+  --record work/goal-record.json \
+  --state work/state.json
 ```
 
 Эти команды только читают состояние и строят его представление. Модель они не
@@ -284,11 +309,12 @@ python tools/release/validate_publication_versions.py \
   --target-ref v<version> \
   --evidence work/evidence/publication-versions.json
 agent-lifecycle benchmark evaluate \
-  --manifest benchmarks/reference-tasks/manifest.json \
-  --out work/evaluation/reference-task-results.json
+  --suite benchmarks/reference-tasks/manifest.json \
+  --artifact work/benchmark/submission.json \
+  --out work/benchmark/evaluation.json
 ```
 
-Используйте `--tracked-release` для доказательств публикации, а
+Используйте `--scope tracked-release` для доказательств публикации, а
 `--include-local-artifacts`, если локальный сгенерированный артефакт намеренно
 включён в проверку.
 

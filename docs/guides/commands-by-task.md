@@ -64,7 +64,8 @@ agent-lifecycle plan check \
   --manifest tasks/release-<version>/plan.manifest.json \
   --lock tasks/release-<version>/plan.lock.json
 agent-lifecycle plan acceptance-check \
-  --manifest tasks/release-<version>/plan.manifest.json
+  --manifest tasks/release-<version>/plan.manifest.json \
+  --acceptance tasks/release-<version>/acceptance-criteria.md
 agent-lifecycle plan refs-check \
   --manifest tasks/release-<version>/plan.manifest.json
 agent-lifecycle plan completeness-check \
@@ -103,16 +104,33 @@ agent-lifecycle start \
   --adapter <adapter-id> \
   --mode implement \
   --risk auto \
-  --risk-profile-out work/risk-profile.json \
-  --file work/run/adapter-run-request.json
+  --file tasks/my-release/plan.manifest.json \
+  --state work/my-release/run.state.json \
+  --lock tasks/my-release/plan.lock.json \
+  --task WS-01 \
+  --operation-id start-WS-01-attempt-1 \
+  --expected-revision 3 \
+  --source-revision "$(git rev-parse HEAD)" \
+  --host-model-profile <host-model-profile.json> \
+  --risk-profile-out work/my-release/WS-01/risk-profile.json
 
 agent-lifecycle workflow task-start \
-  --risk-profile work/risk-profile.json
+  --state work/my-release/run.state.json \
+  --task WS-01 \
+  --operation-id start-WS-01-attempt-1 \
+  --expected-revision 3 \
+  --source-revision "$(git rev-parse HEAD)" \
+  --risk-profile work/my-release/WS-01/risk-profile.json \
+  --reason "start risk-aware attempt"
 ```
 
-The profile selects a provider-neutral model route, token and time limits, and
-usage receipts for the declared risk level. It does not select a provider for
-the host or bypass the frozen plan.
+Choose a host model profile for the selected adapter. Use the current
+authorized state revision and source revision in both commands.
+`start` only projects the profile and does not mutate workflow state.
+`workflow task-start` validates the same operation and lineage, then mutates
+state to authorize the attempt. The profile selects a provider-neutral model
+route, token and time limits, and usage receipts for the declared risk level.
+It does not select a provider for the host or bypass the frozen plan.
 
 Resume an ALK-managed session with its stored lineage:
 
@@ -205,7 +223,6 @@ agent-lifecycle review-mesh quorum \
   --synthesis work/review-mesh/synthesis.json \
   --min-reviewers 2 \
   --out work/review-mesh/quorum.json
-  --synthesis work/review-mesh/synthesis.json
 ```
 
 The adapters run the selected hosts and models. ALK stores neutral identities,
@@ -228,10 +245,17 @@ risk, write scope, required reviews and acceptance.
 ```
 agent-lifecycle report progress --state work/state.json --terminal
 agent-lifecycle report progress --state work/state.json --watch --terminal
-agent-lifecycle report status-view --state work/state.json
-agent-lifecycle context check --state work/state.json
-agent-lifecycle goal check --state work/state.json
-agent-lifecycle goal summarize --state work/state.json
+agent-lifecycle report status-view --project-root .
+agent-lifecycle context check \
+  --profile profiles/small-context-profile.v1.json \
+  --task-packet work/context/task-packet.json \
+  --summary work/context/summary.json
+agent-lifecycle goal check \
+  --record work/goal-record.json \
+  --state work/state.json
+agent-lifecycle goal summarize \
+  --record work/goal-record.json \
+  --state work/state.json
 ```
 
 These commands are read-only projections. They do not call a model.
@@ -274,11 +298,12 @@ python tools/release/validate_publication_versions.py \
   --target-ref v<version> \
   --evidence work/evidence/publication-versions.json
 agent-lifecycle benchmark evaluate \
-  --manifest benchmarks/reference-tasks/manifest.json \
-  --out work/evaluation/reference-task-results.json
+  --suite benchmarks/reference-tasks/manifest.json \
+  --artifact work/benchmark/submission.json \
+  --out work/benchmark/evaluation.json
 ```
 
-Use `--tracked-release` for publication evidence and
+Use `--scope tracked-release` for publication evidence and
 `--include-local-artifacts` when a local generated artifact is deliberately
 part of the check.
 
