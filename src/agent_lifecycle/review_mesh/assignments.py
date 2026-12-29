@@ -75,22 +75,27 @@ def build_review_mesh_assignment_packet(
         independence_requirement=independence_requirement,
     )
     require_review_mesh_assignment_pass(validate_review_mesh_assignment(assignment, profile=selected_profile))
+    return reviewer_packet_from_assignment(assignment, profile=selected_profile)
+
+
+def reviewer_packet_from_assignment(assignment: dict[str, Any], *, profile: dict[str, Any]) -> dict[str, Any]:
+    """Derive the ordinary host packet from a previously validated assignment."""
     packet_body = {
         "schemaVersion": "agent-review-mesh-reviewer-packet.v1",
         "assignment": assignment,
         "reviewerTask": {
-            "phase": phase,
-            "mode": mode,
-            "subject": subject,
+            "phase": assignment["phase"],
+            "mode": assignment["mode"],
+            "subject": assignment["subject"],
             "expectedResultSchema": "agent-review-mesh-result.v2"
-            if "remedyProfile" in selected_profile
+            if "remedyProfile" in profile
             else "agent-review-mesh-result.v1",
             "hostOwnedExecution": True,
             "alkCoreLaunchAllowed": False,
             "promptAuthorityGranted": False,
         },
         "budgetCap": assignment["budgetCap"],
-        "providerNeutralModelClassHint": reviewer["modelClass"],
+        "providerNeutralModelClassHint": assignment["reviewer"]["modelClass"],
         "productionPromotionClaimed": False,
     }
     return {**packet_body, "packetDigest": canonical_digest(packet_body)}
