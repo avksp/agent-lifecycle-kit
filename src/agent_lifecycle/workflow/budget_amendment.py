@@ -147,7 +147,7 @@ def inspect_running_budget(
     operation_id: str,
     usage_identity: dict | None = None,
 ) -> dict:
-    """Compare cumulative or last signed usage on a resumed attempt without granting authority."""
+    """Compare current usage or the last signed observation without granting authority."""
     root = artifact_root.resolve(strict=True)
     context = store.read_budget_amendment_context(task_id)
     accounting = context["accounting"]

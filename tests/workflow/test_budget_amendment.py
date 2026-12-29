@@ -49,12 +49,15 @@ WRITER = EvidenceRef("fixture:budget-amendment", "a" * 64)
 
 
 class BudgetAmendmentTests(unittest.TestCase):
-    def setUp(self) -> None:
+    def setup_store(self, *, pause: bool) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(chdir(self.root))
         self.source = _initialize_git_baseline(self.root)
         self.signature = "work/decision.signature.json"
-        self.journal, self.store = self._store()
+        self.journal, self.store = self._store(pause=pause)
+
+    def setUp(self) -> None:
+        self.setup_store(pause=True)
         self.delta = {"maxBillableTokens": 1050, "maxInvocations": 4}
         self.context = self.store.read_budget_amendment_context("WS-01")
         self.bound = amendment._snapshot(self.state_path, self.root, self.context, "WS-01", "proposal")
@@ -62,7 +65,7 @@ class BudgetAmendmentTests(unittest.TestCase):
             self.bound, self.context["accounting"], self.delta, "request", amendment.operator_observed_at()
         )
 
-    def _create_native_run(self) -> None:
+    def _create_native_run(self, *, pause: bool) -> None:
         self.state_path = self.root / "work/controller.json"
         initialize_workflow_state(self.state_path, package_id="package", run_id="run", package_root="..")
         manifest_path = _write_authority_bundle(self.root, kind="integrity")
@@ -133,9 +136,12 @@ class BudgetAmendmentTests(unittest.TestCase):
             reason="synthetic run",
         )
         self.state = load_state(self.state_path)
-        self._pause_active_attempt(dict(billableTokens=1001, invocations=3, wallSeconds=3))
+        if pause:
+            self._pause_active_attempt(dict(billableTokens=1001, invocations=3, wallSeconds=3))
+        else:
+            self._start_active_attempt()
 
-    def _pause_active_attempt(self, usage: dict) -> None:
+    def _start_active_attempt(self) -> dict:
         profile_path = "work/risk-profile.json"
         profile = _risk_profile(operation_id="start-attempt")
         profile.update({key: self.state[key] for key in ("planRevision", "planDigest", "sourceRevision")})
@@ -154,7 +160,10 @@ class BudgetAmendmentTests(unittest.TestCase):
             reason="fixture attempt",
         )
         self.state = load_state(self.state_path)
-        receipt = _model_usage_receipt(profile["modelRoute"])
+        return profile["modelRoute"]
+
+    def _pause_active_attempt(self, usage: dict) -> None:
+        receipt = _model_usage_receipt(self._start_active_attempt())
         receipt.update(planDigest=self.state["planDigest"], sourceRevision=self.source)
         receipt["usage"].update(usage)
         usage_path, policy_path, decision_path = (
@@ -202,8 +211,8 @@ class BudgetAmendmentTests(unittest.TestCase):
         row[6] = projection["ackRef"]["sha256"]
         return row
 
-    def _store(self):
-        self._create_native_run()
+    def _store(self, *, pause=True):
+        self._create_native_run(pause=pause)
         journal = self.enterContext(Journal(self.root / "accounting.db", WRITER))
         scope, current_policy, initial = import_data("run", unknown=())
         allocations = {"": 100}

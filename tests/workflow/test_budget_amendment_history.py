@@ -465,3 +465,70 @@ class AmendmentHistoryTests(unittest.TestCase):
         c._sign(schemaVersion="agent-active-budget-amendment.v1")
         with self.assertRaises(LifecycleError):
             c._verify()
+
+
+class InitialRunningBudgetTests(unittest.TestCase):
+    def setUp(self):
+        c = self.case = fixture.BudgetAmendmentTests()
+        self.addCleanup(c.doCleanups)
+        c.setup_store(pause=False)
+        self.task = c.state["tasks"][0]
+
+    def inspect(self, ref=None):
+        c = self.case
+        before = fixture.inventory(c.root), c.journal._db.total_changes
+        try:
+            return amendment.inspect_running_budget(
+                c.state_path,
+                store=c.store,
+                artifact_root=c.root,
+                task_id="WS-01",
+                operation_id="inspect",
+                usage_identity=ref,
+            )
+        finally:
+            self.assertEqual(before, (fixture.inventory(c.root), c.journal._db.total_changes))
+
+    def receipt(self, tokens=700, attempt=1):
+        c = self.case
+        receipt = fixture._model_usage_receipt(self.task["attemptModelRoute"])
+        receipt.update(planDigest=c.state["planDigest"], sourceRevision=c.source, attempt=attempt)
+        receipt["usage"].update(billableTokens=tokens, invocations=1, wallSeconds=3)
+        path = f"work/usage-{tokens}-{attempt}.json"
+        _write_canonical_fixture(c.root / path, receipt)
+        return prepared_artifact_identity(path, receipt)
+
+    def test_first_observation_keeps_the_original_limits(self):
+        for tokens, expected in [(700, "PASS"), (1001, "FAIL"), (None, "UNAVAILABLE")]:
+            with self.subTest(tokens=tokens):
+                report = self.inspect(self.receipt(tokens))
+                self.assertEqual(report["status"], "DATA_CANDIDATE")
+                self.assertIsNone(report["lineage"]["previous"])
+                self.assertEqual(report["effectiveLimits"]["maxBillableTokens"], 1000)
+                self.assertEqual(report["knownUsageBounds"].get("billableTokens"), tokens)
+                self.assertEqual(report["limitValidation"]["status"], expected)
+                self.assertEqual(report["routeBudgetExceeded"], tokens == 1001)
+                self.assertFalse(report["nativePermissionGranted"] or report["financialAdmission"])
+
+    def test_initial_inspection_requires_current_receipt_and_complete_projection(self):
+        with self.assertRaises(LifecycleError):
+            self.inspect()
+        with self.assertRaises(LifecycleError):
+            self.inspect(self.receipt(attempt=2))
+        c = self.case
+        journal = amendment.event_log_path(c.state_path, c.state)
+        journal.write_bytes(journal.read_bytes().splitlines(keepends=True)[0])
+        with self.assertRaises(LifecycleError):
+            self.inspect(self.receipt())
+
+    def test_no_pairs_requires_the_native_start_and_absent_decision_fields(self):
+        c = self.case
+        events = amendment._journal(c.state_path, c.state)
+        start = events["start-attempt"]
+        self.assertEqual(_pairs(events, start, self.task, running=True), [])
+        with self.assertRaises(LifecycleError):
+            _pairs({}, start, self.task, running=True)
+        for key in ("budgetDecision", "budgetDecisionApplied"):
+            for value in (None, {"path": "prior.json"}):
+                with self.subTest(key=key, value=value), self.assertRaises(LifecycleError):
+                    _pairs(events, start, {**self.task, key: value}, running=True)
