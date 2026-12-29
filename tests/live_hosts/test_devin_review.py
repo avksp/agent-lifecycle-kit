@@ -12,8 +12,10 @@ from unittest.mock import patch
 from tools.live_hosts import devin_review as devin
 from tools.live_hosts import review_mesh_runner as runner
 
+from agent_lifecycle.adapter_sessions.external_jobs import external_job_attempt_path, run_external_job
 from agent_lifecycle.adapter_sessions.process import run_process
 from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest, sha256_hex
+from agent_lifecycle.contracts.external_job_schemas import build_external_job_request
 from agent_lifecycle.contracts.process_execution_schemas import build_process_execution_receipt, command_identity_hash
 from agent_lifecycle.review_mesh import build_review_mesh_assignment_packet, build_review_mesh_profile
 from tests.review_mesh.test_result_import import _raw_output
@@ -111,46 +113,101 @@ class CaptureTests(unittest.TestCase):
         )
         return devin.observe(**{**args, **overrides})
 
-    def run_stub(self, *, timeout=False):
-        # Adapter label is synthetic. No provider, workspace or credentials.
-        script = "import sys, time; sys.stdout.buffer.write(" + repr(self.stdout) + "); sys.stdout.buffer.flush()"
+    def job_request(self, *, timeout=False):
+        return build_external_job_request(
+            job_id=self.key.assignment,
+            operation=self.key.assignment,
+            attempt=1,
+            adapter_id="devin",
+            execution_kind="PROCESS",
+            descriptor_digest="1" * 64,
+            plan_digest="2" * 64,
+            plan_lock_digest="3" * 64,
+            source_revision="synthetic",
+            source_snapshot_digest="4" * 64,
+            limits=dict(
+                maxWallSeconds=1 if timeout else 10,
+                maxAttempts=1,
+                maxOutputBytes=1048576,
+                maxArtifactBytes=4096,
+                maxArtifacts=1,
+                maxCostMicros=1000,
+                maxReportedTokens=20000,
+                cancelGraceSeconds=1,
+            ),
+        )
+
+    def run_stub(self, root, request, *, timeout=False, verdict="PASS"):
+        # Offline synthetic transport only. No provider or live admission.
+        script = (
+            "import sys,time,hashlib; "
+            f"assert hashlib.sha256(sys.stdin.buffer.read()).hexdigest()=={sha256_hex(self.wire)!r}; "
+            f"sys.stdout.buffer.write({self.stdout!r}); sys.stdout.buffer.flush()"
+        )
         argv = [sys.executable, "-I", "-S", "-c", script + ("; time.sleep(30)" if timeout else "")]
         command = command_identity_hash(argv)
         starts = []
-        attempt = "fixture-timeout" if timeout else "fixture-pass"
-        with tempfile.TemporaryDirectory() as cwd:
-            result = run_process(
-                argv,
-                env={k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ},
-                cwd=Path(cwd),
-                timeout_seconds=0.5 if timeout else 10,
-                max_output_bytes=1048576,
-                strict_utf8=True,
-                operation_id=self.key.assignment,
-                adapter_id="devin",
-                attempt_id=attempt,
-                on_started=starts.append,
-                on_input=lambda _: None,
-            )
+
+        def launch(*args, **kwargs):
+            return run_process(*args, **kwargs, strict_utf8=True, on_started=starts.append, on_input=lambda _: None)
+
+        view = run_external_job(
+            request,
+            argv,
+            job_root=root / "jobs",
+            cwd=root,
+            env={k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ},
+            verdict=verdict,
+            process_runner=launch,
+            stdin_text=self.wire.decode(),
+        )
         self.assertEqual(len(starts), 1)
         self.assertEqual(starts[0]["commandIdentityHash"], command)
-        self.assertIs(result["timedOut"], timeout)
-        native = result["processReceipt"]
-        stdout = result["stdout"].encode("utf-8")
+        native = view["processReceipt"]
+        self.assertIs(native["timedOut"], timeout)
         pin = self.pin._replace(
-            attempt_id=attempt,
+            attempt_id=self.key.assignment + "-attempt-1",
             command_hash=command,
             process_hash=starts[0]["processIdentityHash"],
             process_receipt=native["receiptDigest"],
-            stdout=sha256_hex(stdout),
         )
-        return pin, native, stdout
+        return pin, view
 
     def test_native_timeout_stops_before_import(self):
-        pin, native, _ = self.run_stub(timeout=True)
-        self.assertTrue(native["timedOut"])
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        request = self.job_request(timeout=True)
+        pin, view = self.run_stub(root, request, timeout=True)
         with self.assertRaises(LifecycleError):
-            devin._completed_process(canonical_bytes(native), pin)
+            devin._completed_process(canonical_bytes(view["processReceipt"]), pin)
+        with self.assertRaises(LifecycleError):
+            devin.recover_job(
+                key=self.key,
+                model=self.model,
+                packet=self.wire,
+                receipt=pin,
+                export=canonical_bytes(self.document),
+                job_root=root / "jobs",
+                request=canonical_bytes(request),
+                view_digest=view["viewDigest"],
+            )
+
+    def test_transport_failure_with_complete_output_is_not_a_review(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        request = self.job_request()
+        pin, view = self.run_stub(root, request, verdict="FAIL")
+        self.assertTrue(view["result"]["blockingEligible"])
+        self.assertEqual(view["processReceipt"]["status"], "PASS")
+        with self.assertRaises(LifecycleError):
+            devin.recover_job(
+                key=self.key,
+                model=self.model,
+                packet=self.wire,
+                receipt=pin,
+                export=canonical_bytes(self.document),
+                job_root=root / "jobs",
+                request=canonical_bytes(request),
+                view_digest=view["viewDigest"],
+            )
 
     def test_capture_and_replay_through_runner(self):
         case = self
@@ -158,28 +215,34 @@ class CaptureTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         calls = []
         capture = root / "export"
-        stdout = root / "stdout"
-        process = root / "process"
+        request = self.job_request()
+        attempt = external_job_attempt_path(request, job_root=root / "jobs")
+        process = attempt / "process-receipt.json"
         published = root / "result"
         pins = root / "owner-pins"
 
-        def reload_capture():
+        def reload_capture(**overrides):
             fields = json.loads(pins.read_bytes())
             fields["key"] = runner.Key(**fields["key"])
             model = fields["model"]
             model["route"] = runner.Route(**model["route"])
             fields["model"] = devin.Model(**model)
-            return case.observe(
+            args = dict(
+                key=case.key,
+                model=case.model,
+                packet=case.wire,
+                view_digest=fields.pop("view_digest"),
+                request=canonical_bytes(request),
+                job_root=root / "jobs",
                 receipt=devin.Receipt(**fields),
-                process=process.read_bytes(),
                 export=capture.read_bytes(),
-                stdout=stdout.read_bytes(),
             )
+            return devin.recover_job(**{**args, **overrides})
 
         class Owner:
             def acquire(self, key):
                 case.assertEqual(key, case.key)
-                if capture.exists():
+                if pins.exists() or attempt.exists():
                     self.observation = reload_capture()
                     return runner.Saved(key, self.observation, published.read_bytes() if published.exists() else None)
                 return runner.Start(key, self.invoke)
@@ -187,15 +250,14 @@ class CaptureTests(unittest.TestCase):
             def invoke(self, wire):
                 calls.append(wire)
                 case.assertEqual(wire, case.wire)
-                pin, native, output = case.run_stub()
-                case.assertEqual(output, case.stdout)
-                process.write_bytes(canonical_bytes(native))
+                pin, view = case.run_stub(root, request)
+                case.assertEqual(view["result"]["verdict"], "PASS")
                 capture.write_bytes(canonical_bytes(case.document))
-                stdout.write_bytes(output)
                 pins.write_bytes(
                     canonical_bytes(
                         dict(
                             pin._asdict(),
+                            view_digest=view["viewDigest"],
                             key=pin.key._asdict(),
                             model=dict(pin.model._asdict(), route=pin.model.route._asdict()),
                         )
@@ -242,6 +304,20 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(usage["cachedInputTokens"], 12000)
         self.assertEqual(usage["outputTokens"], 50)
         self.assertNotIn(b"synthetic-1", published.read_bytes())
+
+        for change in (dict(view_digest="0" * 64), dict(request=canonical_bytes(self.job_request(timeout=True)))):
+            with self.assertRaises(LifecycleError):
+                reload_capture(**change)
+        for name in ("response.stdout", "process-receipt.json", "result.json"):
+            with self.subTest(name=name):
+                file = attempt / name
+                data = file.read_bytes()
+                file.unlink()
+                with self.assertRaises(LifecycleError):
+                    execute(Owner())
+                file.write_bytes(data)
+                file.chmod(0o600)
+        self.assertEqual(calls, [self.wire])
 
     def test_owner_pins_and_exact_answer(self):
         for change in (
