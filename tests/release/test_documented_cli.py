@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import io
-import re
-import shlex
 import tempfile
 import unittest
 from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
+
+from tools.release.docs_compat_rules import documented_commands
 
 from agent_lifecycle.cli.parsers import build_parser
 
@@ -21,21 +21,6 @@ VALUES = {
     ("--support-level", "<AUTO|WATCH|MANUAL|UNSUPPORTED>"): "WATCH",
     ("--hook-point", "<hook-point>"): "after-workflow-run",
 }
-
-
-def _examples(text):
-    # Consume all fence languages, including indented and unlabelled blocks.
-    for block in re.finditer(r"^ *```[^`\n]*\n(.*?)^ *```[ \t]*$", text, re.M | re.S):
-        lines = iter(enumerate(block[1].splitlines(), text.count("\n", 0, block.start(1)) + 1))
-        for number, line in lines:
-            if not line.lstrip().startswith("agent-lifecycle "):
-                continue
-            while line.endswith("\\"):
-                continuation = next(lines, None)
-                if continuation is None:
-                    raise ValueError(f"Dangling continuation on line {number}")
-                line = line[:-1] + continuation[1]
-            yield number, shlex.split(line, comments=True)[1:]
 
 
 class DocumentedCliTests(unittest.TestCase):
@@ -63,7 +48,7 @@ class DocumentedCliTests(unittest.TestCase):
             seen = set()
             for path in manuals:
                 relative = path.relative_to(ROOT).as_posix()
-                for line, args in _examples(path.read_text(encoding="utf-8")):
+                for line, args in documented_commands(path.read_text(encoding="utf-8")):
                     seen.add(relative)
                     implicit = (
                         relative
@@ -81,7 +66,7 @@ class DocumentedCliTests(unittest.TestCase):
 
     def test_incomplete_examples_are_rejected(self):
         sample = "   ```bash\n   agent-lifecycle adapter run \\\n     --adapter codex\n   ```\n"
-        self.assertEqual(list(_examples(sample)), [(2, ["adapter", "run", "--adapter", "codex"])])
+        self.assertEqual(list(documented_commands(sample)), [(2, ["adapter", "run", "--adapter", "codex"])])
         for args in (["adapter", "run", "--adapter", "codex"], ["version", "--unknown-option"]):
             with self.subTest(args=args), self.assertRaises(AssertionError):
                 self._check(args)

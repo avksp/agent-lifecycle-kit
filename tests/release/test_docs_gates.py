@@ -838,6 +838,53 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                 text = path.read_text(encoding="utf-8").casefold()
                 self.assertNotRegex(text, r"деф+ект")
 
+    def test_required_examples_match_tokens_in_their_own_manual(self) -> None:
+        from validate_docs_compat import _missing_requirements
+
+        progress = "agent-lifecycle report progress"
+        start = "agent-lifecycle start --adapter <adapter-id> --file task.md"
+        for language in ("", "ru/"):
+            path = f"docs/{language}adapters/usage-modes.md"
+            with self.subTest(path=path):
+                prose = f"{start}\n{progress}\n"
+                wrong = (
+                    "```bash\nagent-lifecycle report progress-bridge\n" + start.replace("--file", "--text") + "\n```"
+                )
+                self.assertEqual(_missing_requirements(path, prose + wrong, (progress, start)), [progress, start])
+                wrapped = start.replace("--adapter", "\\\n  --adapter").replace("task.md", '"task.md"')
+                valid = f"```sh\n{wrapped}\n{progress} --terminal\n```"
+                self.assertEqual(_missing_requirements(path, valid, (start, progress)), [])
+                self.assertEqual(_missing_requirements(path, progress, (progress,)), [progress])
+
+    def test_malformed_example_preserves_document_failure_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_min_docs(root, unsupported_verified_row=False)
+            for lang, invalid in (("", '"unclosed'), ("ru/", "\\")):
+                relative = f"docs/{lang}adapters/managed-session-support.md"
+                page = root / relative
+                _write_text(
+                    page, page.read_text(encoding="utf-8") + f"\n```sh\nagent-lifecycle adapter run {invalid}\n```\n"
+                )
+            evidence = root / "invalid.json"
+            result = _run_no_check(
+                "tools/release/validate_docs_compat.py", "--root", str(root), "--evidence", str(evidence)
+            )
+            self.assertNotEqual(result.returncode, 0)
+            payload = json.loads(evidence.read_text(encoding="utf-8"))
+            self.assertEqual(payload["status"], "FAIL")
+            self.assertEqual(
+                [
+                    item["message"]
+                    for item in payload["blockers"]
+                    if item["code"] == "docs-compat-required-text-missing"
+                ],
+                [
+                    f"docs/{lang}adapters/managed-session-support.md missing: agent-lifecycle adapter run"
+                    for lang in ("", "ru/")
+                ],
+            )
+
     def test_docs_compat_evidence_passes_current_docs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             evidence = Path(tmp) / "docs-compat.json"
