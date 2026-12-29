@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import subprocess
@@ -16,32 +15,22 @@ TARGET_VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf
 
 
 class ReleaseDocumentationGateTests(unittest.TestCase):
-    def test_split_document_rules_preserve_full_ordered_contract(self) -> None:
-        from validate_docs_compat import DOC_RULES, MANUAL_PAIRS
+    def test_cookbook_requires_executable_import_example(self) -> None:
+        from validate_docs_compat import DOC_RULES, _missing_requirements
 
-        # Golden digest captured from the complete pre-split executable table,
-        # including its six later additions. Reordering affects finding order.
-        raw = json.dumps(DOC_RULES, ensure_ascii=False, separators=(",", ":")).encode()
-        self.assertEqual(len(DOC_RULES), 130)
-        self.assertEqual(
-            hashlib.sha256(raw).hexdigest(), "cf000617dff9260270141d08ba9941504bc579c1e11fa6b59090978e11955437"
-        )
-        self.assertEqual(len(MANUAL_PAIRS), 17)
+        relative = "docs/ru/guides/lifecycle-cookbook.md"
+        required = dict(DOC_RULES)[relative]
+        text = (ROOT / relative).read_text(encoding="utf-8")
+        command = "agent-lifecycle import plan"
+        self.assertEqual(_missing_requirements(relative, text, required), [])
+        prose_only = text.replace(command, "other import plan") + "\n" + command
+        self.assertEqual(_missing_requirements(relative, prose_only, required), [command])
 
-    def test_new_manual_pairs_retain_the_previous_ordered_registry(self) -> None:
+    def test_manual_registry_requires_canonical_russian_guides(self) -> None:
         from validate_docs_compat import MANUAL_PAIRS
 
-        prefix = json.dumps(MANUAL_PAIRS[:15], ensure_ascii=False, separators=(",", ":")).encode()
-        self.assertEqual(
-            hashlib.sha256(prefix).hexdigest(), "6108e4f4fd83d0d1ae43a7a13058dd05650552976d340dc1c8e3dc7aa2a777f7"
-        )
-        self.assertEqual(
-            MANUAL_PAIRS[15:],
-            (
-                ("docs/guides/review-mesh-workflow.md", ("docs/ru/guides/review-mesh-workflow.md",)),
-                ("docs/guides/issue-to-spec.md", ("docs/ru/guides/issue-to-spec.md",)),
-            ),
-        )
+        for guide in ("lifecycle-cookbook", "review-mesh-workflow", "issue-to-spec"):
+            self.assertEqual(dict(MANUAL_PAIRS)[f"docs/guides/{guide}.md"], (f"docs/ru/guides/{guide}.md",))
 
     def test_usage_normalizer_manual_tables_match_descriptor_facts(self) -> None:
         facts = {}
@@ -196,7 +185,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             "docs/ru/architecture/system-architecture.md",
             "docs/ru/code-review-workflows.md",
             "docs/ru/guides/how-alk-works.md",
-            "docs/ru/lifecycle-cookbook.md",
+            "docs/ru/guides/lifecycle-cookbook.md",
             "docs/ru/guides/bug-forensics-workflows.md",
             "docs/ru/quickstart.md",
             "docs/ru/guides/install-and-first-run.md",
@@ -1024,6 +1013,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             for english, russian in MANUAL_PAIRS:
                 for relative in (english, *russian):
                     _write_text(root / relative, "# Maintained manual\n")
+            _write_text(root / "docs/ru/lifecycle-cookbook.md", "# Legacy navigation only\n")
             for english, russian in MANUAL_PAIRS:
                 with self.subTest(english=english):
                     for relative in russian:

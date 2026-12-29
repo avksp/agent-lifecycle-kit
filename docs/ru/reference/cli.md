@@ -465,7 +465,7 @@ release-accounting --release-id <id> --artifact <путь> --project-root <пу�
   ALK.
 - `agent-lifecycle quality template-list/template-check`: просмотр и проверка
   черновых шаблонов задач.
-- Частые сценарии собраны в `docs/ru/lifecycle-cookbook.md`: исследование,
+- Частые сценарии собраны в `docs/ru/guides/lifecycle-cookbook.md`: исследование,
   проверка Markdown, проверка изменений и аудит реализации.
 
 Для передачи плана другому проверяющему используйте `plan verify` с манифестом,

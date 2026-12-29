@@ -25,7 +25,7 @@ MANUAL_PAIRS = (
     ),
     ("docs/guides/controlled-technical-english.md", ("docs/ru/guides/controlled-technical-english.md",)),
     ("docs/guides/how-alk-works.md", ("docs/ru/guides/how-alk-works.md",)),
-    ("docs/guides/lifecycle-cookbook.md", ("docs/ru/guides/lifecycle-cookbook.md", "docs/ru/lifecycle-cookbook.md")),
+    ("docs/guides/lifecycle-cookbook.md", ("docs/ru/guides/lifecycle-cookbook.md",)),
     ("docs/guides/verified-adapter-release-checklist.md", ("docs/ru/guides/verified-adapter-release-checklist.md",)),
     ("docs/operations/retention-maintenance.md", ("docs/ru/operations/retention-maintenance.md",)),
     ("docs/reference/lifecycle-cost.md", ("docs/ru/reference/lifecycle-cost.md",)),

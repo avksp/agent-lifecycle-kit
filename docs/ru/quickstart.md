@@ -118,7 +118,7 @@ reviewer-c: <необязательная третья проверка>
 
 - [Установка ALK и первый запуск](guides/install-and-first-run.md)
 - [Команды по задачам](guides/commands-by-task.md)
-- [Практические сценарии жизненного цикла](lifecycle-cookbook.md)
+- [Практические сценарии жизненного цикла](guides/lifecycle-cookbook.md)
 - [Сценарии проверки кода](code-review-workflows.md)
 - [Использование ALK с адаптером](adapters/usage-modes.md)
 - [Настройка рабочего процесса и управления выполнением](reference/workflow-customization.md)

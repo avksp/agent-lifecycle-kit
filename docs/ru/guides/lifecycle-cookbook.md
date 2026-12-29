@@ -3,7 +3,8 @@
 Для канонического JSON и уже разрешённых локальных переходов используйте
 [детерминированные операции workflow](#deterministic-workflow-recipes).
 
-Raw input остаётся draft-only до разрешения reviewed authority.
+Текст задачи и импортированный план остаются черновиками. Для запуска
+нужны проверенный план и действующее разрешение на конкретную попытку.
 
 ## Канонический маршрут выполнения
 
@@ -36,7 +37,12 @@ Fast feedback выполняется до mandatory acceptance checks и пол�
 
 ## Только исследование и планирование
 
-Сохраните задачу в файле и запустите режим исследования:
+Сохраните задачу в файле `work/tasks/research.md`. Пример задания приведён ниже.
+
+> Изучи сессии адаптеров и предложи план улучшений. Опиши границы модулей,
+> риски, открытые вопросы и команды будущей проверки. Код не меняй.
+
+Подставьте идентификатор своего адаптера и запустите исследование.
 
 ```bash
 agent-lifecycle start \
@@ -85,6 +91,15 @@ agent-lifecycle import plan \
 артефакт. Проверка должна охватывать требования, критерии приёмки, подтверждения,
 границы записи, безопасность и заявления о готовности выпуска.
 
+Например, в `work/review/plan-review-task.md` попросите проверить план по
+`work/review/plan-import.json` без начала реализации. Передайте файл задания
+в режиме проверки.
+
+```bash
+agent-lifecycle start --adapter <adapter-id> --mode review \
+  --file work/review/plan-review-task.md --out work/review/plan-review-start.json
+```
+
 ## Проверка изменений кода
 
 Подготовьте явную задачу проверки и передайте её ALK:
@@ -100,17 +115,23 @@ agent-lifecycle start \
   --out work/code-review/current/start.json
 ```
 
-Если архитектура описана, перечислите её документы в задаче. Подробные примеры
-находятся в [сценариях проверки кода](code-review-workflows.md).
+Если архитектура описана, перечислите её документы в задаче. Иначе попросите
+сначала определить ответственность модулей и затем проверить изменения.
+Для проверки переданной реализации см. [аудит пакета](code-review-workflows.md).
+Для GitHub PR получите ветку через GitHub CLI, для GitLab MR используйте
+refspec запроса. См. [примеры для GitHub и GitLab](https://github.com/avksp/agent-lifecycle-kit/blob/main/docs/ru/code-review-workflows.md).
 
 ## Задача с учётом риска
 
 Используйте этот маршрут только после проверки и фиксации плана. Сначала
-получите профиль выполнения без изменения состояния:
+получите профиль выполнения без изменения состояния. В примере используется
+Codex. Для другого адаптера замените и его идентификатор, и профиль хоста.
+Укажите актуальную ревизию состояния вместо примера `3`. Убедитесь, что
+`HEAD` соответствует разрешённой ревизии исходного кода.
 
 ```bash
 agent-lifecycle start \
-  --adapter <adapter-id> \
+  --adapter codex \
   --mode implement \
   --risk auto \
   --file tasks/my-release/plan.manifest.json \
@@ -119,8 +140,8 @@ agent-lifecycle start \
   --task WS-01 \
   --operation-id start-WS-01-attempt-1 \
   --expected-revision 3 \
-  --source-revision <source-sha> \
-  --host-model-profile profiles/hosts/host-live-profile.v1.json \
+  --source-revision "$(git rev-parse HEAD)" \
+  --host-model-profile profiles/hosts/codex-live-profile.v1.json \
   --risk-profile-out work/my-release/WS-01/risk-profile.json
 ```
 
@@ -132,7 +153,7 @@ agent-lifecycle workflow task-start \
   --task WS-01 \
   --operation-id start-WS-01-attempt-1 \
   --expected-revision 3 \
-  --source-revision <source-sha> \
+  --source-revision "$(git rev-parse HEAD)" \
   --risk-profile work/my-release/WS-01/risk-profile.json \
   --reason "начать попытку с учётом риска"
 ```
@@ -340,7 +361,8 @@ agent-lifecycle goal view \
   --terminal
 ```
 
-Команда не заявляет о завершении. Она только объединяет цель, состояние,
+Команда читает данные без изменения состояния и не подтверждает завершение.
+Она объединяет цель, состояние,
 прогресс, расход и сводку изменений.
 
 ## Исправление с Bug Forensics
@@ -364,7 +386,8 @@ Forensics](bug-forensics-workflows.md).
 assign`, запустите проверяющих вне ALK, импортируйте их структурированные
 ответы, затем объедините находки и проверьте кворум. Поддерживаются любые
 доступные связки адаптеров и моделей. Подробнее: [групповая
-проверка](../reference/review-mesh.md).
+проверка](../reference/review-mesh.md). В [примерах для Codex, Claude и OpenCode](https://github.com/avksp/agent-lifecycle-kit/blob/main/docs/ru/guides/review-mesh-workflow.md)
+адаптер запускает выбранную модель. Конкретное назначение определяет политика проекта.
 
 ## Правила безопасности
 

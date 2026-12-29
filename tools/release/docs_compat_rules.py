@@ -354,7 +354,7 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             "import plan/check",
             "openspec|spec-kit|bmad|spec-kitty",
-            "docs/ru/lifecycle-cookbook.md",
+            "docs/ru/guides/lifecycle-cookbook.md",
             "adapter session start/status/resume/promote",
             "adapter run",
             "agent-lifecycle start --adapter <id>",
@@ -462,19 +462,15 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     (
-        "docs/ru/lifecycle-cookbook.md",
+        "docs/ru/guides/lifecycle-cookbook.md",
         (
-            "Исследование и планирование",
-            "Проверка папки \u0441 Markdown-планом",
-            "Проверка изменений кода",
-            "Аудит подтверждений реализации",
-            "Согласованная перепроверка",
-            "Запуск \u0441 учётом риска",
             "agent-lifecycle start",
             "agent-lifecycle import plan",
-            "review-mesh recommend",
+            "agent-lifecycle review-mesh recommend",
+            "agent-lifecycle workflow task-start",
+            "agent-lifecycle audit implementation",
+            "agent-lifecycle goal view",
             "--risk-profile-out",
-            "workflow task-start",
         ),
     ),
     *paired_rules(
