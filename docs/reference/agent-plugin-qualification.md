@@ -2,8 +2,8 @@
 
 [Русская версия](../ru/reference/agent-plugin-qualification.md)
 
-ALK publishes a portable Agent Plugins package with the seven maintained
-lifecycle skills. Client qualification answers a narrower question: whether a
+Profiles without `package.skillSet` require exactly the seven original skills.
+Profiles with `procedures-v1` require all ten skills. Client qualification answers a narrower question: whether a
 selected client can discover the package that the operator installed.
 
 ## What is checked
@@ -13,7 +13,7 @@ The qualification receipt is bound to:
 - the exact package version and package digest;
 - the selected client profile and its digest;
 - the observed client version;
-- the `plugin.json` projection and seven canonical skills; and
+- the `plugin.json` projection and the exact skill set in the profile; and
 - the result of two read-only client commands, when a live probe is run.
 
 The client owns installation, trust prompts, permissions, updates and local

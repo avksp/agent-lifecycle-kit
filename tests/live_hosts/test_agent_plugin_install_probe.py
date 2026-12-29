@@ -7,12 +7,14 @@ from pathlib import Path
 from agent_lifecycle.contracts import read_json_object
 from agent_lifecycle.host_protocol.agent_plugin_qualification import run_agent_plugin_qualification_probe
 
-
 ROOT = Path(__file__).resolve().parents[2]
 SKILLS = (
     "agent-first-planning",
     "agent-plan-to-workers",
     "agent-workflow-orchestrator",
+    "alk-run",
+    "alk-spec",
+    "alk-verify",
     "audit-agent-plan",
     "audit-plan-implementation",
     "bug-forensics",
@@ -39,7 +41,7 @@ class AgentPluginInstallProbeTests(unittest.TestCase):
                     (tree / "skills" / skill / "SKILL.md").write_text("# skill\n", encoding="utf-8")
             profile = read_json_object(ROOT / "adapters/codex/agent_plugin_profile.json")
 
-            def runner(argv: list[str], timeout: float) -> dict[str, object]:
+            def runner(_argv: list[str], timeout: float) -> dict[str, object]:
                 self.assertEqual(timeout, 10)
                 return {"status": "PASS", "exitCode": 0, "timedOut": False, "stdout": "codex 1.68.0\nsecret-output\n", "stderr": "", "blockers": []}
 

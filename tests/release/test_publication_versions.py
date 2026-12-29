@@ -121,7 +121,9 @@ class PublicationVersionTests(unittest.TestCase):
         feature = {item["id"]: item for item in manifest["documentedFeatures"]}[
             "bounded-skill-instructions-and-resources"
         ]
-        self.assertEqual(feature["skillCount"], 7)
+        self.assertEqual(feature["skillCount"], 10)
+        self.assertEqual(feature["routerContractCount"], 7)
+        self.assertEqual(feature["standaloneProcedureCount"], 3)
         self.assertEqual(feature["requiredDocumentCount"], 19)
         self.assertEqual(feature["readingCaseCount"], 8)
         for key in (

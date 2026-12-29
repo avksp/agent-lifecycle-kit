@@ -4,7 +4,6 @@ import re
 import unittest
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[2]
 SKILLS_ROOT = ROOT / "skills"
 
@@ -13,6 +12,9 @@ EXPECTED_SKILLS = {
     "audit-agent-plan",
     "agent-plan-to-workers",
     "agent-workflow-orchestrator",
+    "alk-run",
+    "alk-spec",
+    "alk-verify",
     "audit-plan-implementation",
     "bug-forensics",
     "issue-to-spec",
@@ -41,6 +43,9 @@ class SkillPackTests(unittest.TestCase):
                 self.assertTrue(text.startswith("---\n"))
                 self.assertIn(f"name: {name}\n", text)
                 self.assertIn("description:", text)
+                if name in {"alk-run", "alk-spec", "alk-verify"}:
+                    self.assertTrue(text.splitlines()[4].startswith("1. `agent-lifecycle "))
+                    continue
                 self.assertRegex(
                     text,
                     re.compile(r"^## (Contract|Inputs|Lifecycle)", re.MULTILINE),

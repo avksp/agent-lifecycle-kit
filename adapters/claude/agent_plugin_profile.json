@@ -12,10 +12,14 @@
     "name": "agent-lifecycle-kit",
     "manifestPath": "plugin.json",
     "skillsPath": "skills",
+    "skillSet": "procedures-v1",
     "requiredSkills": [
       "agent-first-planning",
       "agent-plan-to-workers",
       "agent-workflow-orchestrator",
+      "alk-run",
+      "alk-spec",
+      "alk-verify",
       "audit-agent-plan",
       "audit-plan-implementation",
       "bug-forensics",
@@ -54,5 +58,5 @@
     "maturityReadOnly": true,
     "managedLaunchReadOnly": true
   },
-  "profileDigest": "676e9d3755211037ada73a704c22ba098291ee0c00ff3fe356d0d9c8234bd65e"
+  "profileDigest": "273a9f0515543f08795909d97f11799a887fc7ee4f64c913f931294cc392e635"
 }

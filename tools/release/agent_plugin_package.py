@@ -15,7 +15,7 @@ SPEC_VERSION = "1.0.0"
 SCHEMA_ID = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
 SCHEMA_PATH = Path("schemas/agent-plugins/1.0.0/plugin.schema.json")
 PROVENANCE_PATH = Path("schemas/agent-plugins/1.0.0/provenance.json")
-EXPECTED_SKILLS = (
+ROUTER_SKILLS = (
     "agent-first-planning",
     "agent-plan-to-workers",
     "agent-workflow-orchestrator",
@@ -24,6 +24,8 @@ EXPECTED_SKILLS = (
     "bug-forensics",
     "issue-to-spec",
 )
+PROCEDURES = ("alk-run", "alk-spec", "alk-verify")
+EXPECTED_SKILLS = tuple(sorted((*ROUTER_SKILLS, *PROCEDURES)))
 REQUIRED_DOCUMENTS = (
     "docs/guides/lifecycle-cookbook.md",
     "docs/guides/controlled-technical-english.md",

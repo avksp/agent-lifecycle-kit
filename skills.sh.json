@@ -8,6 +8,9 @@
         "audit-agent-plan",
         "agent-plan-to-workers",
         "agent-workflow-orchestrator",
+        "alk-run",
+        "alk-spec",
+        "alk-verify",
         "audit-plan-implementation",
         "bug-forensics",
         "issue-to-spec"

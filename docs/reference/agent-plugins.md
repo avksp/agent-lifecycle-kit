@@ -10,7 +10,7 @@ replace the Python package, adapter projections or lifecycle commands.
 The release archive contains one root manifest and the canonical ALK skills:
 
 ```text
-agent-lifecycle-kit-agent-plugin-v2.29.0.zip
+agent-lifecycle-kit-agent-plugin-v<version>.zip
 ├── plugin.json
 ├── docs/
 │   ├── guides/
@@ -20,11 +20,17 @@ agent-lifecycle-kit-agent-plugin-v2.29.0.zip
     ├── agent-first-planning/SKILL.md
     ├── agent-plan-to-workers/SKILL.md
     ├── agent-workflow-orchestrator/SKILL.md
+    ├── alk-run/SKILL.md
+    ├── alk-spec/SKILL.md
+    ├── alk-verify/SKILL.md
     ├── audit-agent-plan/SKILL.md
     ├── audit-plan-implementation/SKILL.md
     ├── bug-forensics/SKILL.md
     └── issue-to-spec/SKILL.md
 ```
+
+The 2.55 source adds three standalone procedures to seven skills with full contracts.
+Use `alk-spec` for planning, `alk-run` for continuation and `alk-verify` for task review.
 
 The root manifest uses the Agent Plugins 1.0.0 contract and declares the
 release version. The `skills/` directory is generated from the repository
