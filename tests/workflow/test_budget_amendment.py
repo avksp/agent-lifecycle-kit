@@ -49,11 +49,14 @@ WRITER = EvidenceRef("fixture:budget-amendment", "a" * 64)
 
 
 class BudgetAmendmentTests(unittest.TestCase):
-    def setup_store(self, *, pause: bool) -> None:
+    def setup_root(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(chdir(self.root))
         self.source = _initialize_git_baseline(self.root)
         self.signature = "work/decision.signature.json"
+
+    def setup_store(self, *, pause: bool) -> None:
+        self.setup_root()
         self.journal, self.store = self._store(pause=pause)
 
     def setUp(self) -> None:
@@ -213,6 +216,9 @@ class BudgetAmendmentTests(unittest.TestCase):
 
     def _store(self, *, pause=True):
         self._create_native_run(pause=pause)
+        return self.bind_store()
+
+    def bind_store(self):
         journal = self.enterContext(Journal(self.root / "accounting.db", WRITER))
         scope, current_policy, initial = import_data("run", unknown=())
         allocations = {"": 100}
