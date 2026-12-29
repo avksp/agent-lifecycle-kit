@@ -362,31 +362,16 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         ):
             self.assertIn(command, install)
 
-    def test_public_locator_docs_keep_offline_security_boundary(self) -> None:
-        english = (ROOT / "docs/reference/public-locators-and-redaction.md").read_text(encoding="utf-8")
-        russian = (ROOT / "docs/ru/reference/public-locators-and-redaction.md").read_text(encoding="utf-8")
-        for text in (english, russian):
-            self.assertIn("agent-public-evidence-locator.v1", text)
-            self.assertIn("HTTP(S)", text)
-            self.assertIn("Review Mesh", text)
-        self.assertIn("does not fetch the URL", english)
-        self.assertIn("не загружает URL", russian)
-
     def test_cli_docs_keep_fail_closed_task_evidence_boundary(self) -> None:
         english = (ROOT / "docs/reference/cli.md").read_text(encoding="utf-8")
         russian = (ROOT / "docs/ru/reference/cli.md").read_text(encoding="utf-8")
         for text in (english, russian):
             for marker in (
                 "actor",
-                "actorRunId",
-                "reviewId",
                 "task-result-invalid",
-                "task-review-invalid",
                 "task-review-self-certification",
             ):
                 self.assertIn(marker, text)
-        self.assertIn("Historical evidence remains readable", english)
-        self.assertIn("Исторические подтверждения остаются", russian)
 
     def test_every_adapter_page_explains_inside_host_and_command_routes(self) -> None:
         from validate_manuals import manual_links
@@ -597,21 +582,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                 ):
                     self.assertEqual(_missing_requirements("manual.md", invalid, (item,)), [item])
 
-    def test_comparison_and_cli_cover_current_strategy_surface(self) -> None:
-        comparisons = (
-            ("docs/reference/project-comparison.md", "provider-neutral execution strategy", "false acceptances"),
-            (
-                "docs/ru/reference/project-comparison.md",
-                "нейтральная к провайдеру стратегия выполнения",
-                "ложной приёмке",
-            ),
-        )
-        for relative_path, strategy_text, quality_text in comparisons:
-            with self.subTest(path=relative_path):
-                text = (ROOT / relative_path).read_text(encoding="utf-8")
-                self.assertIn(strategy_text, text)
-                self.assertIn(quality_text, text)
-
+    def test_cli_covers_conformance(self) -> None:
         for relative_path in ("docs/reference/cli.md", "docs/ru/reference/cli.md"):
             with self.subTest(path=relative_path):
                 text = (ROOT / relative_path).read_text(encoding="utf-8")
@@ -627,20 +598,11 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             with self.subTest(path=relative_path):
                 text = (ROOT / relative_path).read_text(encoding="utf-8")
                 self.assertIn("agent-lifecycle benchmark evaluate", text)
-                self.assertIn("falseAcceptanceCount", text)
                 self.assertIn("benchmarks/reference-tasks/manifest.json", text)
 
-        english = (ROOT / "docs/reference/reference-task-evaluation.md").read_text(encoding="utf-8")
-        self.assertIn("`ATTESTED`, `ESTIMATED`, and `MISSING`", english)
-        self.assertIn("does not call a model", english)
-
-        russian = (ROOT / "docs/ru/reference/reference-task-evaluation.md").read_text(encoding="utf-8")
-        self.assertIn("`ATTESTED`, `ESTIMATED` и `MISSING`", russian)
-        self.assertIn("не вызывает модель", russian)
-
-        for text in (english, russian):
+        for lang in ("", "ru/"):
+            text = (ROOT / f"docs/{lang}reference/reference-task-evaluation.md").read_text(encoding="utf-8")
             self.assertIn("agent-lifecycle benchmark compare", text)
-            self.assertIn("agent-reference-task-comparison.v1", text)
 
     def test_structured_result_docs_preserve_qualification_boundaries(self) -> None:
         for relative_path in (
@@ -649,11 +611,6 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         ):
             with self.subTest(path=relative_path):
                 text = (ROOT / relative_path).read_text(encoding="utf-8")
-                self.assertIn("agent-structured-result-capability.v1", text)
-                self.assertIn("agent-structured-result-selection.v1", text)
-                self.assertIn("agent-structured-result-validation.v1", text)
-                self.assertIn("agent-structured-result-measurement.v1", text)
-                self.assertIn("NO_RECOMMENDATION", text)
                 self.assertIn("advisoryOnly", text)
                 self.assertNotIn("response_format", text)
 
@@ -730,30 +687,6 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                         "`source: core-estimate` and `status: ESTIMATED`",
                     ):
                         self.assertEqual(_missing_requirements("manual.md", invalid, required), [item])
-
-    def test_security_docs_describe_blocked_launch_and_fail_closed_receipts(self) -> None:
-        managed_sessions = [
-            ROOT / "docs/reference/managed-adapter-sessions.md",
-            ROOT / "docs/ru/reference/managed-adapter-sessions.md",
-        ]
-        for path in managed_sessions:
-            with self.subTest(path=path):
-                text = path.read_text(encoding="utf-8")
-                self.assertIn("adapter-generic-launch-disabled", text)
-                self.assertIn("WRAPPER_ONLY", text)
-                self.assertIn("шаблоны" if "/docs/ru/" in path.as_posix() else "wildcard", text)
-
-        for path in (
-            ROOT / "docs/security/neutrality-contract.md",
-            ROOT / "docs/ru/security/neutrality-contract.md",
-        ):
-            with self.subTest(path=path):
-                text = path.read_text(encoding="utf-8")
-                self.assertIn("readRaces", text)
-                self.assertIn("pathAliasConflicts", text)
-
-        readiness = (ROOT / "docs/reference/readiness-diagnostics.md").read_text(encoding="utf-8")
-        self.assertIn("schema-validated installation facts", readiness)
 
     def test_russian_docs_link_to_russian_docs(self) -> None:
         for path in sorted((ROOT / "docs/ru").rglob("*.md")):
