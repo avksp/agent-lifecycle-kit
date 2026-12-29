@@ -599,17 +599,6 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             with self.subTest(path=relative_path):
                 text = (ROOT / relative_path).read_text(encoding="utf-8")
                 self.assertIn("agent-lifecycle start --adapter codex", text)
-                self.assertIn("agent-lifecycle strategy resolve", text)
-                self.assertIn("agent-lifecycle task compile-small", text)
-                self.assertIn("agent-lifecycle benchmark compare", text)
-                self.assertIn("DEFERRED_UNTIL_FREEZE", text)
-                self.assertIn("agent-execution-strategy.v1", text)
-                self.assertIn("automaticAdoptionEligible", text)
-                self.assertIn("--strategy-out", text)
-                self.assertIn("--strategy-descriptor", text)
-                self.assertIn("--strategy-capability-manifest", text)
-                self.assertIn("modelCallsStarted: false", text)
-                self.assertIn("RELEASE_FULL", text)
 
     def test_python_package_guidance_is_synchronized(self) -> None:
         package_url = "https://pypi.org/project/agent-lifecycle-kit/"
@@ -632,120 +621,47 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                 package_pins.append(match.group(1))
         self.assertEqual(len(set(package_pins)), 1)
 
-    def test_external_verification_docs_preserve_trust_boundary(self) -> None:
-        english = (ROOT / "docs/reference/external-verification-checks.md").read_text(encoding="utf-8")
-        russian = (ROOT / "docs/ru/reference/external-verification-checks.md").read_text(encoding="utf-8")
-        for required in (
-            "agent-lifecycle quality external-check",
-            "import-boundaries",
-            "module-dependencies",
-            "declared-dependencies",
-            "UNAVAILABLE",
-            "authorityClaimed",
-            "Raw stdout and stderr are not persisted",
-            "source snapshot",
+    def test_reference_boundaries_outside_the_manual_registry(self) -> None:
+        # Mesh is optional in compatibility fixtures but mandatory in the source tree.
+        for language, disclaimer in (
+            ("", "not a task queue, daemon, model runtime or workflow controller"),
+            ("ru", "не является очередью задач, daemon, средой выполнения модели"),
         ):
-            self.assertIn(required, english)
-        for required in (
-            "agent-lifecycle quality external-check",
-            "import-boundaries",
-            "module-dependencies",
-            "declared-dependencies",
-            "UNAVAILABLE",
-            "authorityClaimed",
-            "Сырые stdout и stderr не сохраняются",
-            "снимок исходного дерева",
+            root = ROOT / "docs" / language / "reference"
+            for name in ("external-verification-checks", "external-tool-jobs", "security-analysis-profile"):
+                path = root / f"{name}.md"
+                with self.subTest(path=path):
+                    text = path.read_text(encoding="utf-8")
+                    self.assertNotIn("oracle", text.lower())
+                    if name == "external-tool-jobs":
+                        self.assertIn("CANCELLED", text)
+                        self.assertIn(disclaimer, text)
+            self.assertIn("CRITICAL", (root / "review-mesh.md").read_text(encoding="utf-8"))
+
+    def test_manual_fields_require_exact_inline_key_and_value(self) -> None:
+        from validate_docs_compat import _missing_requirements
+
+        for name, value in (
+            ("trusted", "false"),
+            ("qualityFloorPreserved", "true"),
+            ("usageNormalization.status", "FIXTURE_ONLY"),
+            ("status", "ATTESTED"),
+            ("source", "host"),
         ):
-            self.assertIn(required, russian)
-        self.assertNotIn("oracle", english.lower())
-        self.assertNotIn("oracle", russian.lower())
-
-    def test_external_tool_job_docs_preserve_optional_bounded_authority(self) -> None:
-        english = (ROOT / "docs/reference/external-tool-jobs.md").read_text(encoding="utf-8")
-        russian = (ROOT / "docs/ru/reference/external-tool-jobs.md").read_text(encoding="utf-8")
-        for text in (english, russian):
-            for marker in (
-                "agent-external-job-request.v1",
-                "adapter external-job run",
-                "CANCELLED",
-                "EXPIRED",
-                ".alk/external-jobs",
-                "0700",
-                "0600",
-                "NO_FINAL_VERDICT",
-                "authorityClaimed: false",
-                "productionPromotionClaimed: false",
-                "ALK_EXTERNAL_JOB_ARTIFACT_DIR",
-                "cancelGraceSeconds * 3",
-            ):
-                self.assertIn(marker, text)
-            self.assertNotIn("oracle", text.lower())
-        self.assertIn("not a task queue, daemon, model runtime or workflow controller", english)
-        self.assertIn(
-            "не является очередью задач, daemon, средой выполнения модели",
-            russian,
-        )
-
-    def test_security_analysis_docs_preserve_untrusted_and_independent_boundaries(self) -> None:
-        english = (ROOT / "docs/reference/security-analysis-profile.md").read_text(encoding="utf-8")
-        russian = (ROOT / "docs/ru/reference/security-analysis-profile.md").read_text(encoding="utf-8")
-        for text in (english, russian):
-            self.assertIn("trusted: false", text)
-            self.assertIn("authorityClaimed: false", text)
-            self.assertIn("security-analysis-verification-required", text)
-            self.assertNotIn("oracle", text.lower())
-        self.assertIn("host-process calls are disabled", english)
-        self.assertIn("вызовы модели, сети и процессов хоста по умолчанию запрещены", russian)
-
-    def test_review_efficiency_docs_preserve_quality_and_authority_boundaries(self) -> None:
-        efficiency = (
-            (ROOT / "docs/reference/review-efficiency.md").read_text(encoding="utf-8"),
-            (ROOT / "docs/ru/reference/review-efficiency.md").read_text(encoding="utf-8"),
-        )
-        independence = (
-            (ROOT / "docs/reference/evidence-independence.md").read_text(encoding="utf-8"),
-            (ROOT / "docs/ru/reference/evidence-independence.md").read_text(encoding="utf-8"),
-        )
-        review_mesh = (
-            (ROOT / "docs/reference/review-mesh.md").read_text(encoding="utf-8"),
-            (ROOT / "docs/ru/reference/review-mesh.md").read_text(encoding="utf-8"),
-        )
-        for text in efficiency:
-            for marker in (
-                "metrics audit-efficiency",
-                "qualityFloorPreserved: true",
-                "advisoryOnly: true",
-                "autoApply: false",
-                "UNAVAILABLE",
-                "NO_COMPARISON",
-                "FULL_AUDIT",
-            ):
-                self.assertIn(marker, text)
-
-        implementation_audit = (
-            (ROOT / "docs/reference/implementation-audit.md").read_text(encoding="utf-8"),
-            (ROOT / "docs/ru/reference/implementation-audit.md").read_text(encoding="utf-8"),
-        )
-        for text in implementation_audit:
-            for marker in (
-                "agent-lifecycle audit delta",
-                "agent-rework-delta-audit-receipt.v1",
-                "FULL_AUDIT_REQUIRED",
-            ):
-                self.assertIn(marker, text)
-        for text in independence:
-            for marker in ("statistical-check", "150", "300", "agent-statistical-evidence-set.v1"):
-                self.assertIn(marker, text)
-        for text in review_mesh:
-            for marker in (
-                "maxPlanReviewRounds",
-                "maxTaskAttempts",
-                "CRITICAL",
-                "agent-finding-disposition.v1",
-                "NO_FINAL_VERDICT",
-                "never becomes argv" if "# Review Mesh" in text else "никогда не становится argv",
-            ):
-                self.assertIn(marker, text)
+            pair = f"{name}: {value}"
+            for item in (pair, f"`{pair}`"):
+                with self.subTest(item=item):
+                    required = (item,)
+                    valid = f"`{name} :  {value}`"
+                    self.assertEqual(_missing_requirements("manual.md", valid, required), [])
+                    for invalid in (
+                        f"`{pair}Extra`",
+                        f"`other.{pair}`",
+                        f"<!-- `{pair}` -->",
+                        f"```text\n`{pair}`\n```",
+                        "`source: core-estimate` and `status: ESTIMATED`",
+                    ):
+                        self.assertEqual(_missing_requirements("manual.md", invalid, required), [item])
 
     def test_security_docs_describe_blocked_launch_and_fail_closed_receipts(self) -> None:
         managed_sessions = [
@@ -1220,7 +1136,7 @@ def _write_min_docs(root: Path, *, unsupported_verified_row: bool) -> None:
         "Cursor. Gemini CLI. Goose. Grok Build. Kimi Code. OpenInterpreter. Pi.\n"
         "`adapter-event-stream`.\n"
         "`agent-adapter-event-stream-receipt.v1`.\n"
-        "usageNormalization.status: FIXTURE_ONLY. Host-local token accounting.\n"
+        "`usageNormalization.status: FIXTURE_ONLY`. Host-local token accounting.\n"
         "| Codex | Projection | VERIFIED | Claim |\n"
         "| Claude Code | Projection | VERIFIED | Claim |\n"
         "| OpenCode | Projection | VERIFIED | Claim |\n"

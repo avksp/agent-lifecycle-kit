@@ -697,6 +697,7 @@ def main() -> int:
     return 0 if not blockers else 1
 
 
+FIELD_VALUE = re.compile(r"([\w.]+)[ \t]*:[ \t]*([\w-]+)")
 SCHEMA_NAME = re.compile(r"(?:agent|adapter)-[a-z0-9-]+\.v[0-9]+")
 
 
@@ -733,17 +734,25 @@ def public_contract_tokens(text: str) -> set[str]:
     return tokens
 
 
+def _documented_fields(tokens: set[str]) -> set[tuple[str, str]]:
+    return {(pair[1], pair[2]) for token in tokens if (pair := FIELD_VALUE.fullmatch(token[1:-1]))}
+
+
 def _missing_requirements(relative: str, text: str, required: tuple[str, ...]) -> list[str]:
     tokens: set[str] | None = None
+    fields: set[tuple[str, str]] = set()
     examples = CLI_EXAMPLES if relative in {"docs/reference/cli.md", "docs/ru/reference/cli.md"} else {}
     commands: list[list[str]] | None = None
     missing = []
     for item in required:
         name = item.strip("`")
-        if relative in PUBLIC_CONTRACT_PATHS or SCHEMA_NAME.fullmatch(name):
+        field = FIELD_VALUE.fullmatch(name)
+        if field or relative in PUBLIC_CONTRACT_PATHS or SCHEMA_NAME.fullmatch(name):
             if tokens is None:
                 tokens = public_contract_tokens(text)
-            if f"`{name}`" not in tokens:
+                fields = _documented_fields(tokens)
+            present = (field[1], field[2]) in fields if field else f"`{name}`" in tokens
+            if not present:
                 missing.append(item)
         elif item.startswith("agent-lifecycle "):
             if commands is None:
