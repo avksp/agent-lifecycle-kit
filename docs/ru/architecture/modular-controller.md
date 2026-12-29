@@ -39,7 +39,22 @@ Standalone release реализует controller как модульный Pytho
 | Корневая CLI dispatch | `cli/main.py`, `cli/parsers.py`, `cli/dispatch.py`, `cli/dispatch_adapters.py`, `cli/dispatch_contracts.py`, `cli/dispatch_lifecycle.py`, `cli/dispatch_observability.py`, `cli/dispatch_planning.py` | Тонкий entrypoint и обработчики групп команд реализованы; lifecycle semantics переносить сюда нельзя |
 | Release checks и live adapter promotion evidence | `tools/release/*`, `tools/live_hosts/*`, metadata and docs | Реализовано как release validators и host-local evidence tooling |
 
-Текущая проверка размеров: `cli/main.py` и `cli/dispatch.py` содержат соответственно 41 и 53 строки и остаются тонкими entrypoints. Root dispatcher выбирает focused adapter/readiness, contract/evidence, lifecycle, observability или planning handler; policy, follow-up и worktree handlers остаются отдельными command modules. Большинство production Python files ниже hard limits документа. `workflow/plan_adoption.py`, `workflow/finalization.py` и `workflow/task_transitions.py` сохраняют примерно 420–440 строк. Для нового lifecycle behavior следует выбирать focused domain module и небольшой dispatcher submodule, а не расширять `cli/dispatch.py`.
+`cli/main.py` разбирает аргументы и отдельно обрабатывает команду `neutrality`.
+Для остальных команд `cli/dispatch.py` выбирает обработчик по таблице
+`COMMAND_DISPATCH` из `cli/command_registry.py` и проверяет, принимает ли он
+оставшиеся аргументы. Логику жизненного цикла размещайте в профильных модулях.
+
+Чтобы проверить размеры файлов в текущей рабочей копии, выполните команду из корня репозитория.
+
+```sh
+python tools/release/validate_architecture_complexity.py --package-root src/agent_lifecycle --evidence work/module-sizes.json
+```
+
+В разделе отчёта `files` найдите поля `path` и `lines` для модулей CLI и для
+`workflow/plan_adoption.py`, `workflow/finalization.py` и
+`workflow/task_transitions.py`. Проверьте `warnings` даже при результате
+`PASS`. Если файл превышает `targetFileLines`, оцените возможность разделить его.
+Превышение `hardFileLines` блокирует выпуск.
 
 ## Целевая структура
 

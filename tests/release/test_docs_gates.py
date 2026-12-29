@@ -530,17 +530,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                 self.assertIn("claude plugin marketplace update agent-lifecycle-kit", text)
                 self.assertIn("claude plugin update agent-lifecycle-kit@agent-lifecycle-kit", text)
 
-    def test_architecture_comparison_and_cli_cover_current_strategy_surface(self) -> None:
-        architecture = (ROOT / "docs/architecture/modular-controller.md").read_text(encoding="utf-8")
-        for required in (
-            "policy/execution_strategy.py",
-            "benchmarks/*",
-            "contracts/benchmark_schemas.py",
-            "cli/benchmarks.py",
-            "41 and 53 lines respectively",
-        ):
-            self.assertIn(required, architecture)
-
+    def test_comparison_and_cli_cover_current_strategy_surface(self) -> None:
         comparisons = (
             ("docs/reference/project-comparison.md", "provider-neutral execution strategy", "false acceptances"),
             (

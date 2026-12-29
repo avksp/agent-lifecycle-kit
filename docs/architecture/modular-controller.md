@@ -50,15 +50,22 @@ This is the current source map for the standalone package:
 | Root CLI dispatch | `cli/main.py`, `cli/parsers.py`, `cli/dispatch.py`, `cli/dispatch_adapters.py`, `cli/dispatch_contracts.py`, `cli/dispatch_lifecycle.py`, `cli/dispatch_observability.py`, `cli/dispatch_planning.py` | Implemented thin entrypoint and command-group handlers; no lifecycle semantics should move here |
 | Release checks and live adapter promotion evidence | `tools/release/*`, `tools/live_hosts/*`, metadata and docs | Implemented as release validators and host-local evidence tooling |
 
-Current size check: `cli/main.py` and `cli/dispatch.py` are thin entrypoints at
-41 and 53 lines respectively. The root dispatcher selects a focused adapter/readiness,
-contract/evidence, lifecycle, observability or planning handler; policy,
-follow-up and worktree handlers remain dedicated command modules. Most
-production Python files are below the hard limits in this document.
-`workflow/plan_adoption.py`, `workflow/finalization.py` and
-`workflow/task_transitions.py` remain about 420-440 lines. New lifecycle
-behavior should prefer a focused domain module and a small dispatcher submodule
-instead of expanding `cli/dispatch.py`.
+`cli/main.py` parses arguments and handles `neutrality` separately.
+For other commands, `cli/dispatch.py` uses `COMMAND_DISPATCH` from
+`cli/command_registry.py` to select a handler and check whether it accepts
+remaining arguments. Keep lifecycle decisions in focused domain modules.
+
+To check file sizes in the current checkout, run this from the repository root.
+
+```sh
+python tools/release/validate_architecture_complexity.py --package-root src/agent_lifecycle --evidence work/module-sizes.json
+```
+
+In the report, look up `path` and `lines` in `files` for the CLI modules and
+for `workflow/plan_adoption.py`, `workflow/finalization.py` and
+`workflow/task_transitions.py`. Check `warnings` even when the result is
+`PASS`. A file above `targetFileLines` is a candidate for splitting.
+Exceeding `hardFileLines` blocks the release.
 
 ## Target shape
 
