@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,7 @@ from agent_lifecycle.contracts.ownership_paths import (
     is_under_authority_path,
     normalize_authority_path,
     observed_authority_paths,
+    ownership_comparisons,
     require_manifest_authority_paths,
 )
 from agent_lifecycle.contracts.paths import normalize_repo_path
@@ -49,10 +51,9 @@ def build_ownership_report_from_manifest(
     if managed:
         # Only the workflow's verified inventory can assign controller authority.
         classifiers.update(manifestPath=None, planArtifactRoot=None, managed=True)
-    entries = [
-        _classify_path(path, classifiers, repository_root=repository_root)
-        for path in observed_authority_paths(paths, operation_root=repository_root)
-    ]
+    observed = observed_authority_paths(paths, operation_root=repository_root)
+    with ownership_comparisons(repository_root) as under:
+        entries = [_classify_path(path, classifiers, under, repository_root is not None) for path in observed]
     return {
         "schemaVersion": "agent-ownership-report.v1",
         "packageId": manifest.get("package", {}).get("id"),
@@ -157,53 +158,43 @@ def _classifiers(
     }
 
 
-def _classify_path(path: str, classifiers: dict[str, Any], *, repository_root: Path | None = None) -> dict[str, Any]:
+def _classify_path(
+    path: str, classifiers: dict[str, Any], under: Callable[[str, str], bool], runtime: bool
+) -> dict[str, Any]:
     normalized = normalize_repo_path(path)
     manifest_path = classifiers["manifestPath"]
     if (
         isinstance(manifest_path, str)
         and normalized.count("/") == manifest_path.count("/")
-        and is_under_authority_path(normalized, manifest_path, operation_root=repository_root)
+        and under(normalized, manifest_path)
     ):
         return _entry(normalized, "plan-authority", ["controller"])
     plan_root = classifiers["planArtifactRoot"]
-    if isinstance(plan_root, str) and is_under_authority_path(normalized, plan_root, operation_root=repository_root):
+    if isinstance(plan_root, str) and under(normalized, plan_root):
         return _entry(normalized, "plan-authority", ["controller"])
-    lead = [
-        root
-        for root in classifiers["leadOwned"]
-        if is_under_authority_path(normalized, root, operation_root=repository_root)
-    ]
+    lead = [root for root in classifiers["leadOwned"] if under(normalized, root)]
     if lead and not classifiers.get("managed"):
         return _entry(normalized, "lead-owned", ["controller"], matched=lead)
-    forbidden = [
-        root
-        for root in classifiers["forbiddenWrites"]
-        if is_under_authority_path(normalized, root, operation_root=repository_root)
-    ]
+    forbidden = [root for root in classifiers["forbiddenWrites"] if under(normalized, root)]
     if forbidden:
         return _entry(normalized, "forbidden", [], matched=forbidden)
-    read_only = [
-        root
-        for root in classifiers["readOnly"]
-        if is_under_authority_path(normalized, root, operation_root=repository_root)
-    ]
+    read_only = [root for root in classifiers["readOnly"] if under(normalized, root)]
     if read_only:
         return _entry(normalized, "read-only", [], matched=read_only)
     if lead:
         return _entry(normalized, "lead-owned", ["controller"], matched=lead)
-    return _workstream_entry(normalized, classifiers["workstreams"], repository_root)
+    return _workstream_entry(normalized, classifiers["workstreams"], under, runtime)
 
 
 def _workstream_entry(
-    normalized: str, workstreams: dict[str, list[str]], repository_root: Path | None
+    normalized: str, workstreams: dict[str, list[str]], under: Callable[[str, str], bool], runtime: bool
 ) -> dict[str, Any]:
     owners = []
     for owner, roots in workstreams.items():
         for root in roots:
-            if not is_under_authority_path(normalized, root, operation_root=repository_root):
+            if not under(normalized, root):
                 continue
-            if repository_root is not None and not is_under_authority_path(normalized, root):
+            if runtime and not is_under_authority_path(normalized, root):
                 raise LifecycleError("ambiguous-authority-path", "filesystem alias would broaden a write grant")
             if owner not in owners:
                 owners.append(owner)

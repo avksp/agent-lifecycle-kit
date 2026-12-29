@@ -5,11 +5,19 @@ from __future__ import annotations
 import os
 import stat
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any
 
-from agent_lifecycle.contracts.authority_io import AuthorityDescendantMissing, _Directory, _parent, authority_location
+from agent_lifecycle.contracts.authority_io import (
+    AuthorityDescendantMissing,
+    _Directory,
+    _parent,
+    _relative_parts,
+    authority_location,
+)
 from agent_lifecycle.contracts.authority_text import require_authority_text
 from agent_lifecycle.contracts.errors import LifecycleError
 from agent_lifecycle.contracts.paths import is_under_repo_path, normalize_repo_path
@@ -36,6 +44,47 @@ def normalize_authority_path(path: str, *, label: str = "authority path") -> str
     return normalize_repo_path(path, label=label)
 
 
+_WINDOWS = os.name == "nt"
+
+
+class _ComparisonParent:
+    """One read-only Windows parent. No path decisions or child identities are cached."""
+
+    def __init__(self) -> None:
+        self._stack = ExitStack()
+        self._key: tuple[str, str] | None = None
+        self._directory: _Directory | None = None
+
+    def close(self) -> None:
+        self._key = self._directory = None
+        try:
+            # Normal exit rechecks every binding before releasing the chain.
+            self._stack.close()
+        except OSError:
+            raise LifecycleError("filesystem-policy-unavailable", "Cannot confirm comparison parent") from None
+
+    @contextmanager
+    def hold(self, root: Path, relative: str) -> Iterator[tuple[_Directory, str]]:
+        parts = _relative_parts(relative)
+        key = (str(root), relative.rpartition("/")[0])
+        if self._key != key or self._directory is None:
+            self.close()
+            self._directory, _ = self._stack.enter_context(_parent(root, relative))
+            self._key = key
+        yield self._directory, parts[-1]
+
+
+@contextmanager
+def ownership_comparisons(operation_root: Path | None) -> Iterator[Callable[[str, str], bool]]:
+    """Keep the Windows directory chain pinned only during one synchronous report."""
+    held = _ComparisonParent() if _WINDOWS and operation_root is not None else None
+    try:
+        yield partial(_under, operation_root=operation_root, expected_root_identity=None, held=held)
+    finally:
+        if held is not None:
+            held.close()
+
+
 def is_under_authority_path(
     path: str,
     root: str,
@@ -49,6 +98,17 @@ def is_under_authority_path(
     evidence. Runtime comparisons inspect the actual parent of a differing name.
     """
 
+    return _under(path, root, operation_root=operation_root, expected_root_identity=expected_root_identity, held=None)
+
+
+def _under(
+    path: str,
+    root: str,
+    *,
+    operation_root: Path | None,
+    expected_root_identity: tuple[int, int] | None,
+    held: _ComparisonParent | None,
+) -> bool:
     left = unicodedata.normalize("NFC", path)
     right = unicodedata.normalize("NFC", root)
     if operation_root is None:
@@ -64,25 +124,37 @@ def is_under_authority_path(
         if unicodedata.normalize("NFC", observed) == unicodedata.normalize("NFC", declared):
             continue
         parent = "/".join(observed_parts[:index])
-        same = (
-            _same_filesystem_name(anchor, parent, observed, declared)
-            if expected_root_identity is None
-            else _same_filesystem_name(anchor, parent, observed, declared, expected_root_identity)
-        )
+        if held is not None:
+            same = _same_filesystem_name(anchor, parent, observed, declared, held=held)
+        elif expected_root_identity is None:
+            same = _same_filesystem_name(anchor, parent, observed, declared)
+        else:
+            same = _same_filesystem_name(anchor, parent, observed, declared, expected_root_identity)
         if not same:
             return False
     return True
 
 
 def _same_filesystem_name(
-    root: Path, parent_name: str, left: str, right: str, expected_root_identity: tuple[int, int] | None = None
+    root: Path,
+    parent_name: str,
+    left: str,
+    right: str,
+    expected_root_identity: tuple[int, int] | None = None,
+    *,
+    held: _ComparisonParent | None = None,
 ) -> bool:
     """Resolve this pair under the existing WS01 held-parent backend; never probe by writing."""
 
     relative = f"{parent_name}/{left}" if parent_name else left
     fold_equal = unicodedata.normalize("NFC", left).casefold() == unicodedata.normalize("NFC", right).casefold()
     try:
-        with _parent(root, relative, expected_authority_identity=expected_root_identity) as (parent, _):
+        context = (
+            held.hold(root, relative)
+            if held is not None
+            else _parent(root, relative, expected_authority_identity=expected_root_identity)
+        )
+        with context as (parent, _):
             directory = _filesystem_scandir_directory(parent)
             identities = [_filesystem_identity(parent, name) for name in (left, right)]
             if identities == [None, None]:
