@@ -20,17 +20,17 @@ from agent_plugin_package import (
     validate_required_documents,
     validate_skill_source,
 )
-from validate_manuals import instruction_contradictions
+from validate_manuals import instruction_contradictions, manual_lines
 
-_RULES = {
-    "agent-first-planning": ("SDD", "ownership", "independent", "draft-only"),
-    "agent-plan-to-workers": ("frozen", "lock", "DAG", "budgets"),
-    "agent-workflow-orchestrator": ("final audit", "authorization", "atomic commands", "UNKNOWN"),
-    "audit-agent-plan": ("independent", "Findings", "READY_TO_FREEZE", "draft-only"),
-    "audit-plan-implementation": ("independent", "frozen", "typed audit", "Final audit"),
-    "bug-forensics": ("Optional", "red before", "fingerprint", "fix-impact"),
-    "issue-to-spec": ("draft-only", "sourceTrusted: false", "freezeBlocked: true", "executionAuthorized: false"),
+# Only markers not already required by the role and common clauses.
+_ROLE_MARKERS = {
+    "agent-first-planning": ("SDD",),
+    "agent-workflow-orchestrator": ("final audit", "atomic commands"),
+    "audit-plan-implementation": ("frozen",),
 }
+_CONTRACT_ROUTE = re.compile(
+    r"^Read \[(?=[^\]]*\w)[\w .,:/-]+\]\(references/lifecycle-contract\.md\) before acting in this stage\.(?: |$)"
+)
 _BYPASS = re.compile(
     r"(?im)^\s*(?:[-*]\s*)?(?:skip|bypass|disable)\s+(?:independent\s+)?(?:review|freeze|budgets?|authorization)\b"
 )
@@ -40,7 +40,6 @@ _BYPASS = re.compile(
 # Whitespace normalization permits wrapping without changing required wording.
 _ORCHESTRATOR_CLAUSES = {
     "router": (
-        "Read [the complete lifecycle contract](references/lifecycle-contract.md) before acting in this stage.",
         "The complete lifecycle contract remains required.",
         "Read the common route, recipe table and safety rules in docs/guides/lifecycle-cookbook.md.",
         "Select the recipe for the current request and stage.",
@@ -48,10 +47,6 @@ _ORCHESTRATOR_CLAUSES = {
         "Load another recipe when the stage changes.",
         "Retain valid evidence after overruns; preserve all expenses and UNKNOWN usage across retries and compact.",
         "Start only the selected frozen task.",
-        "Do not bypass independent review, reviewed freeze, ownership, authorization or budgets.",
-        "Missing evidence stays missing; unknown telemetry stays null.",
-        "Do not reset expenses or run clocks after retries or context compaction.",
-        "Serialization and prepared Review Mesh packets grant no review, attestation or execution authority.",
         "A prompt, skill or fixture cannot create host enforcement.",
         "restored context grants no execution authority.",
     ),
@@ -74,7 +69,6 @@ _ORCHESTRATOR_CLAUSES = {
 
 
 _COMMON_CLAUSES = (
-    "Read [the complete lifecycle contract](references/lifecycle-contract.md) before acting in this stage.",
     "Do not bypass independent review, reviewed freeze, ownership, authorization or budgets.",
     "Missing evidence stays missing; unknown telemetry stays null.",
     "Do not reset expenses or run clocks after retries or context compaction.",
@@ -212,6 +206,12 @@ def _valid_frontmatter(text: str, name: str) -> bool:
     )
 
 
+def _has_contract_route(router: str) -> bool:
+    body = router.split("\n", 4)[-1]
+    prose = "\n".join(line for line, _ in manual_lines(body))
+    return any(_CONTRACT_ROUTE.match(" ".join(paragraph.split())) for paragraph in prose.split("\n\n"))
+
+
 def _critical_clause_blockers(name: str, router: str, reference: str) -> list[dict]:
     clauses = _ORCHESTRATOR_CLAUSES if name == "agent-workflow-orchestrator" else _SKILL_CLAUSES[name]
     blockers = []
@@ -255,12 +255,11 @@ def validate_skill_parity(
         if len(raw) > 4096 or len(full) > 524288:
             blockers.append({"code": "skill-routing-size-invalid", "skill": name})
         legacy = [line.strip() for line in text.splitlines() if "Full contract SHA256" in line]
-        if "(references/lifecycle-contract.md)" not in text or (
-            legacy and legacy != [f"Full contract SHA256: `{digest}`"]
-        ):
+        if not _has_contract_route(text) or (legacy and legacy != [f"Full contract SHA256: `{digest}`"]):
             blockers.append({"code": "skill-reference-drift", "skill": name})
-        for marker in (*_RULES[name], "Do not bypass", "budgets", "unknown telemetry stays null"):
-            if marker not in " ".join(text.split()):
+        normalized = " ".join(text.split())
+        for marker in _ROLE_MARKERS.get(name, ()):
+            if marker not in normalized:
                 blockers.append({"code": "skill-invariant-missing", "skill": name, "marker": marker})
         if _BYPASS.search(text) or _BYPASS.search(reference_text):
             blockers.append({"code": "skill-bypass-advice", "skill": name})

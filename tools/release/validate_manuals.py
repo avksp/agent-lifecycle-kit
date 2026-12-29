@@ -191,35 +191,50 @@ def documented_commands(text: str, executable: str = "agent-lifecycle") -> Itera
 
 def public_contract_tokens(text: str) -> set[str]:
     """Read single-backtick names from a manual."""
-    tokens: set[str] = set()
+    return {token for _, tokens in manual_lines(text) for token in tokens}
+
+
+def manual_lines(text: str) -> Iterator[tuple[str, tuple[str, ...]]]:
+    """Yield prose and single-backtick tokens separately, preserving line boundaries."""
     fence = ""
     delimiter = ""
     for line in text.splitlines():
         # Only the manual's own prose can declare a name. Ignore quoted
         # examples and indented code, including tab-indented lines.
         if line.expandtabs(4).startswith("    ") or line.lstrip().startswith(">"):
+            yield "", ()
             continue
         stripped = line.strip()
         if fence:
             if stripped.startswith(fence) and not stripped.strip(fence[0]):
                 fence = ""
+            yield "", ()
             continue
         if not delimiter and (opening := re.match(r"`{3,}|~{3,}", stripped)):
             fence = opening[0]
+            yield "", ()
             continue
+        tokens = []
+        visible = []
+        cursor = 0
         start = None
         for marker in re.finditer(r"\\[\\`]|<!--|-->|`+", line):
             if delimiter:
                 if marker[0] == delimiter:
                     if delimiter == "`" and start is not None:
-                        tokens.add(line[start : marker.end()])
+                        tokens.append(line[start : marker.end()])
                     delimiter = ""
+                    cursor = marker.end()
             elif marker[0] == "<!--":
+                visible.append(line[cursor : marker.start()] + "\0")
                 delimiter = "-->"
             elif marker[0].startswith("`"):
+                visible.append(line[cursor : marker.start()] + "\0")
                 delimiter = marker[0]
                 start = marker.start()
-    return tokens
+        if not delimiter:
+            visible.append(line[cursor:])
+        yield "".join(visible).strip(), tuple(tokens)
 
 
 def _documented_fields(tokens: set[str]) -> set[tuple[str, str]]:

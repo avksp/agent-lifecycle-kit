@@ -90,6 +90,52 @@ class SkillParityTests(unittest.TestCase):
                 router.write_bytes(raw + bad)
                 self.assertIn("skill-reference-drift", {b["code"] for b in validate_skill_parity(root)["blockers"]})
 
+    def _with_test_route(self, router: Path, route: str) -> str:
+        text, count = re.subn(
+            r"Read\s+\[[^\]]+\]\(references/lifecycle-contract\.md\)\s+before\s+acting\s+in\s+this\s+stage\.",
+            lambda _: route,
+            router.read_text(encoding="utf-8"),
+        )
+        self.assertEqual(count, 1, router)
+        return text
+
+    def test_contract_route_is_visible_for_every_skill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _copy_source(root)
+            for router in (root / "skills").glob("*/SKILL.md"):
+                route = "Read [Договор\n2.1](references/lifecycle-contract.md) before acting in this stage."
+                router.write_text(self._with_test_route(router, route), encoding="utf-8", newline="\n")
+            self.assertEqual(validate_skill_parity(root)["status"], "PASS")
+
+    def test_contract_route_cannot_be_hidden_or_optional(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _copy_source(root)
+            router = root / "skills/agent-workflow-orchestrator/SKILL.md"
+            route = "Read [Contract](references/lifecycle-contract.md) before\nacting in this stage."
+            original = self._with_test_route(router, route)
+            for replacement in (
+                route.replace("Contract", "  "),
+                route.replace("before", "after"),
+                route.replace("before", "before\n"),
+                route.replace("Read [", "Read !["),
+                route.replace("references/", "other/"),
+                "Do not " + route,
+                "<!--\n" + route + "\n-->",
+                "~~~\n" + route + "\n~~~",
+                "```md\n" + route + "\n```",
+                "`" + route + "`",
+                "    " + route,
+                "> " + route,
+                "",
+            ):
+                with self.subTest(replacement=replacement):
+                    text = original.replace(route, replacement)
+                    text = text.replace("description: ", "description: " + route.replace("\n", " ") + " ")
+                    router.write_text(text, encoding="utf-8", newline="\n")
+                    self.assertIn("skill-reference-drift", {b["code"] for b in validate_skill_parity(root)["blockers"]})
+
     def test_missing_drifted_and_bypass_advice_fail_closed(self):
         for defect in ("missing", "drift", "bypass", "invariant"):
             with self.subTest(defect=defect), tempfile.TemporaryDirectory() as tmp:
@@ -157,6 +203,7 @@ class SkillParityTests(unittest.TestCase):
                 result = validate_skill_parity(root)
                 self.assertEqual(result["status"], "FAIL")
                 self.assertEqual({item["code"] for item in result["blockers"]}, {"skill-critical-clause-missing"})
+                self.assertEqual(len(result["blockers"]), 1, result["blockers"])
                 self.assertTrue(all(item["component"] == component for item in result["blockers"]))
 
     def test_frontmatter_identity_in_both_skill_files(self):
