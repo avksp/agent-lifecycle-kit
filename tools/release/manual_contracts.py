@@ -18,6 +18,35 @@ CLI_EXAMPLES = {
 }
 
 
+# Bind option requirements to the command that demonstrates them.
+OPTION_PROGRAMS = {"--ref": "codex", "--include-local-artifacts": "agent-lifecycle-neutrality"}
+OPTION_COMMANDS = {
+    "--ref": "plugin marketplace add",
+    "--include-local-artifacts": "scan",
+    "--mode": "start",
+    "--launch": "start",
+    "--host-launch-profile": "start",
+    "--project-profile": "start",
+    "--no-project-profile": "start",
+    "--risk-profile-out": "start",
+    "--strategy-out": "start",
+    "--language-before": "plan delta",
+    "--compact": "plan verify",
+    "--require-completeness": "plan check",
+    "--dialect": "import plan",
+    "--scope": "schema list",
+    "--watch": "report progress",
+    "--terminal": "report progress",
+    "--review-input": "review-mesh prepare",
+    "--risk-profile": "workflow task-start",
+    "--strategy-descriptor": "workflow task-start",
+    "--strategy-capability-manifest": "workflow task-start",
+    "--projected-state-revision": "workflow continue",
+    "--projected-action-digest": "workflow continue",
+    "--release-full-receipt": "workflow finalize",
+}
+
+
 # Minimum public vocabulary shared by both translations. Additional names
 # are checked against the runtime registry in the release tests.
 PUBLIC_CONTRACT_PATHS = {"docs/reference/public-contracts.md", "docs/ru/reference/public-contracts.md"}

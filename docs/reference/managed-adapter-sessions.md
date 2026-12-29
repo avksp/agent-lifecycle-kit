@@ -112,6 +112,23 @@ digest-bound profile; `workflow task-start --risk-profile <path>` validates and
 stores that profile before the attempt begins. The later `workflow task-result`
 must provide host-attested usage, including `usage.invocations`.
 
+```bash
+agent-lifecycle start \
+  --adapter codex \
+  --mode implement \
+  --risk auto \
+  --file tasks/my-release/plan.manifest.json \
+  --state work/my-release/run.state.json \
+  --lock tasks/my-release/plan.lock.json \
+  --task WS-01 \
+  --operation-id start-WS-01-attempt-1 \
+  --expected-revision 3 \
+  --source-revision "$(git rev-parse HEAD)" \
+  --host-model-profile profiles/hosts/codex-live-profile.v1.json \
+  --risk-profile-out work/my-release/WS-01/risk-profile.json \
+  --out work/my-release/WS-01/start.json
+```
+
 Raw text and Markdown remain draft-only: `--risk` is advisory there and cannot
 enable execution or a usage gate. See [Risk-aware
 execution](risk-aware-execution.md) for the full command sequence and failure

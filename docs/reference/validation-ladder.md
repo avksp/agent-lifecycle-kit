@@ -76,3 +76,17 @@ required checks pass on the same tree may the host use `after` as
 outside task writes and controller outputs. Finalization verifies the receipt
 and recomputes the digest. This helper runs no checks and grants no publication
 permission.
+
+After the independent final audit, pass the receipt to finalization. Use the current revisions and paths for your run. This example assumes the plan requires no additional receipts.
+
+```bash
+agent-lifecycle workflow finalize \
+  --state work/run.state.json \
+  --operation-id finalize-op \
+  --expected-revision 7 \
+  --source-revision "$(git rev-parse HEAD)" \
+  --final-audit work/final-audit.json \
+  --proof work/final-proof.json \
+  --release-full-receipt work/release-full.json \
+  --reason "accepted release evidence"
+```

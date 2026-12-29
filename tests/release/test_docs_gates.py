@@ -753,6 +753,47 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                 self.assertEqual(_missing_requirements(path, valid, (start, progress)), [])
                 self.assertEqual(_missing_requirements(path, progress, (progress,)), [progress])
 
+    def test_required_flags_belong_to_the_documented_command(self) -> None:
+        from validate_manuals import DOC_RULES, _missing_requirements
+
+        for path, items in DOC_RULES:
+            for item in items:
+                if item.startswith("--"):
+                    with self.subTest(path=path, item=item):
+                        wrong = f"{item}\n```sh\nagent-lifecycle version {item}\n```"
+                        self.assertEqual(_missing_requirements(path, wrong, (item,)), [item])
+
+    def test_flag_examples_require_exact_arguments_in_one_invocation(self) -> None:
+        from validate_manuals import _missing_requirements
+
+        for item, command in (
+            ("--dialect spec-kit", "agent-lifecycle import plan --dialect spec-kitty"),
+            ("--risk-profile", "agent-lifecycle workflow task-start --risk-profile-out p"),
+            ("--watch", "agent-lifecycle report progress --watch-iterations 10"),
+            ("--terminal", "agent-lifecycle goal view --terminal"),
+            ("--terminal", "agent-lifecycle report progress --watch --terminal"),
+            ("--ref vX.Y.Z", "codex plugin marketplace add other/repo --ref vX.Y.Z"),
+            ("--compact", "agent-lifecycle plan verify # --compact"),
+            ("--compact", "agent-lifecycle plan verify && echo --compact"),
+            ("--compact", "agent-lifecycle plan verify -- --compact"),
+            ("--ref vX.Y.Z", "codex plugin marketplace remove example --ref vX.Y.Z"),
+            ("--include-local-artifacts", "agent-lifecycle-neutrality bootstrap --include-local-artifacts"),
+        ):
+            with self.subTest(command=command):
+                text = f"```sh\n{command}\n```"
+                self.assertEqual(_missing_requirements("manual.md", text, (item,)), [item])
+        for language in ("", "ru/"):
+            path = f"docs/{language}reference/planning-only-launch.md"
+            split = "```sh\nagent-lifecycle start --mode plan\nagent-lifecycle start --launch\n```"
+            self.assertTrue(_missing_requirements(path, split, ("--mode plan", "--launch")))
+            together = "```sh\nagent-lifecycle start --launch \\\n  --mode 'plan'\n```"
+            self.assertEqual(_missing_requirements(path, together, ("--mode plan", "--launch")), [])
+            for override in ("--mode review", "--mode=review"):
+                conflict = together.replace("'plan'", f"'plan' {override}")
+                self.assertEqual(
+                    _missing_requirements(path, conflict, ("--mode plan", "--launch")), ["--mode plan", "--launch"]
+                )
+
     def test_malformed_example_preserves_document_failure_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

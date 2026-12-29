@@ -79,6 +79,17 @@ class DocumentedCliTests(unittest.TestCase):
             for language in ("", "ru/"):
                 self.assertIn(f"docs/{language}guides/commands-by-task.md", seen)
 
+    def test_neutrality_scan_examples_parse_without_running(self):
+        from agent_lifecycle.neutrality.cli import _build_parser
+
+        parser = _build_parser()
+        for language in ("", "ru/"):
+            path = ROOT / f"docs/{language}reference/neutrality.md"
+            text = path.read_text(encoding="utf-8")
+            for line, args in documented_commands(text, "agent-lifecycle-neutrality"):
+                with self.subTest(path=path, line=line):
+                    self.assertEqual(parser.parse_args(args).command, "scan")
+
     def test_incomplete_examples_are_rejected(self):
         sample = "   ```bash\n   agent-lifecycle adapter run \\\n     --adapter codex\n   ```\n"
         self.assertEqual(list(documented_commands(sample)), [(2, ["adapter", "run", "--adapter", "codex"])])

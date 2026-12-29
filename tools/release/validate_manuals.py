@@ -13,6 +13,8 @@ from typing import Any
 from manual_contracts import (
     CLI_EXAMPLES,
     DOC_RULES,
+    OPTION_COMMANDS,
+    OPTION_PROGRAMS,
     OPTIONAL_DOC_RULE_PATHS,
     PUBLIC_CONTRACT_PATHS,
 )
@@ -259,11 +261,54 @@ def _release_scripts(text: str) -> set[str]:
     return scripts
 
 
+def _shows_option(relative: str, item: str, commands: list[list[str]]) -> bool:
+    flag, *values = item.split()
+    prefix = OPTION_COMMANDS[flag].split()
+    needed = {flag}
+    if relative.endswith("/planning-only-launch.md"):
+        needed.update(("--mode", "--launch"))
+        flag, values = "--mode", ["plan"]
+    elif relative.endswith("/local-host-launch.md"):
+        needed.update(("--launch", "--host-launch-profile"))
+    elif prefix == ["workflow", "continue"]:
+        needed.update(("--apply", "--projected-state-revision", "--projected-action-digest"))
+    elif flag in {"--strategy-descriptor", "--strategy-capability-manifest"}:
+        needed.update(("--strategy-descriptor", "--strategy-capability-manifest"))
+    for argv in commands:
+        if argv[: len(prefix)] != prefix or not needed.issubset(argv):
+            continue
+        if {"--", "-h", "--help"} & set(argv) or any(re.search(r"[;|&#]", arg) for arg in argv):
+            continue
+        if flag == "--ref" and argv[len(prefix) : len(prefix) + 1] not in (
+            ["avksp/agent-lifecycle-kit"],
+            ["https://github.com/avksp/agent-lifecycle-kit.git"],
+        ):
+            continue
+        if flag in {"--watch", "--terminal"} and "--watch" in argv and "--terminal" in argv:
+            continue
+        option_names = [arg.partition("=")[0] for arg in argv if arg.startswith("--")]
+        if any(option_names.count(key) != 1 for key in needed):
+            continue
+        index = argv.index(flag) + 1
+        if argv[index : index + len(values)] == values:
+            return True
+    return False
+
+
 def _missing_requirements(relative: str, text: str, required: tuple[str, ...]) -> list[str]:
     tokens: set[str] | None = None
     fields: set[tuple[str, str]] = set()
     examples = CLI_EXAMPLES if relative in {"docs/reference/cli.md", "docs/ru/reference/cli.md"} else {}
-    commands: list[list[str]] | None = None
+    commands: dict[str, list[list[str]]] = {}
+
+    def invocations(executable: str) -> list[list[str]]:
+        if executable not in commands:
+            try:
+                commands[executable] = [argv for _, argv in documented_commands(text, executable)]
+            except ValueError:
+                commands[executable] = []
+        return commands[executable]
+
     scripts: set[str] | None = None
     missing = []
     for item in required:
@@ -276,15 +321,14 @@ def _missing_requirements(relative: str, text: str, required: tuple[str, ...]) -
             present = (field[1], field[2]) in fields if field else f"`{name}`" in tokens
             if not present:
                 missing.append(item)
+        elif item.startswith("--"):
+            program = OPTION_PROGRAMS.get(item.split()[0], "agent-lifecycle")
+            if not _shows_option(relative, item, invocations(program)):
+                missing.append(item)
         elif item.startswith("agent-lifecycle "):
-            if commands is None:
-                try:
-                    commands = [argv for _, argv in documented_commands(text)]
-                except ValueError:
-                    commands = []
             argv = shlex.split(item)[1:]
             flags = examples.get(item, set())
-            if not any(cmd[: len(argv)] == argv and flags.issubset(cmd) for cmd in commands):
+            if not any(cmd[: len(argv)] == argv and flags.issubset(cmd) for cmd in invocations("agent-lifecycle")):
                 missing.append(item)
         elif item.startswith("validate_") and item.endswith(".py"):
             if scripts is None:
