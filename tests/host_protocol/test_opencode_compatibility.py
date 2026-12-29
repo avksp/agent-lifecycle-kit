@@ -31,6 +31,14 @@ class OpenCodeCompatibilityTests(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(LifecycleError):
                 opencode_family(text)
 
+    def test_prefixed_cli_version_does_not_grant_verification(self) -> None:
+        actual = "opencode v2.7.0\n"
+        self.assertEqual(opencode_family(actual), ("2.7.0", 2))
+        self.assertEqual(effective_qualification(actual, surfaces_ok=True)["status"], "COMPATIBLE_UNVERIFIED")
+        for text in (actual + "1.18.9", "1.18.9 " + actual, actual * 2, "opencode v2.7.0-rc", "opencode v02.7.0"):
+            with self.subTest(text=text), self.assertRaises(LifecycleError):
+                opencode_family(text)
+
     def test_live_evidence_requires_matching_source_operation_and_same_major_range(self) -> None:
         evidence = {"status": "ACCEPTED", "sourceRevision": "a" * 40, "operation": "run",
                     "hostVersionPolicy": {"mode": "range", "accepted": "1.18.9..1.19.3"}, "evidenceIds": ["native-receipt"]}
@@ -91,7 +99,7 @@ class OpenCodeCompatibilityTests(unittest.TestCase):
             shutil.copyfile(ROOT / "adapters/opencode/inspection_profile.py", adapter / "inspection_profile.py")
             (adapter / "opencode.json").write_text(json.dumps({"plugin": ["./plugins/agent-lifecycle-kit.js"]}))
             (root / "opencode.json").write_text(json.dumps({"plugin": ["./adapters/opencode/plugins/agent-lifecycle-kit.js"]}))
-            for version, major in (("1.18.9", 1), ("1.19.3", 1), ("2.0.32", 2)):
+            for version, major in (("1.18.9", 1), ("1.19.3", 1), ("2.0.32", 2), ("opencode v2.7.0", 2)):
                 for root_help in (False, True):
                     calls = []
                     def run(argv, _timeout, calls=calls, version=version, major=major, root_help=root_help):

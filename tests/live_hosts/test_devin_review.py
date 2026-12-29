@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from tools.live_hosts import devin_review as devin
 from tools.live_hosts import review_mesh_runner as runner
+from tools.live_hosts.review_mesh_hosts import ReviewCommand
 from tools.live_hosts.review_mesh_owner import Capture, FileOwner
 
 from agent_lifecycle.accounting.journal import Journal
@@ -145,7 +146,7 @@ class CaptureTests(unittest.TestCase):
             ),
         )
 
-    def approved(self, root, request, argv):
+    def approved(self, root, request, argv, **evidence):
         (root / "source.txt").write_bytes(b"synthetic")
         journal = self.enterContext(Journal(root / "usage.db", PROOF))
         open_scope(journal)
@@ -162,11 +163,16 @@ class CaptureTests(unittest.TestCase):
             providerReady=True,
             readOnlyEnforced=True,
             restrictionBasis="ISOLATED_WORKSPACE",
-            allowedArgvDigest=canonical_digest(argv),
+            allowedArgvDigest=canonical_digest(argv.arguments(self.route) if isinstance(argv, ReviewCommand) else argv),
+            observedVersion="3000.18.13",
+            modelSelector=self.model.uid,
+            modelAvailable=True,
+            exactStdinVerified=True,
             routeDigest=self.key.route,
             packetOnlyEnforced=True,
             profileDigest=canonical_digest(self.profile),
         )
+        qualification.update(evidence)
         op = replace(
             preparation_operation(),
             input_digest=request["requestDigest"],
@@ -195,6 +201,89 @@ class CaptureTests(unittest.TestCase):
             preparation=admission,
         )
 
+    def test_devin_command_requires_fresh_evidence(self):
+        for changes in (
+            dict(observedVersion="3000.18.12"),
+            dict(modelSelector="other"),
+            dict(modelAvailable=False),
+            dict(exactStdinVerified=False),
+            dict(raw=True),
+            {},
+        ):
+            with self.subTest(changes=changes):
+                root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                command = ReviewCommand(root / "devin", "3000.18.13", self.model.uid)
+                expected = command.arguments(self.route)
+                self.assertEqual(
+                    expected,
+                    [
+                        str(root / "devin"),
+                        "-p",
+                        "--process-model",
+                        "in-process",
+                        "--sandbox",
+                        "--permission-mode",
+                        "normal",
+                        "--respect-workspace-trust",
+                        "true",
+                        "--verbosity",
+                        "1",
+                        "--model",
+                        self.model.uid,
+                        "--export",
+                        "review.atif.json",
+                    ],
+                )
+                args = self.approved(root, self.job_request(), expected if changes.get("raw") else command, **changes)
+                launch = Mock(side_effect=RuntimeError("isolated boundary"))
+                if changes:
+                    with self.assertRaises(LifecycleError):
+                        runner.run_review_job(**args, isolated_runner=launch)
+                    launch.assert_not_called()
+                    self.assertEqual(args["preparation"].journal.snapshot("run").active_reservations, 0)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "isolated boundary"):
+                        runner.run_review_job(**args, isolated_runner=launch)
+                    self.assertEqual(launch.call_args.args, (expected,))
+                    self.assertEqual(launch.call_args.kwargs["stdin_text"].encode(), self.wire)
+
+    def test_opencode_command_rejects_wrong_mode_and_missing_agent(self):
+        route = runner.Route("opencode", "fixture", "high", True)
+        path = Path(sys.executable).parent / "opencode"
+        command = ReviewCommand(path, "2.7.0", "fixture/model#high")
+        self.assertEqual(
+            command.arguments(route),
+            [
+                str(path),
+                "run",
+                "--standalone",
+                "--archived",
+                "--agent",
+                "alk-reviewer",
+                "--format",
+                "json",
+                "--model",
+                command.selector,
+            ],
+        )
+        for other in (
+            command._replace(version="2.7.1"),
+            command._replace(selector="--auto"),
+            command._replace(selector="fixture/model#max"),
+            command._replace(binary=Path("opencode")),
+        ):
+            with self.assertRaises(LifecycleError):
+                other.arguments(route)
+        evidence = dict(
+            observedVersion=command.version,
+            modelSelector=command.selector,
+            modelAvailable=True,
+            exactStdinVerified=True,
+        )
+        with self.assertRaises(LifecycleError):
+            command.check(route, evidence)
+        command.check(route, dict(evidence, effectiveAgent="alk-reviewer"))
+
     def test_no_dispatch_on_drift_or_revocation(self):
         for mode in (
             "wire",
@@ -215,7 +304,7 @@ class CaptureTests(unittest.TestCase):
     def check_refusal(self, mode):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.now = 100
-        args = self.approved(root, self.job_request(), ["synthetic"])
+        args = self.approved(root, self.job_request(), ReviewCommand(root / "devin", "3000.18.13", self.model.uid))
         admission = args["preparation"]
         observe = args["qualification"]
         calls = []
@@ -244,7 +333,7 @@ class CaptureTests(unittest.TestCase):
         if mode == "key":
             args["key"] = self.key._replace(route="0" * 64)
         if mode == "argv":
-            args["argv"].append("changed")
+            args["argv"] = args["argv"]._replace(binary=root / "other" / "devin")
         if mode == "input":
             args["request"] = canonical_bytes(self.job_request(timeout=True))
         if mode == "binding":
@@ -277,7 +366,11 @@ class CaptureTests(unittest.TestCase):
             return run_process(*args, **kwargs, strict_utf8=True, on_started=starts.append, on_input=lambda _: None)
 
         env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}
-        args = self.approved(root, request, argv)
+        # Keep the real journal, transport and native process receipt. Only
+        # replace the CLI template with an offline, cross-platform Python stub.
+        command_spec = ReviewCommand(root / "devin", "3000.18.13", self.model.uid)
+        with patch.object(ReviewCommand, "arguments", return_value=argv):
+            args = self.approved(root, request, command_spec)
         self.admission = args["preparation"]
         with tempfile.TemporaryDirectory() as scratch:
 
@@ -287,7 +380,10 @@ class CaptureTests(unittest.TestCase):
                 return launch(*pos, **kwargs, cwd=Path(scratch), env=env)
 
             # Exercise native negative transport outcomes under the same admission.
-            with patch.object(runner, "run_external_job", partial(run_external_job, verdict=verdict)):
+            with (
+                patch.object(ReviewCommand, "arguments", return_value=argv),
+                patch.object(runner, "run_external_job", partial(run_external_job, verdict=verdict)),
+            ):
                 view, self.dispatch = runner.run_review_job(**args, isolated_runner=isolated)
         self.assertEqual(self.dispatch.view_digest, view["viewDigest"])
         self.assertEqual(len(starts), 1)
@@ -301,6 +397,24 @@ class CaptureTests(unittest.TestCase):
             process_receipt=native["receiptDigest"],
         )
         return pin, view
+
+    def test_successful_process_for_other_command_is_not_bound(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        request = self.job_request()
+        args = self.approved(root, request, ReviewCommand(root / "devin", "3000.18.13", self.model.uid))
+
+        def other(_argv, **kwargs):
+            return run_process(
+                [sys.executable, "-I", "-S", "-c", "import sys;sys.stdin.read();print('synthetic')"],
+                env={k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ},
+                cwd=root,
+                **kwargs,
+            )
+
+        with self.assertRaises(LifecycleError) as failure:
+            runner.run_review_job(**args, isolated_runner=other)
+        self.assertEqual(failure.exception.code, "review-host-command-mismatch")
+        args["preparation"].require_recorded_dispatch()
 
     def test_native_timeout_stops_before_import(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

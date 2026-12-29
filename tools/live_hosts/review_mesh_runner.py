@@ -11,10 +11,13 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
 
+from tools.live_hosts.review_mesh_hosts import TEMPLATES, ReviewCommand
+
 from agent_lifecycle.adapter_sessions.external_jobs import ProcessRunner, run_external_job
 from agent_lifecycle.adapter_sessions.process_admission import JournalPreparationAdmission
 from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest
 from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES, load_json_object, prepare_json_object
+from agent_lifecycle.contracts.process_execution_schemas import command_identity_hash
 from agent_lifecycle.review_mesh.assignments import reviewer_packet_from_assignment
 from agent_lifecycle.review_mesh.contracts import require_review_mesh_assignment_pass, validate_review_mesh_assignment
 from agent_lifecycle.review_mesh.preflight import reviewer_preflight
@@ -183,7 +186,7 @@ def run_review_job(
     route: Route,
     request: bytes,
     source_pins: dict[str, str],
-    argv: list[str],
+    argv: list[str] | ReviewCommand,
     repository_root: Path,
     job_root: Path,
     qualification: Callable[[], dict[str, Any]],
@@ -205,12 +208,19 @@ def run_review_job(
         or not callable(isolated_runner)
     ):
         raise LifecycleError("review-host-job-invalid", "Missing a bound review dispatch")
-    args = list(argv)
+    if route.host in TEMPLATES and type(argv) is ReviewCommand:
+        args = argv.arguments(route)
+    elif route.host not in TEMPLATES and type(argv) is list:
+        args = list(argv)
+    else:
+        raise LifecycleError("review-host-command-invalid", "Expected the bound host command template")
     pins = dict(source_pins)
     root = repository_root.resolve()
 
     def preflight() -> dict[str, Any]:
         current = dict(qualification())
+        if isinstance(argv, ReviewCommand):
+            argv.check(route, current)
         if (
             current.get("routeDigest") != key.route
             or current.get("packetOnlyEnforced") is not True
@@ -246,6 +256,10 @@ def run_review_job(
         review_preflight=preflight,
         process_runner=isolated,
     )
+    if isinstance(argv, ReviewCommand) and view["jobStatus"]["state"] == "SUCCEEDED":
+        receipt = view.get("processReceipt")
+        if not isinstance(receipt, dict) or receipt.get("commandIdentityHash") != command_identity_hash(args):
+            raise LifecycleError("review-host-command-mismatch", "Unexpected executed review command")
     return view, DispatchPin(key, preparation.operation.binding_digest, view["viewDigest"])
 
 
