@@ -51,12 +51,16 @@ def build_delta_review_packet(
         "admissionRequired": True,
     }
     if baseline is not None:
+        stage = "baseline"
         try:
             previous = _baseline_subject(baseline, reports, report_sizes)
+            stage = "comparison"
             body.update(derive_delta_selection(previous, subject))
             body["schemaVersion"] = DELTA_REVIEW_SCHEMA
         except LifecycleError as exc:
             body.update(mode="FULL_REQUIRED", reasons=[exc.code])
+        if body["mode"] == "FULL_REQUIRED":
+            body.update(_diagnostic(stage, body["reasons"][0]))
     if body["mode"] == "DELTA_ELIGIBLE":
         graph = build_review_impact_graph(subject["manifest"], file_digests=subject["fileDigests"])
         selected = set(body["closure"])
@@ -71,15 +75,34 @@ def build_delta_review_packet(
             for key in ("schemaVersion", "candidateHash", "readOnly", "modelCallsStarted", "admissionRequired")
         }
         body.update(mode="FULL_REQUIRED", reasons=["PACKET_LIMIT_EXCEEDED"], baseHash=None, changedNodes=[], closure=[])
+        body.update(input="packet", nextAction="REDUCE_SCOPE")
     return {**body, "packetDigest": canonical_digest(body)}
 
 
-def build_review_input_refusal(subject: dict[str, Any], reason: str) -> dict[str, Any]:
+def _diagnostic(stage: str, reason: str) -> dict[str, str]:
+    if stage == "baseline" and reason in {"review-scope-unavailable", "review-baseline-verdict-unavailable"}:
+        action = "SUPPLY_BOUND_FULL_REVIEW"
+    elif stage == "comparison":
+        action = "ASSESS_FULL_REVIEW"
+    elif stage == "runtime":
+        action = "CHECK_RUNTIME_INVENTORY"
+    else:
+        action = {
+            "review-requirement-link-missing": "REPAIR_REQUIREMENT_LINKS",
+            "review-subject-unsupported": "CHECK_MANIFEST_SCHEMA_AND_STATUS",
+            "review-input-incomplete": "RESTORE_INVENTORY",
+            "repository-file-missing": "RESTORE_INVENTORY",
+        }.get(reason, "CHECK_INPUT")
+    return {"input": stage, "nextAction": action}
+
+
+def build_review_input_refusal(subject: dict[str, Any], reason: str, *, stage: str = "candidate") -> dict[str, Any]:
     manifest = subject.get("manifest") if isinstance(subject, dict) else None
     body = {
         "schemaVersion": DELTA_REVIEW_SCHEMA,
         "mode": "FULL_REQUIRED",
         "reasons": [reason],
+        **_diagnostic(stage, reason),
         "baseHash": None,
         "candidateHash": canonical_digest(manifest),
         "changedNodes": [],

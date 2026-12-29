@@ -78,4 +78,6 @@ class DeltaReviewPacketTests(unittest.TestCase):
             packet = build_delta_review_packet(case["delta"]["subject"], baseline=case["baseline"], max_bytes=1024)
         self.assertEqual(packet["mode"], "FULL_REQUIRED")
         self.assertEqual(packet["reasons"], ["PACKET_LIMIT_EXCEEDED"])
+        self.assertEqual(packet["input"], "packet")
+        self.assertEqual(packet["nextAction"], "REDUCE_SCOPE")
         self.assertLess(len(canonical_bytes(packet)), 1024)

@@ -242,7 +242,9 @@ def _impact_links(
     for identifier, criterion in criteria.items():
         key = "acceptance:" + identifier
         required = _impact_refs(criterion, "requirementIds")
-        if not required or not _impact_refs(criterion, "evidenceIds"):
+        if not required or any(item not in requirements for item in required):
+            raise LifecycleError("review-requirement-link-missing", "Criterion needs a known requirement")
+        if not _impact_refs(criterion, "evidenceIds"):
             raise LifecycleError("review-impact-incomplete", "Unlinked criterion")
         for requirement in required:
             _impact_edge(nodes, edges, "requirement:" + requirement, key)
@@ -472,15 +474,25 @@ def make_review_scope(
     return body
 
 
-def validate_bound_plan_review(review: dict[str, Any]) -> dict[str, Any]:
-    """Validate complete input/scope bindings without promoting the verdict."""
+def _require_bound_review_header(review: dict[str, Any]) -> None:
     verdict = review.get("verdict")
-    if not isinstance(verdict, str) or verdict not in {"READY_TO_FREEZE", "ACCEPTED", "CHANGES_REQUIRED"}:
+    if (
+        review.get("schemaVersion") not in ("agent-plan-review.v1", "agent-plan-review.v2")
+        or review.get("advisory") is True
+        or review.get("advisoryOnly") is True
+        or not isinstance(verdict, str)
+        or verdict not in {"READY_TO_FREEZE", "ACCEPTED", "CHANGES_REQUIRED"}
+    ):
         raise LifecycleError("review-baseline-verdict-unavailable", "No complete review verdict")
     validate_independent_review(review)
-    _validate_review_identity_and_findings(review)
     if review.get("schemaVersion") != "agent-plan-review.v2":
         raise LifecycleError("review-scope-unavailable", "Bound v2 review needed")
+    _validate_review_identity_and_findings(review)
+
+
+def validate_bound_plan_review(review: dict[str, Any]) -> dict[str, Any]:
+    """Validate complete input/scope bindings without promoting the verdict."""
+    _require_bound_review_header(review)
     subject = _checked_review_subject(review.get("subject"))
     manifest = subject["manifest"]
     author = manifest.get("author")

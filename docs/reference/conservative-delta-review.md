@@ -61,6 +61,15 @@ Before handing the plan to a reviewer, run `plan verify` separately. A zero
 exit code from `plan review-packet` can also mean `FULL_REQUIRED`. In that
 mode the command writes no subject file.
 
+On `FULL_REQUIRED`, read `input`, `reasons` and `nextAction` together.
+For a legacy v1 baseline, `SUPPLY_BOUND_FULL_REVIEW` means to locate a complete
+bound review or request admission for a new one. Never relabel an old report.
+For a candidate, check its schema and status, restore missing inventory or
+repair requirement links as indicated. A runtime mismatch requires checking
+pinned source. A comparison refusal calls for assessing full review.
+For `REDUCE_SCOPE`, split the work without truncating evidence.
+These fields are advisory and covered by `packetDigest`.
+
 `candidateHash` identifies the canonical manifest. `packetDigest` covers the
 returned packet excluding the digest field itself. Both can stay the same
 when a checklist changes. When the command writes a subject, compare each
