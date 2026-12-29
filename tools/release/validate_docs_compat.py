@@ -7,7 +7,7 @@ import shlex
 from pathlib import Path
 from typing import Any
 
-from docs_compat_rules import DOC_RULES_REMAINDER, documented_commands, paired_rules
+from docs_compat_rules import CLI_EXAMPLES, DOC_RULES_REMAINDER, documented_commands, paired_rules
 from release_common import file_identity, write_json
 
 # Maintained manuals only; historical receipts and release evidence are not manuals.
@@ -820,24 +820,19 @@ def _missing_requirements(relative: str, text: str, required: tuple[str, ...]) -
     if relative in PUBLIC_CONTRACT_PATHS:
         tokens = public_contract_tokens(text)
         return [item for item in required if item not in tokens]
-    inline_paths = {"docs/reference/cli.md", "docs/ru/reference/cli.md"}
-    inline_phrases = {
-        "agent-lifecycle plan lock-create",
-        "agent-lifecycle start --adapter <id>",
-        "agent-lifecycle tier resolve --request <request.json>",
-    }
+    examples = CLI_EXAMPLES if relative in {"docs/reference/cli.md", "docs/ru/reference/cli.md"} else {}
     commands: list[list[str]] | None = None
     missing = []
     for item in required:
-        literal = relative in inline_paths and item in inline_phrases
-        if item.startswith("agent-lifecycle ") and not literal:
+        if item.startswith("agent-lifecycle "):
             if commands is None:
                 try:
                     commands = [argv for _, argv in documented_commands(text)]
                 except ValueError:
                     commands = []
             argv = shlex.split(item)[1:]
-            if not any(cmd[: len(argv)] == argv for cmd in commands):
+            flags = examples.get(item, set())
+            if not any(cmd[: len(argv)] == argv and flags.issubset(cmd) for cmd in commands):
                 missing.append(item)
         elif item not in text:
             missing.append(item)

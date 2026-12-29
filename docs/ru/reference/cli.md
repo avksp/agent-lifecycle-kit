@@ -428,6 +428,11 @@ release-accounting --release-id <id> --artifact <путь> --project-root <пу�
 - `agent-lifecycle schema list`: список публичных схем.
 - `agent-lifecycle tier resolve --request <request.json>`: определяет уровень
   SDD и повторяемый отпечаток структурированного запроса.
+
+  ```bash
+  agent-lifecycle tier resolve --request tier-request.json
+  ```
+
 - `agent-lifecycle conformance`: зарезервированный раздел совместимости. У него
   нет исполняемого сценария проверки; используйте `agent-lifecycle adapter
   validate`, осмотр адаптера и релизные средства проверки совместимости.
@@ -444,6 +449,13 @@ release-accounting --release-id <id> --artifact <путь> --project-root <пу�
   канонический `agent-plan-lock.v2`. Команда записывает файл только после всех
   проверок пакета и завершается отказом вместо замены существующего
   `plan.lock.json`.
+  После независимого одобрения плана создайте файл блокировки. Флаг
+  `--repository-root` позволяет явно указать корень проекта.
+
+  ```bash
+  agent-lifecycle plan lock-create --manifest plans/release-test/plan.manifest.json --review plans/release-test/plan-review.json --repository-root .
+  ```
+
 - `agent-lifecycle plan verify`: формирует безопасный отчёт проверки пакета
   плана: манифеста, трассируемости, lock-файла и целостности пакета. Команда не
   выполняет команды из плана и не даёт полномочий на изменения.
@@ -568,6 +580,12 @@ agent-lifecycle project preset render \
   должен также содержать `--launch --host-launch-profile
   .alk/host-launch/<adapter>.json`; см. [локальный запуск внешней
   команды](local-host-launch.md).
+  Для подготовки плана без запуска внешнего процесса задайте идентификатор адаптера в `ADAPTER_ID`.
+
+  ```bash
+  agent-lifecycle start --adapter "$ADAPTER_ID" --mode plan --file task.md
+  ```
+
 - `agent-lifecycle start --adapter <id> --mode plan --file task.md --launch`:
   запрос одного внешнего процесса только для планирования с точной привязкой к
   версии. Внешнее подтверждение сохраняет действие `DRAFT_PLAN_REVIEW`, а

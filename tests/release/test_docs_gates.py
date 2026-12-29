@@ -536,7 +536,6 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         for relative_path in ("docs/reference/cli.md", "docs/ru/reference/cli.md"):
             with self.subTest(path=relative_path):
                 text = (ROOT / relative_path).read_text(encoding="utf-8")
-                self.assertIn("agent-lifecycle tier resolve --request <request.json>", text)
                 self.assertIn("agent-lifecycle conformance", text)
 
     def test_risk_aware_execution_docs_cover_profile_handoff_and_usage(self) -> None:
@@ -800,6 +799,25 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             with self.subTest(path=path.relative_to(ROOT)):
                 text = path.read_text(encoding="utf-8").casefold()
                 self.assertNotRegex(text, r"деф+ект")
+
+    def test_cli_reference_requires_all_options_in_one_example(self) -> None:
+        from validate_docs_compat import _missing_requirements
+
+        command = "agent-lifecycle plan lock-create"
+        options = "--review plan-review.json --repository-root . --manifest plan.manifest.json"
+        for lang in ("", "ru/"):
+            path = f"docs/{lang}reference/cli.md"
+            with self.subTest(path=path):
+                valid = f"```sh\n{command} {options}\n```"
+                self.assertEqual(_missing_requirements(path, valid, (command,)), [])
+                for invalid in (
+                    f"{command} {options}",
+                    valid.replace("--review", "--review-preflight"),
+                    valid.replace("--repository-root", "other"),
+                    valid.replace("--manifest", "\nagent-lifecycle plan check --manifest"),
+                    valid.replace("lock-create", "check"),
+                ):
+                    self.assertEqual(_missing_requirements(path, invalid, (command,)), [command])
 
     def test_required_examples_match_tokens_in_their_own_manual(self) -> None:
         from validate_docs_compat import _missing_requirements

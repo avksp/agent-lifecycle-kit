@@ -416,6 +416,11 @@ publish `GUIDANCE_ONLY` and `NO_RECOMMENDATION`, while managed launch remains
 - `agent-lifecycle contract policy/check`: inspect public compatibility policy.
 - `agent-lifecycle tier resolve --request <request.json>`: resolve the SDD tier
   and deterministic request digest from a structured tier request.
+
+  ```bash
+  agent-lifecycle tier resolve --request tier-request.json
+  ```
+
 - `agent-lifecycle conformance`: reserved compatibility selector. It has no
   executable conformance workflow; use `agent-lifecycle adapter validate`,
   adapter inspection and the release conformance validators instead.
@@ -432,6 +437,13 @@ publish `GUIDANCE_ONLY` and `NO_RECOMMENDATION`, while managed launch remains
   [--repository-root <path>]`: validate the reviewed final package and create
   its canonical `agent-plan-lock.v2`. The command writes only after all package
   checks pass and fails rather than replacing an existing `plan.lock.json`.
+  After independent approval, create the lock. Use the optional
+  `--repository-root` flag to specify the project root.
+
+  ```bash
+  agent-lifecycle plan lock-create --manifest plans/release-test/plan.manifest.json --review plans/release-test/plan-review.json --repository-root .
+  ```
+
 - `agent-lifecycle plan verify`: compose a read-only verification receipt for a
   plan package, including manifest, traceability, lock and package integrity.
   It does not execute the plan's validation commands or authorize changes.
@@ -548,6 +560,12 @@ See [workflow completeness and recovery](workflow-completeness.md) for the full 
   bound `implement` call also supplies `--launch --host-launch-profile
   .alk/host-launch/<adapter>.json`; see [Local host
   launch](local-host-launch.md).
+  To prepare a plan without launching the host, set `ADAPTER_ID` to your adapter ID.
+
+  ```bash
+  agent-lifecycle start --adapter "$ADAPTER_ID" --mode plan --file task.md
+  ```
+
 - `agent-lifecycle start --adapter <id> --mode plan --file task.md --launch`:
   request one exact-version qualified planning-only host process. The outer
   start receipt remains `DRAFT_PLAN_REVIEW`; the nested planning receipt records

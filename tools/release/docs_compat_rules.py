@@ -24,6 +24,13 @@ def documented_commands(text: str) -> Iterator[tuple[int, list[str]]]:
             yield number, shlex.split(line, comments=True)[1:]
 
 
+CLI_EXAMPLES = {
+    "agent-lifecycle start": {"--adapter", "--file"},
+    "agent-lifecycle tier resolve": {"--request"},
+    "agent-lifecycle plan lock-create": {"--manifest", "--review", "--repository-root"},
+}
+
+
 DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "docs/ru/reference/external-memory.md",
@@ -331,17 +338,13 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "docs/guides/lifecycle-cookbook.md",
             "adapter session start/status/resume/promote",
             "adapter run",
-            "agent-lifecycle start --adapter <id>",
+            *CLI_EXAMPLES,
             "`agent-lifecycle-start-receipt.v1`",
             "`WAITING_FOR_TASK`",
             "`agent-adapter-session-receipt.v1`",
             "https://pypi.org/project/agent-lifecycle-kit/",
             "python -m pip install agent-lifecycle-kit==",
-            "agent-lifecycle tier resolve --request <request.json>",
             "reserved compatibility selector",
-            "agent-lifecycle plan lock-create",
-            "--review <path>",
-            "--repository-root <path>",
             "fails rather than replacing",
             "actorRunId",
             "reviewId",
@@ -357,17 +360,13 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "docs/ru/guides/lifecycle-cookbook.md",
             "adapter session start/status/resume/promote",
             "adapter run",
-            "agent-lifecycle start --adapter <id>",
+            *CLI_EXAMPLES,
             "`agent-lifecycle-start-receipt.v1`",
             "`WAITING_FOR_TASK`",
             "`agent-adapter-session-receipt.v1`",
             "https://pypi.org/project/agent-lifecycle-kit/",
             "python -m pip install agent-lifecycle-kit==",
-            "agent-lifecycle tier resolve --request <request.json>",
             "зарезервированный раздел совместимости",
-            "agent-lifecycle plan lock-create",
-            "--review <путь>",
-            "--repository-root <путь>",
             "вместо замены существующего",
             "actorRunId",
             "reviewId",

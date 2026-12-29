@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import io
 import tempfile
 import unittest
@@ -27,6 +28,17 @@ class DocumentedCliTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.parser = build_parser()
+        cls.help_paths = set()
+
+        def visit(parser, path):
+            parser.allow_abbrev = False
+            cls.help_paths.add(path)
+            for action in parser._actions:
+                if isinstance(action, argparse._SubParsersAction):
+                    for name, child in action.choices.items():
+                        visit(child, (*path, name))
+
+        visit(cls.parser, ())
 
     def _check(self, args):
         argv = [VALUES.get((args[i - 1], arg), arg) if i else arg for i, arg in enumerate(args)]
@@ -35,7 +47,8 @@ class DocumentedCliTests(unittest.TestCase):
             try:
                 self.parser.parse_args(argv)
             except SystemExit as exc:
-                if exc.code or argv[-1:] != ["--help"]:
+                # argparse exits at --help even when it has already seen unknown options.
+                if exc.code or argv[-1:] != ["--help"] or tuple(argv[:-1]) not in self.help_paths:
                     self.fail(stream.getvalue())
 
     def test_documented_commands_parse(self):
@@ -67,6 +80,11 @@ class DocumentedCliTests(unittest.TestCase):
     def test_incomplete_examples_are_rejected(self):
         sample = "   ```bash\n   agent-lifecycle adapter run \\\n     --adapter codex\n   ```\n"
         self.assertEqual(list(documented_commands(sample)), [(2, ["adapter", "run", "--adapter", "codex"])])
-        for args in (["adapter", "run", "--adapter", "codex"], ["version", "--unknown-option"]):
+        for args in (
+            ["adapter", "run", "--adapter", "codex"],
+            ["version", "--unknown-option"],
+            ["tier", "resolve", "--req", "request.json"],
+            ["version", "--unknown-option", "--help"],
+        ):
             with self.subTest(args=args), self.assertRaises(AssertionError):
                 self._check(args)
