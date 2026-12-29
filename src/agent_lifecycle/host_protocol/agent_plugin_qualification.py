@@ -7,12 +7,12 @@ boundary validator.
 
 from __future__ import annotations
 
+import stat
 from pathlib import Path
 from typing import Any
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest, read_json_object, sha256_hex
 from agent_lifecycle.contracts.agent_plugin_qualification_schemas import (
-    CANONICAL_SKILLS,
     PROFILE_SCHEMA,
     RECEIPT_SCHEMA,
     build_qualification_receipt,
@@ -49,6 +49,23 @@ def package_identity(package_root: Path) -> dict[str, Any]:
     }
 
 
+def _require_directory(path: Path) -> None:
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise LifecycleError("plugin-directory-invalid", "expected a physical package directory")
+
+
+def _package_skills(package_root: Path) -> list[str]:
+    _require_directory(package_root)
+    skills_root = package_root / "skills"
+    _require_directory(skills_root)
+    names = []
+    for item in skills_root.iterdir():
+        _require_directory(item)
+        names.append(item.name)
+    return sorted(names)
+
+
 def build_offline_qualification_receipt(
     *,
     package_root: Path,
@@ -58,6 +75,22 @@ def build_offline_qualification_receipt(
     """Build the receipt for a package-only, zero-process verification."""
 
     profile_validation = validate_qualification_profile(profile)
+    if profile_validation["status"] != "PASS":
+        raise LifecycleError(
+            "plugin-qualification-profile-invalid", "qualification profile failed validation", profile_validation
+        )
+    try:
+        actual = _package_skills(package_root)
+    except (OSError, LifecycleError):
+        return build_qualification_receipt(
+            profile=profile,
+            status="BLOCKED",
+            package_version=None,
+            package_digest=None,
+            package_skill_count=0,
+            checks=[{"name": "portable-package-skills", "status": "FAIL"}],
+            blockers=[{"code": "portable-package-inspection-failed"}],
+        )
     identity = package_identity(package_root)
     manifest_path = package_root / "plugin.json"
     package_version: str | None = None
@@ -77,15 +110,17 @@ def build_offline_qualification_receipt(
     except (OSError, LifecycleError) as exc:
         manifest_check["details"]["reason"] = getattr(exc, "code", type(exc).__name__)
 
-    blockers = list(profile_validation.get("blockers", []))
-    blockers.extend(package_result.get("blockers", []))
+    blockers = list(package_result.get("blockers", []))
+    if package_result.get("status") != "PASS" and not blockers:
+        blockers.append({"code": "plugin-package-validation-failed"})
     if manifest_check["status"] != "PASS":
         blockers.append({"code": "plugin-manifest-check-failed"})
-    skill_names = package_result.get("skillNames", [])
-    if skill_names != list(CANONICAL_SKILLS):
-        blockers.append(
-            {"code": "plugin-skill-set-mismatch", "expected": list(CANONICAL_SKILLS), "actual": skill_names}
-        )
+    expected = profile["package"]["requiredSkills"]
+    reported = package_result.get("skillNames", [])
+    if reported != expected:
+        blockers.append({"code": "plugin-skill-set-mismatch", "expected": expected, "actual": reported})
+    if actual != expected:
+        blockers.append({"code": "portable-package-skill-set-mismatch", "expected": expected, "actual": actual})
     checks = [
         {"name": "profile", "status": profile_validation["status"]},
         {"name": "package", "status": package_result.get("status", "FAIL")},
@@ -98,7 +133,7 @@ def build_offline_qualification_receipt(
         status="OFFLINE_VALIDATED" if not blockers else "BLOCKED",
         package_version=package_version,
         package_digest=identity["packageDigest"],
-        package_skill_count=len(skill_names) if isinstance(skill_names, list) else 0,
+        package_skill_count=len(actual),
         checks=checks,
         process_calls=0,
         blockers=blockers,
@@ -222,6 +257,7 @@ def _inspect_package(
     package_skill_count = 0
     package_digest: str | None = None
     try:
+        actual = _package_skills(package_root)
         identity = package_identity(package_root)
         package_digest = identity["packageDigest"]
         manifest = read_json_object(package_root / profile["package"]["manifestPath"], label="portable plugin manifest")
@@ -236,8 +272,6 @@ def _inspect_package(
         )
         if not manifest_ok:
             blockers.append({"code": "portable-package-name-mismatch"})
-        skills_root = package_root / profile["package"]["skillsPath"]
-        actual = sorted(item.name for item in skills_root.iterdir() if item.is_dir()) if skills_root.is_dir() else []
         package_skill_count = len(actual)
         expected = list(profile["package"]["requiredSkills"])
         skills_ok = actual == expected
