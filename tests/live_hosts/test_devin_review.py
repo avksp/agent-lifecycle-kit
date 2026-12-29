@@ -258,6 +258,8 @@ class CaptureTests(unittest.TestCase):
                 "run",
                 "--standalone",
                 "--archived",
+                "--title",
+                "alk-review",
                 "--agent",
                 "alk-reviewer",
                 "--format",

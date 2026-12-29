@@ -72,6 +72,9 @@ class ReviewCommand(NamedTuple):
             "run",
             "--standalone",
             "--archived",
+            # Otherwise OpenCode sends the review packet again to generate a title.
+            "--title",
+            "alk-review",
             "--agent",
             spec["agent"],
             "--format",
