@@ -1216,6 +1216,13 @@ output path outside the plan package. Keep the prepared files unchanged
 while you request review. An existing report at the pending path prevents
 initial receipt creation. This check observes the local path at issuance.
 
+The local `--packet` file must contain 1 to 1,048,576 bytes (1 MiB).
+Preflight hashes every byte, including line endings. On overflow,
+`repository-input-too-large` reports `inputClass`, `observedBytes`,
+`limitBytes` and `boundSource`. The observed count can be a lower bound
+when a bounded read stops at the first excess byte. Adapter request and
+capture limits apply separately. A local receipt does not authorize a call.
+
 The `agent-plan-review-preflight-request.v1` object supplies the exact
 `sourceRevision`, `packetSha256`, `budgetSnapshot` path and `command` object
 with `argv`, `cwd` and `shell: false`. Use relative repository paths. Keep

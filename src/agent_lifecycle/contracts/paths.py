@@ -80,6 +80,11 @@ def read_stable_repository_file(
             "authority-input-symlink": "repository-input-symlink",
             "authority-input-not-regular": "repository-file-not-regular",
         }.get(exc.code, "repository-input-read-failed")
+        observed = exc.details.get("observedBytes")
+        if code == "repository-input-too-large" and type(observed) is int:
+            raise LifecycleError(
+                code, f"{label}: stable read failed", {"observedBytes": observed, "limitBytes": max_bytes}
+            ) from None
         raise LifecycleError(code, f"{label}: stable read failed") from None
     except FileNotFoundError:
         raise LifecycleError("repository-file-missing", f"{label}: file does not exist") from None

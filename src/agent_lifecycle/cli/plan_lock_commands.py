@@ -345,7 +345,8 @@ def _preparation_receipt(
 
 _REVIEW_PREFLIGHT = "agent-plan-review-preflight-receipt.v1"
 _REVIEW_REQUEST = "agent-plan-review-preflight-request.v1"
-_PACKET_LIMIT = 256 * 1024
+_PACKET_LIMIT = 1024 * 1024
+_REQUIRED_INPUT_BYTES = 256 * 1024
 _BUDGET_LIMIT = 64 * 1024
 _REQUIRED_INPUT_LIMIT = 128
 
@@ -354,6 +355,19 @@ def _review_input(root: Path, path: str, limit: int) -> tuple[dict[str, Any], by
     rel = normalize_repo_path(path, label="review preflight input")
     raw = read_stable_repository_file(root, rel, max_bytes=limit, label="review preflight input")
     return {"path": rel, "bytes": len(raw), "sha256": sha256_hex(raw)}, raw
+
+
+def _review_packet_binding(root: Path, path: str) -> dict[str, Any]:
+    try:
+        packet, raw = _review_input(root, path, _PACKET_LIMIT)
+    except LifecycleError as exc:
+        if exc.code != "repository-input-too-large":
+            raise
+        details = {**exc.details, "inputClass": "reviewPacket", "boundSource": "plan.review-preflight.packet"}
+        raise LifecycleError(exc.code, exc.message, details) from None
+    if not raw:
+        raise LifecycleError("review-preflight-packet-empty", "Reviewer packet must not be empty")
+    return packet
 
 
 def _check_prepared_inventory(root: Path, manifest: dict[str, Any], prepared: dict[str, Any], path: str) -> None:
@@ -458,7 +472,7 @@ def _check_review_required_inputs(root: Path, request: dict[str, Any]) -> None:
         raise LifecycleError("review-preflight-inputs-invalid", "Invalid required review input descriptor") from error
     paths = {ref["path"] for ref in references}
     total_bytes = sum(ref["bytes"] for ref in references)
-    if len(paths) != len(references) or total_bytes > _PACKET_LIMIT:
+    if len(paths) != len(references) or total_bytes > _REQUIRED_INPUT_BYTES:
         raise LifecycleError("review-preflight-inputs-invalid", "Required review inputs must be unique and bounded")
     for index, expected in enumerate(references):
         try:
@@ -511,9 +525,7 @@ def _build_review_preflight(
     prepared = load_json_object(raw, label="candidate preparation receipt")
     _check_prepared_inventory(root, manifest, prepared, preparation["path"])
     _check_prepared_structure(root, manifest, plan_root)
-    packet, raw = _review_input(root, packet_path, _PACKET_LIMIT)
-    if not raw:
-        raise LifecycleError("review-preflight-packet-empty", "Reviewer packet must not be empty")
+    packet = _review_packet_binding(root, packet_path)
     request_binding, raw = _review_input(root, request_path, _BUDGET_LIMIT)
     request = load_json_object(raw, label="review preflight request")
     command = _read_review_command(root, request)
