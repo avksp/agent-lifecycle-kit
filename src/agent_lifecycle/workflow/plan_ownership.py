@@ -37,6 +37,7 @@ from agent_lifecycle.workflow.authority_ownership import (
 )
 from agent_lifecycle.workflow.runtime_ownership import (
     observed_audit,
+    require_snapshot_packets,
     verified_attempt_paths,
     verified_audit_path,
     verified_plan_runtime_paths,
@@ -297,6 +298,8 @@ def verified_prior_paths(root: Path, state: dict[str, Any], task: dict[str, Any]
         prior = _prior_task(state, snapshot, task["id"])
         if prior is None:
             continue
+        if not prior.get("result") and snapshot.get("sourceRevision") != state.get("sourceRevision"):
+            continue
         verified.update(_prior_inventory(root, snapshot, prior, candidates))
     return verified
 
@@ -305,34 +308,60 @@ def _observed_identity(ref: object, candidates: set[str]) -> dict | None:
     return ref if isinstance(ref, dict) and ref.get("path") in candidates else None
 
 
+def _prior_packet_paths(snapshot: dict) -> set[str]:
+    packets = [snapshot["packetSet"], *(owner.get("packet") for owner in snapshot["tasks"] if isinstance(owner, dict))]
+    paths = {ref["path"] for ref in packets if isinstance(ref, dict) and isinstance(ref.get("path"), str)}
+    return paths if len(paths) == len(snapshot["tasks"]) + 1 else set()
+
+
+def _prior_plan(root: Path, snapshot: dict, prior: dict, packets: set[str]) -> tuple[dict, set[str]]:
+    from agent_lifecycle.compiler.task_packets import verified_packet_paths
+
+    manifest, frozen = _verified_inventory(root, snapshot, snapshot["packetSet"])
+    if not frozen or manifest.get("planRevision") != snapshot["planRevision"] or packets & frozen:
+        raise LifecycleError("runtime-binding-mismatch", "Archived inventory does not match the prior plan")
+    # A single completed task already binds its packet and index through verified_runtime_paths.
+    if prior.get("result") is None or len(packets) > 2:
+        hashes = require_snapshot_packets(root, snapshot, prior, manifest, adopted=True)
+        if verified_packet_paths(manifest, hashes, packets, read=lambda p: _read(root, p)) != packets:
+            raise LifecycleError("runtime-binding-mismatch", "Archived packets differ from the frozen plan")
+    return manifest, frozen
+
+
 def _prior_inventory(root: Path, snapshot: dict, prior: dict, candidates: set[str]) -> set[str]:
-    index = snapshot["packetSet"]
-    refs = (index, prior.get("packet"), prior.get("result"))
-    paths = {ref["path"] for ref in refs if isinstance(ref, dict) and isinstance(ref.get("path"), str)}
+    packets = _prior_packet_paths(snapshot)
+    result = prior.get("result")
     blocker = prior.get("blocker")
     report = blocker.get("implementationAuditReport") if isinstance(blocker, dict) else None
     review = _observed_identity(prior.get("unappliedRework"), candidates)
     directory = snapshot["manifestPath"].rpartition("/")[0] + "/"
-    if len(paths) != 3 or not (
+    if not packets or not (
         report
         or review
         or prior.get("attemptHistory")
-        or paths & candidates
+        or packets & candidates
+        or _observed_identity(result, candidates)
         or any(p.startswith(directory) for p in candidates)
     ):
         return set()
-    manifest, frozen = _verified_inventory(root, snapshot, index)
-    if not frozen or manifest.get("planRevision") != snapshot["planRevision"]:
-        raise LifecycleError("runtime-binding-mismatch", "Archived inventory does not match the prior plan")
+    manifest, frozen = _prior_plan(root, snapshot, prior, packets)
+    if result is None:
+        if prior.get("attempt") != 0 or prior.get("status") not in {"READY", "PENDING"}:
+            return set()
+        return candidates & (frozen | packets)
+    if not isinstance(result, dict) or not isinstance(result.get("path"), str):
+        return set()
+    paths = {snapshot["packetSet"]["path"], prior["packet"]["path"], result["path"]}
+    siblings = packets - paths
     audit = observed_audit(report, manifest, prior, candidates)
     required = paths | candidates
     if audit and prior.get("unappliedRework"):
         review = prior["unappliedRework"]
         required.add(prior["unappliedRework"]["path"])
     runtime = verified_runtime_paths(root, snapshot, prior, required, manifest, review_identity=review)
-    if not paths <= runtime or runtime & frozen:
+    if not paths <= runtime or runtime & (frozen | siblings) or result["path"] in packets:
         raise LifecycleError("runtime-binding-mismatch", "Ambiguous archived controller inventory")
-    verified = runtime | frozen
+    verified = runtime | frozen | siblings
     _include_prior_reports(root, snapshot, prior, manifest, audit, verified)
     return candidates & verified
 

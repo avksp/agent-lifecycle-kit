@@ -41,6 +41,62 @@ def _replacement(root, manifest):
 
 
 class RecordedReworkTests(unittest.TestCase):
+    def test_replacement_before_first_result(self):
+        from agent_lifecycle.workflow import start_execution
+        from tests.workflow.test_plan_ownership import _prepare
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            root = Path.cwd()
+
+            def replace(path):
+                previous = load_state(path)
+                self.assertEqual([t["attempt"] for t in previous["tasks"]], [0, 0])
+                replacement = _replacement(root, root / previous["manifestPath"])
+                adopt_plan(
+                    path,
+                    manifest_path=replacement,
+                    operation_id="adopt-next",
+                    expected_revision=previous["stateRevision"],
+                    source_revision=previous["sourceRevision"],
+                    reset_tasks=False,
+                    start_mode="auto-after-freeze",
+                    authorized_by="fixture",
+                )
+                state = load_state(path)
+                task = state["tasks"][0]
+                _, frozen = plan_ownership._verified_inventory(root, previous, previous["packetSet"])
+                packets = {previous["packetSet"]["path"]} | {t["packet"]["path"] for t in previous["tasks"]}
+                self.assertEqual(len(packets), 3)
+                for observed in (frozen, packets, {previous["tasks"][1]["packet"]["path"]}):
+                    with self.subTest(observed=observed):
+                        self.assertEqual(
+                            plan_ownership.verified_prior_paths(root, state, task, observed | {"other.json"}), observed
+                        )
+                with patch.dict(state["priorSnapshots"][-1], sourceRevision="a" * 40):
+                    self.assertFalse(plan_ownership.verified_prior_paths(root, state, task, packets | frozen))
+                for name in packets:
+                    with self.subTest(changed=name):
+                        artifact = root / name
+                        saved = artifact.read_bytes()
+                        try:
+                            artifact.write_bytes(saved + b" ")
+                            with self.assertRaises(LifecycleError):
+                                plan_ownership.verified_prior_paths(root, state, task, {name})
+                        finally:
+                            artifact.write_bytes(saved)
+                start_execution(
+                    path,
+                    operation_id="run-next",
+                    expected_revision=state["stateRevision"],
+                    source_revision=state["sourceRevision"],
+                    reason="fixture",
+                )
+
+            _, _, _, _, task, _, _ = _prepare(
+                root, False, visible_state=4, typed=True, dependent=True, before_start=replace
+            )
+            self.assertEqual(task["status"], "RUNNING")
+
     def test_verified_reports_survive_reopen_and_replacement(self):
         for version in (4, 5):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
@@ -50,9 +106,9 @@ class RecordedReworkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
             self._record_and_replace(Path.cwd(), 4, audit_only=True)
 
-    def _record_and_replace(self, root, version, *, audit_only=False, blocked=False, approval=False):
+    def _record_and_replace(self, root, version, *, audit_only=False, blocked=False, approval=False, dependent=False):
         state, manifest, command, opts, name, audit, revision = _audit_inputs(
-            self, root, False, typed=True, visible_state=version, approval=approval
+            self, root, False, typed=True, visible_state=version, approval=approval, dependent=dependent
         )
         original = load_state(state)
         path = root / name
@@ -183,6 +239,20 @@ class RecordedReworkTests(unittest.TestCase):
             self.assertEqual(report["verdict"], "BLOCKED")
             observed = {report["path"]}
             self.assertEqual(plan_ownership.verified_prior_paths(root, state, state["tasks"][0], observed), observed)
+
+    def test_recorded_rework_checks_visible_prior_sibling_packet(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            root = Path.cwd()
+            self._record_and_replace(root, 4, dependent=True)
+            state = load_state(root / "run.state.json")
+            previous = state["priorSnapshots"][-1]
+            sibling = previous["tasks"][1]["packet"]["path"]
+            task = state["tasks"][0]
+            self.assertEqual(plan_ownership.verified_prior_paths(root, state, task, {sibling}), {sibling})
+            path = root / sibling
+            path.write_bytes(path.read_bytes() + b" ")
+            with self.assertRaises(LifecycleError):
+                plan_ownership.verified_prior_paths(root, state, task, {sibling})
 
     def test_prior_inventory_and_rework_are_controller_files_after_adoption(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
