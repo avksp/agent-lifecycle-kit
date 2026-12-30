@@ -121,6 +121,34 @@ class TaskChangeSetSnapshotTests(unittest.TestCase):
             {path: {"kind": "file", "mode": "100644", "sha256": hashlib.sha256(blob).hexdigest(), "bytes": len(blob)}},
         )
 
+    def test_windows_snapshot_reuses_parent_without_dropping_root_identity(self) -> None:
+        from agent_lifecycle.contracts import ownership_paths as paths
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            _init_repo(root)
+            baseline = _git(root, "rev-parse", "HEAD")
+            (root / "src/task.py").write_text("value = 2\n")
+            writes = [f"src/other{i}.py" for i in range(52)] + ["src/task.py"]
+            args = (root, baseline, writes, ["src/task.py"])
+            with patch.object(paths, "_WINDOWS", False):
+                expected = snapshot.capture_selected_task_change_set(*args)
+            self.assertEqual(expected["changedFiles"], ["src/task.py"])
+            with (
+                patch.object(paths, "_WINDOWS", True),
+                patch.object(paths, "_parent", wraps=paths._parent) as opened,
+            ):
+                self.assertEqual(snapshot.capture_selected_task_change_set(*args), expected)
+                self.assertEqual(opened.call_count, 1)
+                stat = root.stat()
+                identity = (stat.st_dev, stat.st_ino)
+                bound = snapshot.capture_selected_task_change_set(*args, expected_root_identity=identity)
+                self.assertEqual(bound, expected)
+                with self.assertRaises(LifecycleError):
+                    snapshot.capture_selected_task_change_set(
+                        *args, expected_root_identity=(stat.st_dev, stat.st_ino + 1)
+                    )
+
     def test_snapshot_scoping_uses_actual_root_case_resolution(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
