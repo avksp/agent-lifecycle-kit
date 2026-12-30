@@ -23,6 +23,26 @@ is limited to 262144 bytes. Authoritative readers keep their strict contracts.
 | `task-result` | `--state`, `--task`, current task lineage, worker identity and native change-set claim. | Uses the existing task-result validator. Commit, independent review and acceptance are separate. |
 | `evidence` | Existing closed `agent-evidence-receipt.v1` payload. | Computes and checks the existing digests; shape alone does not attest a command or accept a task. |
 
+On a sensitive input refusal, `details.fieldPath` locates the first match
+without copying the value or arbitrary field names. Read `$` as the root,
+`[n]` as an array index and `{n}` as an object member in canonical key order.
+Both positions start at zero. A few fixed field names are shown literally.
+
+For plain `--kind json`, this closed proof map preserves formal obligation IDs.
+
+```json
+{"terminalEvidence":{"coverage":{"S-KEY":{"lemma":"retained","status":"PASS"}}}}
+```
+
+Use only the two wrappers shown and 1–128 entries. IDs match
+`[A-Z]-[A-Z][A-Z0-9]{0,31}`. Only IDs ending in `-KEY` receive special
+handling. Each entry has a lemma matching `[A-Za-z_][A-Za-z0-9_.]{0,95}`
+and a status of `PASS` or `FAIL`. Optionally add both `logPath` (normalized
+repository path) and `sha256` (64 lowercase hexadecimal digits). All values
+still undergo sensitive input checks. This creates local JSON only. ALK does
+not check the log or attest the proof here. Other formats can use a list
+with explicit `obligationId` fields.
+
 Typed task example:
 
 ```bash

@@ -115,6 +115,70 @@ class ArtifactAuthoringCliTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertFalse((root / "x.json").exists())
 
+    def test_coverage_uses_a_closed_shape_only_for_plain_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "input.json"
+            lemma = {"lemma": "retained", "status": "PASS"}
+
+            def create(payload, index, kind="json"):
+                raw = canonical_bytes(payload) + b"\n"
+                source.write_bytes(raw)
+                out = root / str(index) / "test.json"
+                code, result = _run_cli(
+                    ["task", "artifact-create", "--kind", kind, "--input", str(source), "--out", str(out)]
+                )
+                self.assertEqual(source.read_bytes(), raw)
+                if code:
+                    self.assertFalse(out.parent.exists())
+                else:
+                    self.assertEqual(out.read_bytes(), raw)
+                    self.assertFalse(result["authoritative"])
+                return code, result
+
+            def form(row):
+                return {"terminalEvidence": {"coverage": {"S-KEY": row}}}
+
+            for i, row in enumerate((lemma, dict(lemma, logPath="logs/proof.txt", sha256="0" * 64))):
+                self.assertEqual(create(form(row), i)[0], 0)
+            for i, bad in enumerate(
+                (
+                    "test-value",
+                    None,
+                    dict(lemma, status=[]),
+                    dict(lemma, extra=True),
+                    dict(lemma, logPath="note"),
+                    dict(lemma, logPath="../note", sha256="0" * 64),
+                    dict(lemma, logPath="log", sha256="bad"),
+                    dict(lemma, lemma="hidden text"),
+                )
+            ):
+                code, result = create(form(bad), 10 + i)
+                self.assertEqual((code, result["code"]), (2, "artifact-sensitive-input"))
+                self.assertEqual(result["details"]["fieldPath"], "$.terminalEvidence.coverage{0}")
+            for i, bad in enumerate(
+                (
+                    dict(form(lemma), other=True),
+                    {"coverage": {"S-KEY": lemma}},
+                    {"terminalEvidence": {"coverage": {"S-KEY": lemma, "X-TOKEN": lemma}}},
+                )
+            ):
+                self.assertEqual(create(bad, 30 + i)[0], 2)
+            self.assertEqual(create(form(lemma), 40, "evidence")[1]["code"], "artifact-sensitive-input")
+
+    def test_sensitive_location_never_echoes_dynamic_keys_or_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "input.json"
+            source.write_bytes(canonical_bytes({"private-field": [{"private-name-key": "private-value"}]}))
+            code, result = _run_cli(
+                ["task", "artifact-create", "--kind", "json", "--input", str(source), "--out", str(root / "new.json")]
+            )
+            self.assertEqual(code, 2)
+            self.assertEqual(result["details"]["fieldPath"], "${0}[0]{0}")
+            self.assertNotIn("private", json.dumps(result))
+            self.assertFalse((root / "new.json").exists())
+
     def test_create_json_preserves_qualified_rust_prose_and_refuses_mixed_credentials(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
