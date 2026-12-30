@@ -110,3 +110,19 @@ class ReviewPolicyTests(unittest.TestCase):
         engines = ReviewEngines(author=self.author, builtin=plugin)
         with self.assertRaises(LifecycleError):
             engines.select(self.root, self.reviewer, dict(required=False))
+
+    def test_opencode_private_profile(self):
+        from tools.live_hosts.opencode_review import procedure_profile
+
+        for name in ("alk-verify", "ars-review-implementation"):
+            with self.subTest(name=name):
+                files = self.procedure(name).files
+                profile = procedure_profile(files)
+                self.assertEqual(set(profile), {"agent", "permission"})
+                self.assertEqual(profile["permission"], {"*": "deny"})
+                self.assertEqual(list(profile["agent"]), ["alk-reviewer"])
+                agent = profile["agent"]["alk-reviewer"]
+                self.assertEqual(agent["permission"], {"*": "deny"})
+                self.assertEqual(agent["mode"], "primary")
+                expected = files.skill + (b"\n\nBoundary" if name == "ars-review-implementation" else b"")
+                self.assertEqual(agent["prompt"].encode(), expected)

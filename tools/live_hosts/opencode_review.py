@@ -1,14 +1,27 @@
-"""Read one tool-free OpenCode 2.7.0 review from private owner evidence."""
+"""Prepare and read one tool-free OpenCode 2.7.0 review from private owner evidence."""
 
 import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from tools.live_hosts.review_policy import ProcedureFiles
+
 from agent_lifecycle.contracts import LifecycleError, load_json_object, sha256_hex
 from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES
 from agent_lifecycle.host_protocol.opencode_compatibility import model_arguments
 from agent_lifecycle.host_protocol.usage_normalizers import parse_bounded_jsonl_objects, safe_session_identifier
+
+
+def procedure_profile(procedure: ProcedureFiles) -> dict[str, Any]:
+    """Private overlay for a fresh isolated host. Only accept the qualified procedure."""
+    prompt = procedure.skill.decode("utf-8")
+    if procedure.boundary is not None:
+        prompt += "\n\n" + procedure.boundary.decode("utf-8")
+    return {
+        "agent": {"alk-reviewer": {"mode": "primary", "permission": {"*": "deny"}, "prompt": prompt}},
+        "permission": {"*": "deny"},
+    }
 
 
 def _require(ok: bool) -> None:

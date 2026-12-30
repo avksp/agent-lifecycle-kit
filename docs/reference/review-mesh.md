@@ -56,6 +56,16 @@ Keep the approved packet on stdin unchanged. The qualification pins the
 content of both files. A changed or incomplete bound procedure stops the
 launch. Only omit the ARS binding when no qualified ARS runner is available.
 
+For OpenCode 2.7.0, merge the result of
+`tools.live_hosts.opencode_review.procedure_profile(procedure)` into the
+trusted host's private configuration before encoding `OPENCODE_CONFIG_CONTENT`.
+Use a fresh isolated environment with no inherited agents, plugins or project
+configuration. The overlay selects the instructions for `alk-reviewer` and
+denies tools globally and for that agent. It supplies no provider or model.
+Keep configuration out of the packet, logs and repository. Check the actual
+transport separately. Session export alone cannot prove which system
+instructions reached the provider.
+
 The host provides canonical author and reviewer routes and isolated runners
 with the procedures installed. Before approving the journal operation,
 call `ReviewEngines.select` with the repository root, reviewer route and
