@@ -97,12 +97,20 @@ agent-lifecycle start \
   --file work/run/adapter-run-request.json
 ```
 
-For risk-aware execution, derive a profile before authorization:
+Before freezing the plan, declare the exact profile output path
+`work/my-release/WS-01/risk-profile.json` in the task's `leadOwned` list
+with a reason. An unowned file visible to Git can block task start.
+Set `ADAPTER_DESCRIPTOR` to the selected adapter's descriptor file and
+`SESSION_ROOT` to a private session directory outside the repository.
+Use absolute paths for both. Once the run is authorized and the task is
+ready, project the profile before starting the attempt:
 
 ```
 agent-lifecycle start \
   --adapter <adapter-id> \
   --mode implement \
+  --descriptor "$ADAPTER_DESCRIPTOR" \
+  --session-root "$SESSION_ROOT" \
   --risk auto \
   --file tasks/my-release/plan.manifest.json \
   --state work/my-release/run.state.json \

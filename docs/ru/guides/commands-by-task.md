@@ -102,12 +102,20 @@ agent-lifecycle start \
   --file work/run/adapter-run-request.json
 ```
 
-Для выполнения с учётом риска сначала создайте профиль:
+До заморозки плана добавьте точный путь
+`work/my-release/WS-01/risk-profile.json` в список `leadOwned` задачи и
+укажите причину. Если Git видит файл без владельца, ALK может остановить
+запуск задачи. В `ADAPTER_DESCRIPTOR` укажите абсолютный путь к файлу
+описания выбранного адаптера, в `SESSION_ROOT` — абсолютный путь к
+приватному каталогу сессий вне репозитория. Когда выполнение разрешено
+и задача готова, создайте профиль до начала попытки.
 
 ```
 agent-lifecycle start \
   --adapter <adapter-id> \
   --mode implement \
+  --descriptor "$ADAPTER_DESCRIPTOR" \
+  --session-root "$SESSION_ROOT" \
   --risk auto \
   --file tasks/my-release/plan.manifest.json \
   --state work/my-release/run.state.json \
