@@ -86,6 +86,12 @@ Keep configuration out of the packet, logs and repository. Check the actual
 transport separately. Session export alone cannot prove which system
 instructions reached the provider.
 
+For a bound OpenCode 2.7.0 exit 1, the host recognizes a single
+`provider.no-route` event as setup failure. A matching `step_start` followed
+by `provider.auth` with status 401 or 403 signals provider refusal. The host
+uses complete JSONL events up to 64 KiB and ignores message text. Other errors
+keep their original diagnostics. Neither signal produces a review verdict.
+
 The host provides canonical author and reviewer routes and isolated runners
 with the procedures installed. Before approving the journal operation,
 call `ReviewEngines.select` with the repository root, reviewer route and

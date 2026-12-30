@@ -11,6 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
 
+from tools.live_hosts import opencode_review
 from tools.live_hosts.review_mesh_hosts import TEMPLATES, ReviewCommand
 
 from agent_lifecycle.adapter_sessions.external_jobs import ProcessRunner, run_external_job
@@ -239,11 +240,16 @@ def run_review_job(
             preparation=preparation,
         )
 
+    approved_command = command_identity_hash(args)
+
     def isolated(command: list[str], **options: Any) -> dict[str, Any]:
         # Never pass repository cwd or the external-job artifact directory to a reviewer.
         options.pop("cwd")
         options.pop("env")
-        return isolated_runner(command, **options)
+        result = isolated_runner(command, **options)
+        if route.host == "opencode" and not options["cancel_event"].is_set():
+            return opencode_review.classify_failure(result, approved_command, key.assignment)
+        return result
 
     view = run_external_job(
         job,

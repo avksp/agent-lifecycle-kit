@@ -288,6 +288,114 @@ class CaptureTests(unittest.TestCase):
         self.stdout = b"".join(canonical_bytes(e) + b"\n" for e in self.events)
         self.pin = self.receipt()._replace(session=sha256_hex(b"ses_synthetic1"))
 
+    def test_opencode_error_requires_bound_failure_and_exact_event(self):
+        argv = [sys.executable, "-I", "-S", "-c", "raise SystemExit(1)"]
+        digest = command_identity_hash(argv)
+        env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}
+        process = run_process(
+            argv, env=env, timeout_seconds=10, operation_id="job", adapter_id="opencode", attempt_id="job-attempt-1"
+        )
+        event = dict(
+            type="error", timestamp=2, sessionID="ses_fixture", error=dict(type="provider.no-route", message="private")
+        )
+        start = dict(
+            type="step_start",
+            timestamp=1,
+            sessionID="ses_fixture",
+            part=dict(type="step-start", sessionID="ses_fixture", id="prt_test", messageID="msg_test"),
+        )
+        auth = dict(
+            event, error=dict(type="provider.auth", message="private", status=401, response=dict(body="private"))
+        )
+
+        def line(record):
+            return canonical_bytes(record).decode() + "\n"
+
+        def sample(text):
+            return dict(process, stdout=text, outputBytes=len(text.encode()))
+
+        classify = opencode_review.classify_failure
+        result = sample(line(event))
+        self.assertEqual(classify(result, digest, "job")["reviewFailure"], "ADAPTER_SETUP_FAILED")
+        self.assertNotIn("reviewFailure", result)
+        self.assertIs(classify(result, digest, "other"), result)
+        self.assertIs(classify(result, "0" * 64, "job"), result)
+        for change in (
+            dict(timedOut=True),
+            dict(cancelled=True),
+            dict(processStarted=False),
+            dict(reviewFailure=None),
+            dict(reviewFailure="PROVIDER_REFUSED"),
+            dict(outputLimitExceeded=True),
+            dict(processReceipt={}),
+            dict(processReceipt=dict(process["processReceipt"], resources=None)),
+            dict(status="PASS", exitCode=0),
+            dict(outputBytes=0),
+        ):
+            changed = dict(result, **change)
+            self.assertIs(classify(changed, digest, "job"), changed)
+        pair = line(start) + line(auth)
+        self.assertEqual(classify(sample(pair), digest, "job")["reviewFailure"], "PROVIDER_REFUSED")
+        for text in (
+            line(auth),
+            pair.rstrip(),
+            "\n" + pair,
+            pair + line(event),
+            "provider.auth\n",
+            line(dict(event, error=dict(type="unknown", message="provider.auth"))),
+            line(dict(event, type="text")),
+            line(dict(event, extra=True)),
+            line(start) + line(dict(auth, sessionID="ses_other")),
+            pair.replace("401", "401.0"),
+            pair.replace("401", "503"),
+            pair.replace("private", "x" * 65536),
+            pair.replace('"status":401', '"status":403,"status":401'),
+        ):
+            changed = sample(text)
+            self.assertIs(classify(changed, digest, "job"), changed)
+
+    def test_opencode_structured_refusal_before_result_storage(self):
+        from agent_lifecycle.adapter_sessions.external_jobs import load_external_job_attempt
+
+        self.opencode_case()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        request = self.job_request()
+        command = ReviewCommand(root / "opencode", "2.7.0", self.model.uid)
+        start = dict(
+            type="step_start",
+            timestamp=1,
+            sessionID="ses_fixture",
+            part=dict(type="step-start", sessionID="ses_fixture", id="prt_test", messageID="msg_test"),
+        )
+        error = dict(
+            type="error",
+            timestamp=2,
+            sessionID="ses_fixture",
+            error=dict(
+                type="provider.auth", message="fixture-private", status=403, response={"body": "fixture-private"}
+            ),
+        )
+        self.stdout = b"".join(canonical_bytes(event) + b"\n" for event in (start, error))
+        stub = self.stub_command(False)
+        stub[-1] += ";sys.exit(1)"
+        env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}
+        with patch.object(ReviewCommand, "arguments", return_value=stub):
+            launch = self.approved(
+                root,
+                request,
+                command,
+                observedVersion=command.version,
+                effectiveAgent="alk-reviewer",
+                freshSessionStore=True,
+            )
+            view, _ = runner.run_review_job(**launch, isolated_runner=partial(run_process, env=env))
+        self.assertEqual(view, load_external_job_attempt(request, job_root=root / "jobs"))
+        self.assertIn({"code": "adapter-provider-refused"}, view["result"]["blockers"])
+        self.assertNotIn(b"fixture-private", canonical_bytes(view["result"]))
+        self.assertEqual(view["result"]["verdict"], "NO_FINAL_VERDICT")
+        self.assertIsNone(view["result"]["usage"]["reportedTokens"])
+        self.assertFalse(view["result"]["blockingEligible"])
+
     def test_opencode_replay(self):
         self.opencode_case()
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

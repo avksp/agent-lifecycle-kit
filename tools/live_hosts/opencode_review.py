@@ -1,16 +1,20 @@
 """Prepare and read one tool-free OpenCode 2.7.0 review from private owner evidence."""
 
+from __future__ import annotations
+
 import re
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
-
-from tools.live_hosts.review_policy import ProcedureFiles
+from typing import TYPE_CHECKING, Any
 
 from agent_lifecycle.contracts import LifecycleError, load_json_object, sha256_hex
 from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES
+from agent_lifecycle.contracts.process_execution_schemas import validate_process_execution_receipt
 from agent_lifecycle.host_protocol.opencode_compatibility import model_arguments
 from agent_lifecycle.host_protocol.usage_normalizers import parse_bounded_jsonl_objects, safe_session_identifier
+
+if TYPE_CHECKING:
+    from tools.live_hosts.review_policy import ProcedureFiles
 
 
 def procedure_profile(procedure: ProcedureFiles) -> dict[str, Any]:
@@ -31,6 +35,55 @@ def _record(value: Any, fields: str) -> dict[str, Any]:
     if not isinstance(value, dict) or value.keys() - set(fields.split()):
         raise LifecycleError("review-opencode-capture-invalid", "Unexpected review record")
     return value
+
+
+def _error_kind(stdout: str) -> str:
+    events = parse_bounded_jsonl_objects(stdout, strict=True, max_bytes=65536, max_events=2)
+    _require(stdout.endswith("\n") and len(stdout.splitlines()) == len(events) and bool(events))
+    terminal = _record(events[-1], "type timestamp sessionID error")
+    session = safe_session_identifier(terminal.get("sessionID"))
+    _require(session is not None and session.startswith("ses_") and terminal.get("type") == "error")
+    _require(all(type(e.get("timestamp")) is int and e["timestamp"] >= 0 for e in events))
+    if len(events) == 1:
+        error = _record(terminal.get("error"), "type message")
+        _require(error.get("type") == "provider.no-route" and isinstance(error.get("message"), str))
+        return "ADAPTER_SETUP_FAILED"
+
+    start = _record(events[0], "type timestamp sessionID part")
+    part = _record(start.get("part"), "type id messageID sessionID")
+    _require(start.get("type") == "step_start" and part.get("type") == "step-start")
+    _require(start.get("sessionID") == part.get("sessionID") == session and start["timestamp"] <= terminal["timestamp"])
+    _require(all(safe_session_identifier(part.get(key)) for key in ("id", "messageID")))
+    error = _record(terminal.get("error"), "type message status response")
+    _require(error.get("type") == "provider.auth" and isinstance(error.get("message"), str))
+    _require(type(error.get("status")) is int and error["status"] in (401, 403))
+    response = _record(error.get("response"), "body")
+    _require(isinstance(response.get("body"), str))
+    return "PROVIDER_REFUSED"
+
+
+def classify_failure(process: dict, command: str, assignment: str) -> dict:
+    """Only annotate a bound, complete OpenCode failure. Preserve all other diagnostics."""
+    if "reviewFailure" in process or process.get("status") != "FAIL":
+        return process
+    try:
+        receipt = process["processReceipt"]
+        _require(isinstance(receipt, dict) and isinstance(receipt.get("resources"), dict))
+        _require(validate_process_execution_receipt(receipt)["status"] == "PASS")
+        _require(receipt["commandIdentityHash"] == command and receipt["adapterId"] == "opencode")
+        _require(receipt["operationId"] == assignment and receipt["attemptId"] == assignment + "-attempt-1")
+        _require(process["processStarted"] is True and process["outputLimitExceeded"] is False)
+        _require(process["cleanup"] == receipt["cleanup"] and receipt["cleanup"]["status"] == "PASS")
+        for item in (receipt, process):
+            _require(item["timedOut"] is False and item["cancelled"] is False and item["status"] == "FAIL")
+            _require(type(item["exitCode"]) is int and item["exitCode"] == 1)
+            _require(item["blockers"] == [{"code": "adapter-process-nonzero-exit", "exitCode": 1}])
+        _require(isinstance(process["stdout"], str) and isinstance(process["stderr"], str))
+        _require(len(process["stdout"].encode()) + len(process["stderr"].encode()) == process["outputBytes"])
+        failure = _error_kind(process["stdout"])
+    except (LifecycleError, KeyError, TypeError, ValueError, RecursionError):
+        return process
+    return dict(process, reviewFailure=failure)
 
 
 def _usage(*records: dict) -> dict:
