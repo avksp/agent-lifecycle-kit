@@ -158,6 +158,16 @@ def evidence_artifact_path(path: Any, attempt: Any) -> str:
     return path.replace("{attempt}", str(attempt))
 
 
+def recorded_rework_identity(task: dict[str, Any], blocker: dict[str, Any]) -> dict[str, Any]:
+    if (
+        blocker.get("attempt") != task["attempt"]
+        or blocker.get("taskId") != task["id"]
+        or blocker.get("result") != task["result"]
+    ):
+        raise LifecycleError("prior-rework-invalid", "Recorded rework does not match the active attempt")
+    return {**blocker["review"], "findingIds": blocker["findingIds"]}
+
+
 def require_artifact_identity(root: Path, identity: dict[str, Any], *, label: str) -> dict[str, Any]:
     path = identity.get("path")
     if not isinstance(path, str):

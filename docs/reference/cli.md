@@ -604,6 +604,11 @@ See [workflow completeness and recovery](workflow-completeness.md) for the full 
   running. Repeat `--path` for planned controller files. Use `--review PATH` to
   compare the planned review location with the attempt template. Check
   `forecast.conflicts` even on exit 0. The forecast grants no write access.
+  After plan replacement, check `priorReworkFindingIds` for all required IDs.
+  `priorReworkSources` groups them by review, audit only and unknown origin.
+  On scope failure, inspect `details.ownership.blockers` and `details.priorReworkFindingIds`.
+  When the archived records can be verified, `details.priorReworkSources`
+  also shows where the required IDs came from.
   A plain log outside task writes can block a shared checkout. Include product
   logs in the task snapshot. A typed receipt still requires validation.
   For v7 plans supporting linked sources, use `task-start --source-worktree PATH`

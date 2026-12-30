@@ -98,6 +98,42 @@ def _verify_signed_grant(root: Path, state: dict, events: dict) -> None:
     verify_current_execution_grant(root, state, events.values(), failure_code="runtime-binding-mismatch")
 
 
+def _verified_v4_grants(root: Path, state: dict, events: dict, candidates: set[str]) -> set[str]:
+    from agent_lifecycle.workflow.authorization import _require_current_predecessor, _validate_authorization_history
+
+    if not any(
+        event["payload"]["authorizationReceipt"].get("path") in candidates
+        for event in events.values()
+        if event.get("eventType") in {"execution-authorized", "execution-authorization-renewed"}
+        and isinstance(event.get("payload"), dict)
+        and isinstance(event["payload"].get("authorizationReceipt"), dict)
+    ):
+        return set()
+    records: list[tuple[dict, dict]] = []
+    _, latest, consumed = _validate_authorization_history(root, state, events.values(), execution_records=records)
+    if consumed is None:
+        raise LifecycleError("runtime-binding-mismatch", "Missing consumed authorization")
+    _require_current_predecessor(state, consumed, latest, failure_code="runtime-binding-mismatch")
+    keys = ("runId", "packageId", "planRevision", "planDigest", "sourceRevision")
+    plans = {tuple(plan.get(key) for key in keys) for plan in [state, *state.get("priorSnapshots", [])]}
+    paths = set()
+    for event, receipt in records:
+        path = event["payload"]["authorizationReceipt"]["path"]
+        if path not in candidates:
+            continue
+        ledger = {key: event[key] for key in ("stateRevision", "eventType", "recordedAt")}
+        if (
+            state["operationLedger"].get(event["operationId"]) != ledger
+            or tuple(receipt.get(key) for key in keys) not in plans
+            or receipt.get("stateRevision") != event["stateRevision"] - 1
+            or receipt.get("receiptDigest")
+            != canonical_digest({k: v for k, v in receipt.items() if k != "receiptDigest"})
+        ):
+            raise LifecycleError("runtime-binding-mismatch", "Consumed authorization differs from its operation")
+        paths.add(path)
+    return paths
+
+
 def verified_authority_paths(
     root: Path,
     state_path: Path,
@@ -116,12 +152,21 @@ def verified_authority_paths(
     receipt = state.get("storageMigration")
     backup = receipt.get("backupPath") if isinstance(receipt, dict) else None
     check_backup = isinstance(backup, str) and backup in candidates
-    if not paths and not grant and not check_backup and verify_commit is None:
+    authorization = state.get("authorization") or {}
+    legacy = (
+        state.get("schemaVersion") == WORKFLOW_STATE_V4
+        and candidates
+        and authorization.get("granted")
+        and authorization.get("authorizationReceipt")
+    )
+    if not paths and not grant and not legacy and not check_backup and verify_commit is None:
         return set()
     raw = read_authority_bytes(state_path, root=root, max_bytes=MAX_JSON_INPUT_BYTES)
     if raw != canonical_bytes(state) + b"\n":
         raise LifecycleError("runtime-binding-mismatch", "Selected workflow state changed")
     with hold_review_journal(root, journal, state, observe_line=observe_line) as (events, _):
+        if legacy:
+            paths.update(_verified_v4_grants(root, state, events, candidates))
         if grant:
             _verify_signed_grant(root, state, events)
             paths.update(grant & candidates)

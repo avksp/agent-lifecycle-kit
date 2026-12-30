@@ -9,7 +9,12 @@ from agent_lifecycle.contracts import LifecycleError
 from agent_lifecycle.contracts.authority_io import read_authority_bytes
 from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES, load_json_object
 from agent_lifecycle.contracts.review_verdict import open_blocking_finding_ids
-from agent_lifecycle.workflow.artifacts import artifact_identity, artifact_path, require_artifact_identity
+from agent_lifecycle.workflow.artifacts import (
+    artifact_identity,
+    artifact_path,
+    recorded_rework_identity,
+    require_artifact_identity,
+)
 from agent_lifecycle.workflow.reviews import task_result_freshness_required, validate_task_outcome_review
 
 
@@ -38,17 +43,12 @@ def _observe(root: Path, state: dict[str, Any], task: dict[str, Any]) -> dict[st
 
 
 def _recorded_rework(root: Path, task: dict[str, Any], blocker: dict[str, Any]) -> dict[str, Any]:
-    if (
-        blocker.get("attempt") != task["attempt"]
-        or blocker.get("taskId") != task["id"]
-        or blocker.get("result") != task["result"]
-    ):
-        raise LifecycleError("prior-rework-invalid", "Recorded rework does not match the active attempt")
+    identity = recorded_rework_identity(task, blocker)
     require_artifact_identity(root, task["result"], label="recorded task result")
     require_artifact_identity(root, blocker["review"], label="recorded task review")
     if blocker["implementationAuditReport"] is not None:
         require_artifact_identity(root, blocker["implementationAuditReport"], label="recorded implementation audit")
-    return {**blocker["review"], "findingIds": blocker["findingIds"]}
+    return identity
 
 
 def retain_unapplied_rework(root: Path, state: dict[str, Any], tasks: list[dict[str, Any]]) -> set[str]:

@@ -88,6 +88,7 @@ def _prepare(
     legacy=None,
     restrictions=None,
     before_start=None,
+    approval=False,
     signed=False,
     dependent=False,
     evidence_dir="work",
@@ -191,21 +192,22 @@ def _prepare(
     adopt_plan(
         state,
         manifest_path=mpath,
-        start_mode="approval-required" if signed else "auto-after-freeze",
+        start_mode="approval-required" if signed or approval else "auto-after-freeze",
         authorized_by="test",
         reset_tasks=False,
         **common("adopt"),
     )
 
-    if signed:
+    if signed or approval:
         from agent_lifecycle.workflow import authorize_execution
         from tests.workflow.test_authorization import _receipt
 
         current = load_state(state)
         grant = _receipt(current)
         write_json_create(root / "grant.json", grant)
-        signature = envelope(current, "authorize", operation_id="grant", subject=grant)
-        write_json_create(root / "grant.json.operator-signature.json", signature)
+        if signed:
+            signature = envelope(current, "authorize", operation_id="grant", subject=grant)
+            write_json_create(root / "grant.json.operator-signature.json", signature)
         authorize_execution(state, receipt_path="grant.json", reason="fixture", **common("grant"))
     if signed == "staged":
         git("add", "grant.json", "grant.json.operator-signature.json", str(plan / "operator-freeze-signature.json"))
@@ -226,7 +228,7 @@ def _prepare(
 
 def _audit_inputs(
     case, root, tracked, *, typed=False, signed=False, visible_state=None, legacy=None,
-    evidence_dir="work", remediation=False
+    evidence_dir="work", remediation=False, approval=False
 ):
     state, mpath, paths, rev, task, s, common = _prepare(
         root,
@@ -236,6 +238,7 @@ def _audit_inputs(
         legacy=legacy,
         evidence_dir=evidence_dir,
         remediation=remediation,
+        approval=approval,
         signed=signed,
     )
     if legacy in {"paths", "scoped"}:

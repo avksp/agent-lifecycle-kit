@@ -12,7 +12,7 @@ from agent_lifecycle.compiler.task_packets import compile_task_packets
 from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest
 from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V3
 from agent_lifecycle.freeze import build_plan_lock_v2
-from agent_lifecycle.workflow import adopt_plan
+from agent_lifecycle.workflow import adopt_plan, plan_ownership
 from agent_lifecycle.workflow.adoption_paths import registered_outputs
 from agent_lifecycle.workflow.state import load_state
 from agent_lifecycle.workflow.task_transitions import _require_no_active_sibling, _rework_disposition
@@ -28,6 +28,8 @@ def _replacement(root, manifest):
     target = new / manifest.relative_to(old)
     data = json.loads(target.read_text(encoding="utf-8").replace("plans/package", "plans/successor"))
     data["planRevision"] += 1
+    for item in data["acceptance"]["evidence"]:
+        item["artifactPath"] = item["artifactPath"].replace("work/", "work/revised/")
     paths = data["workstreams"][0]["artifactPaths"]
     for key, value in paths.items():
         paths[key] = value.replace("work/", "work/revised/")
@@ -48,9 +50,9 @@ class RecordedReworkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
             self._record_and_replace(Path.cwd(), 4, audit_only=True)
 
-    def _record_and_replace(self, root, version, *, audit_only=False):
+    def _record_and_replace(self, root, version, *, audit_only=False, blocked=False, approval=False):
         state, manifest, command, opts, name, audit, revision = _audit_inputs(
-            self, root, False, typed=True, visible_state=version
+            self, root, False, typed=True, visible_state=version, approval=approval
         )
         original = load_state(state)
         path = root / name
@@ -97,7 +99,7 @@ class RecordedReworkTests(unittest.TestCase):
         self.assertEqual(info["verdict"], "REWORK")
         audit_path = root / audit
         report = json.loads(audit_path.read_bytes())
-        if version == 5:
+        if version == 5 or blocked:
             # A blocked audit may have additional open findings even when
             # it does not itself request remediation.
             report["verdict"] = "BLOCKED"
@@ -170,6 +172,48 @@ class RecordedReworkTests(unittest.TestCase):
         self.assertEqual(updated["tasks"][0]["priorReworkFindingIds"], ids)
         self.assertEqual(updated["tasks"][0]["attempt"], 0)
         self.assertTrue({name, audit} <= registered_outputs(updated, root))
+
+    def test_prior_blocked_audit_with_recorded_rework_review(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            root = Path.cwd()
+            self._record_and_replace(root, 4, blocked=True)
+            state = load_state(root / "run.state.json")
+            prior = state["priorSnapshots"][-1]["tasks"][0]
+            report = prior["blocker"]["implementationAuditReport"]
+            self.assertEqual(report["verdict"], "BLOCKED")
+            observed = {report["path"]}
+            self.assertEqual(plan_ownership.verified_prior_paths(root, state, state["tasks"][0], observed), observed)
+
+    def test_prior_inventory_and_rework_are_controller_files_after_adoption(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            root = Path.cwd()
+            self._record_and_replace(root, 4)
+            state = load_state(root / "run.state.json")
+            snapshot = state["priorSnapshots"][-1]
+            old = snapshot["tasks"][0]
+            task = state["tasks"][0]
+            report = old["blocker"]["implementationAuditReport"]["path"]
+            _, files = plan_ownership._verified_inventory(root, snapshot, snapshot["packetSet"])
+            self.assertEqual(len(files), 7)
+
+            def observed(paths):
+                return plan_ownership.verified_prior_paths(root, state, task, paths)
+
+            self.assertEqual(observed(files), files)
+            self.assertEqual(observed({report}), {report})
+            expected = files | {report}
+            self.assertEqual(observed(expected | {"work/extra.json"}), expected)
+            for path in (snapshot["manifestPath"], report, old["result"]["path"], old["unappliedRework"]["path"]):
+                with self.subTest(path=path):
+                    original = (root / path).read_bytes()
+                    (root / path).write_bytes(original + b" ")
+                    with self.assertRaises(LifecycleError):
+                        observed(expected)
+                    (root / path).write_bytes(original)
+            with patch.dict(snapshot, sourceRevision="a" * 40), self.assertRaises(LifecycleError):
+                observed(files)
+            with patch.dict(old["blocker"], attempt=2), self.assertRaises(LifecycleError):
+                observed({report})
 
     def test_exhausted_last_slot_records_without_restarting(self):
         def current_fixture(root, **kwargs):

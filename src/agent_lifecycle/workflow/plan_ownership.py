@@ -39,6 +39,7 @@ from agent_lifecycle.workflow.runtime_ownership import (
     verified_attempt_paths,
     verified_audit_path,
     verified_plan_runtime_paths,
+    verified_prior_audit,
     verified_runtime_paths,
 )
 from agent_lifecycle.workflow.task_snapshots import task_result_freshness_required
@@ -295,19 +296,45 @@ def verified_prior_paths(root: Path, state: dict[str, Any], task: dict[str, Any]
         prior = _prior_task(state, snapshot, task["id"])
         if prior is None:
             continue
-        index = snapshot["packetSet"]
-        refs = (index, prior.get("packet"), prior.get("result"))
-        paths = {ref["path"] for ref in refs if isinstance(ref, dict) and isinstance(ref.get("path"), str)}
-        rework = prior.get("unappliedRework")
-        review = rework if isinstance(rework, dict) else None
-        observed_review = review is not None and review.get("path") in candidates
-        if len(paths) != 3 or (not observed_review and paths.isdisjoint(candidates)):
-            continue
-        manifest, frozen = _verified_inventory(root, snapshot, index)
-        if not frozen or manifest.get("planRevision") != snapshot["planRevision"]:
-            raise LifecycleError("runtime-binding-mismatch", "Archived inventory does not match the prior plan")
-        verified.update(verified_runtime_paths(root, snapshot, prior, candidates, manifest, review_identity=review))
+        verified.update(_prior_inventory(root, snapshot, prior, candidates))
     return verified
+
+
+def _observed_identity(ref: object, candidates: set[str]) -> dict | None:
+    return ref if isinstance(ref, dict) and ref.get("path") in candidates else None
+
+
+def _prior_inventory(root: Path, snapshot: dict, prior: dict, candidates: set[str]) -> set[str]:
+    index = snapshot["packetSet"]
+    refs = (index, prior.get("packet"), prior.get("result"))
+    paths = {ref["path"] for ref in refs if isinstance(ref, dict) and isinstance(ref.get("path"), str)}
+    blocker = prior.get("blocker")
+    audit = (
+        _observed_identity(blocker.get("implementationAuditReport"), candidates) if isinstance(blocker, dict) else None
+    )
+    review = _observed_identity(prior.get("unappliedRework"), candidates)
+    directory = snapshot["manifestPath"].rpartition("/")[0] + "/"
+    if len(paths) != 3 or not (
+        audit or review or paths & candidates or any(p.startswith(directory) for p in candidates)
+    ):
+        return set()
+    manifest, frozen = _verified_inventory(root, snapshot, index)
+    if not frozen or manifest.get("planRevision") != snapshot["planRevision"]:
+        raise LifecycleError("runtime-binding-mismatch", "Archived inventory does not match the prior plan")
+    required = paths | candidates
+    if audit and prior.get("unappliedRework"):
+        review = prior["unappliedRework"]
+        required.add(prior["unappliedRework"]["path"])
+    runtime = verified_runtime_paths(root, snapshot, prior, required, manifest, review_identity=review)
+    if not paths <= runtime or runtime & frozen:
+        raise LifecycleError("runtime-binding-mismatch", "Ambiguous archived controller inventory")
+    verified = runtime | frozen
+    if audit:
+        retained = verified_prior_audit(root, snapshot, prior, audit, manifest)
+        if retained & verified:
+            raise LifecycleError("runtime-binding-mismatch", "Overlapping archived report")
+        verified.update(retained)
+    return candidates & verified
 
 
 def _path_ownership(raw_path: str, scopes: dict[str, list[str]], repository_root: Path | None) -> dict[str, Any]:

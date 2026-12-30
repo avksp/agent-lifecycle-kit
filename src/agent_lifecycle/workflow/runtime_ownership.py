@@ -17,6 +17,7 @@ from agent_lifecycle.workflow.artifacts import (
     evidence_artifact_path,
     read_archived_receipt,
     read_attempt_history,
+    recorded_rework_identity,
     require_artifact_identity,
 )
 
@@ -216,13 +217,14 @@ def verified_plan_runtime_paths(
     *,
     before_start: bool = False,
 ) -> set[str]:
-    """At intake also bind the active packet and index before a result exists."""
+    """Bind the active packet and index at intake and during running preflight."""
     from agent_lifecycle.compiler.task_packets import verified_packet_paths
     from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES
     from agent_lifecycle.contracts.paths import read_stable_repository_file
 
+    include_active = before_start or task.get("status") == "RUNNING"
     siblings = [owner for owner in state["tasks"] if owner["id"] != task["id"]]
-    if not candidates or (not siblings and not before_start) or "path" not in state["packetSet"]:
+    if not candidates or (not siblings and not include_active) or "path" not in state["packetSet"]:
         return set()
     hashes = require_snapshot_packets(root, state, task, manifest, adopted=True)
     directory = manifest["package"]["artifactRoot"].rstrip("/") + "/workflow/task-packets"
@@ -230,7 +232,7 @@ def verified_plan_runtime_paths(
     verified = verified_packet_paths(
         manifest,
         hashes,
-        candidates if before_start else packets & candidates,
+        candidates if include_active else packets & candidates,
         read=lambda path: read_stable_repository_file(root, path, max_bytes=MAX_JSON_INPUT_BYTES),
     )
     for owner in siblings:
@@ -372,6 +374,34 @@ def _require_stored_audit(
         or identity.get("reportDigest") != report["reportDigest"]
     ):
         raise LifecycleError("runtime-binding-mismatch", "Archived audit validation differs")
+
+
+def verified_prior_audit(root: Path, snapshot: dict, prior: dict, identity: dict, manifest: dict) -> set[str]:
+    """Check a retained refusal against its own revision without admitting the current result."""
+    blocker = prior["blocker"]
+    review = prior.get("unappliedRework")
+    if (
+        blocker.get("code") != "task-rework-recorded"
+        or not review
+        or recorded_rework_identity(prior, blocker) != review
+        or identity.get("taskId") != prior["id"]
+        or identity.get("attempt") != prior["attempt"]
+    ):
+        raise LifecycleError("runtime-binding-mismatch", "Archived refusal does not match the recorded task")
+    report = require_artifact_identity(root, identity, label="archived implementation audit")
+    if (
+        report.get("schemaVersion") != IMPLEMENTATION_AUDIT_SCHEMA
+        or report.get("verdict") != identity.get("verdict")
+        or (
+            report.get("verdict") != "REWORK"
+            and require_artifact_identity(root, review, label="archived task review").get("verdict") != "REWORK"
+        )
+    ):
+        raise LifecycleError("runtime-binding-mismatch", "Archived audit differs from the retained refusal")
+    _require_stored_audit(snapshot, prior, report, identity)
+    _require_audit_subject(report, prior, review)
+    evidence = _verified_attempt_evidence(root, manifest, prior, prior["attempt"], report)
+    return {identity["path"]} | evidence
 
 
 def verified_attempt_paths(

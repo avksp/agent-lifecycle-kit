@@ -201,6 +201,7 @@ def _validate_authorization_history(
     state: dict[str, Any],
     events: Iterable[dict[str, Any]],
     *,
+    execution_records: list[tuple[dict, dict]] | None = None,
     strict_native: bool = False,
 ) -> tuple[set[str], dict[str, Any] | None, dict[str, Any] | None]:
     used_ids: set[str] = set()
@@ -243,6 +244,8 @@ def _validate_authorization_history(
                 raise LifecycleError("invalid-workflow-event-log", "Recorded execution authorization ID differs")
             if not initial:
                 _require_renewal_predecessor(payload, receipt, latest, execution_id, strict_native=strict_native)
+            if execution_records is not None:
+                execution_records.append((event, receipt))
             latest, latest_receipt, execution_id = event, receipt, actual
             if strict_native and actual in used_ids:
                 raise LifecycleError("invalid-workflow-event-log", "Repeated authorization ID")
