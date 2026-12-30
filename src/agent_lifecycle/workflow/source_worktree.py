@@ -63,6 +63,9 @@ def bind_start_source_worktree(
         return {}
     if manifest is None or manifest != _verified_source_plan(controller_root, state):
         raise LifecycleError("git-source-binding-unavailable", "A linked source requires an adopted managed workflow")
+    from agent_lifecycle.workflow.runtime_ownership import require_snapshot_packets
+
+    require_snapshot_packets(controller_root, state, task, manifest, adopted=_plan_was_adopted(state))
     frozen = [item for item in manifest["workstreams"] if item.get("id") == task["id"]]
     if len(frozen) != 1 or task.get("writes", []) != frozen[0].get("writes", []):
         raise LifecycleError("git-source-binding-unavailable", "Source write paths differ from the frozen task")

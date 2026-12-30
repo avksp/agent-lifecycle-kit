@@ -128,6 +128,31 @@ class TaskPreflightTests(unittest.TestCase):
         self.assertFalse(report["conflicts"])
         self.assertIn("include-in-snapshot", [item["reason"] for item in report["entries"]])
 
+    def test_linked_start_checks_active_packet_and_index_before_attempt(self):
+        from agent_lifecycle.contracts import LifecycleError
+
+        worker = self.root.with_name("worker")
+        _git(self.root, "worktree", "add", "-q", "--detach", str(worker), self.rev)
+        state = load_state(self.path)
+        journal = self.root / "events.jsonl"
+        before = self.path.read_bytes(), journal.read_bytes() if journal.exists() else None
+        for ref in (state["packetSet"], state["tasks"][0]["packet"]):
+            with self.subTest(path=ref["path"]):
+                path = self.root / ref["path"]
+                saved = path.read_bytes()
+                path.unlink()
+                try:
+                    with self.assertRaises(LifecycleError) as failure:
+                        self._start(worker)
+                    self.assertEqual(failure.exception.code, "archived-artifact-missing")
+                    self.assertEqual(
+                        (self.path.read_bytes(), journal.read_bytes() if journal.exists() else None), before
+                    )
+                finally:
+                    path.write_bytes(saved)
+        self._start(worker)
+        self.assertEqual(load_state(self.path)["tasks"][0]["attempt"], 1)
+
     def test_linked_preflight_rejects_missing_active_packet_like_snapshot(self):
         worker = self.root.with_name("worker")
         _git(self.root, "worktree", "add", "-q", "--detach", str(worker), self.rev)
