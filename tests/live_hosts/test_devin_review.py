@@ -686,7 +686,7 @@ class CaptureTests(unittest.TestCase):
             with self.subTest(fault=fault):
                 self.check_template(fault)
 
-    def cli_assignment(self, root):
+    def cli_assignment(self, root, phase="plan-review"):
         from tests.cli.helpers import _run_cli
 
         intake = root / "intake.json"
@@ -715,15 +715,15 @@ class CaptureTests(unittest.TestCase):
                 "--profile",
                 str(profile),
                 "--mode",
-                "leader-draft-multi-review",
+                "leader-draft-multi-review" if phase == "plan-review" else "implementation-audit-panel",
                 "--phase",
-                "plan-review",
+                phase,
                 "--assignment-id",
                 "RM-1",
                 "--reviewer-id",
                 "rev",
                 "--reviewer-role",
-                "plan-reviewer",
+                "plan-reviewer" if phase == "plan-review" else "implementation-auditor",
                 "--reviewer-host-identity-hash",
                 ids["hostIdentityHash"],
                 "--reviewer-model-identity-hash",
@@ -737,14 +737,20 @@ class CaptureTests(unittest.TestCase):
         self.key = runner.Key(doc["assignment"]["assignmentDigest"], doc["packetDigest"], self.route.digest())
         return dict(packet=packet.read_bytes(), profile=profile.read_bytes())
 
-    def check_template(self, fault):
+    @unittest.skipUnless(os.name == "posix", "Executable fixture uses a POSIX interpreter line")
+    def test_implementation_engines(self):
+        for engine in ("ars", "builtin"):
+            with self.subTest(engine=engine):
+                self.check_template(None, engine)
+
+    def check_template(self, fault, engine=None):
         import shlex
 
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
         private = Path(self.enterContext(tempfile.TemporaryDirectory()))
         files = (
-            self.cli_assignment(root)
+            self.cli_assignment(root, "implementation-audit" if engine else "plan-review")
             if fault is None
             else dict(packet=self.wire, profile=canonical_bytes(self.profile))
         )
@@ -766,7 +772,6 @@ class CaptureTests(unittest.TestCase):
         )
         binary.chmod(0o700)
         command = ReviewCommand(binary, "3000.18.13", self.model.uid)
-        args = self.approved(root, self.job_request(), command)
         calls = []
 
         def isolated(argv, **kwargs):
@@ -780,6 +785,24 @@ class CaptureTests(unittest.TestCase):
 
         from tools.live_hosts.review_mesh_host import HostRunner, Launch
 
+        engines = None
+        evidence = {}
+        unused = Mock(side_effect=AssertionError("unexpected engine"))
+        if engine:
+            from tools.live_hosts.review_policy import ReviewEngines
+
+            config = root / ".alk/config.toml"
+            config.parent.mkdir()
+            settings = '[review]\nengine="auto"'
+            config.write_text(settings)
+            engines = ReviewEngines(
+                author=runner.Route("other", "author", "high", True),
+                builtin=isolated if engine == "builtin" else unused,
+                ars=isolated if engine == "ars" else None,
+            )
+            _, pin = engines.select(root, self.route, self.profile["crossCheckProfile"]["independencePolicy"])
+            evidence["reviewPolicy"] = pin
+        args = self.approved(root, self.job_request(), command, **evidence)
         host = HostRunner(
             root=private,
             access=lambda: True,
@@ -796,13 +819,21 @@ class CaptureTests(unittest.TestCase):
             source_pins=self.sources,
             admit=lambda: not calls,
             qualification=args["qualification"],
-            isolated_runner=isolated,
+            isolated_runner=unused if engine else isolated,
+            engines=engines,
             session_hash="0" * 64 if fault == "session" else self.pin.session,
         )
 
         def execute():
             return host.run(**files, launch=launch)
 
+        if engine:
+            config.write_text('[review]\nengine="builtin"')
+            with self.assertRaises(LifecycleError):
+                execute()
+            config.write_text(settings)
+            with self.assertRaises(LifecycleError):
+                host.run(**files, launch=replace(launch, engines=None))
         if fault is None:
             with self.assertRaises(LifecycleError):
                 host.run(**files)
@@ -838,6 +869,9 @@ class CaptureTests(unittest.TestCase):
                 replace(host, command=changed).run(**files)
         with self.assertRaises(LifecycleError):
             replace(host, access=lambda: False).run(**files)
+        if engine:
+            config.unlink()
+            unused.assert_not_called()
         result = host.run(**files)
         self.assertEqual(result, execute())
         from tests.cli.helpers import _run_cli

@@ -29,6 +29,34 @@ turns a task intake receipt, plan manifest or handoff into a local profile,
 assignment packets and `agent-review-mesh-prepare-receipt.v1`. It still does
 not start reviewers.
 
+## Choosing the implementation reviewer
+
+The optional Python HostRunner reads `.alk/config.toml` for the
+`implementation-auditor` role in the `implementation-audit-panel` template's
+`implementation-audit` phase. Provide this file for new launches.
+
+```toml
+[review]
+engine = "auto"
+cross_review = "different_model"
+```
+
+These defaults select a qualified `ars-review-implementation` runner when
+available and otherwise select `alk-verify`. Use `"ars"` to require ARS or
+`"builtin"` to require the built-in procedure. A failed invocation never
+triggers another engine. A different model is required even on another
+host. Set `cross_review = "different_host"` to require both. Stricter
+Mesh profile requirements always apply.
+
+The host provides canonical author and reviewer routes and isolated runners
+with the procedures installed. Before approving the journal operation,
+call `ReviewEngines.select` with the repository root, reviewer route and
+profile's `crossCheckProfile.independencePolicy`. Include the returned pin
+as `reviewPolicy` in the qualification and pass the same engines to `Launch`.
+Reimporting a saved response needs no launch or current project config.
+CLI assignment alone starts no provider. Release and security reviews
+retain their separate procedures and quorum requirements.
+
 ## Stable schemas
 
 - `agent-review-mesh-profile.v1`
