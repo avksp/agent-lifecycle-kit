@@ -6,7 +6,6 @@ Neither a CLI artifact nor a saved capture authorizes a new process.
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -14,12 +13,12 @@ from tools.live_hosts.opencode_review import SessionReader
 from tools.live_hosts.review_mesh_capture import Model, capture_job, restore_capture
 from tools.live_hosts.review_mesh_hosts import ReviewCommand
 from tools.live_hosts.review_mesh_owner import Capture, FileOwner
-from tools.live_hosts.review_mesh_runner import Key, Route, review_job_request, run_bound_assignment
-from tools.live_hosts.review_policy import ReviewEngines
+from tools.live_hosts.review_mesh_runner import Key, Observation, Route, review_job_request, run_bound_assignment
+from tools.live_hosts.review_policy import ProcedureFiles, ReviewEngines, ReviewProcedure
 
 from agent_lifecycle.adapter_sessions.external_jobs import ProcessRunner
 from agent_lifecycle.adapter_sessions.process_admission import JournalPreparationAdmission
-from agent_lifecycle.contracts import LifecycleError, canonical_digest
+from agent_lifecycle.contracts import LifecycleError, canonical_digest, sha256_hex
 from agent_lifecycle.contracts.canonical import load_json_object
 
 
@@ -37,12 +36,14 @@ class Launch:
     session_hash: str | None = None
     read_session: SessionReader | None = None
 
-    def qualified_runner(self, route: Route, profile: bytes, digest: str) -> tuple[ProcessRunner, dict[str, Any]]:
+    def qualified_runner(self, route: Route, profile: bytes, digest: str) -> tuple[ReviewProcedure, dict[str, Any]]:
         if self.engines is None:
             raise LifecycleError("review-policy-invalid", "Expected qualified implementation engines")
         policy = load_json_object(profile, label="approved profile")["crossCheckProfile"]["independencePolicy"]
         process, pin = self.engines.select(self.repository_root, route, policy)
         current = self.qualification()
+        if route.host == "devin" and current.get("devinSoleRuleDigest") != sha256_hex(process.files.devin_rule()):
+            raise LifecycleError("review-policy-invalid", "Expected sole active Devin rule")
         if current.get("reviewPolicy") != pin or canonical_digest(current) != digest:
             raise LifecycleError("review-policy-invalid", "Expected approved review selection")
         return process, current
@@ -58,6 +59,7 @@ class HostRunner:
     request: bytes
     job_root: Path
     preparation: JournalPreparationAdmission
+    devin_approval: tuple[ProcedureFiles, bytes] | None = None
 
     def run(self, *, packet: bytes, profile: bytes, launch: Launch | None = None) -> dict[str, Any]:
         """Accept CLI file bytes. Only the validated canonical packet reaches stdin."""
@@ -75,6 +77,19 @@ class HostRunner:
                 and assignment["reviewer"]["role"] == "implementation-auditor"
             )
             digest = self.preparation.operation.route_qualification.digest
+
+            procedure = None
+            if implementation and route.host == "devin":
+                if self.devin_approval is None:
+                    raise LifecycleError("review-policy-invalid", "Missing original Devin approval")
+                procedure, original = self.devin_approval
+                approved = load_json_object(original, label="original qualification")
+                if (
+                    type(procedure) is not ProcedureFiles
+                    or canonical_digest(approved) != digest
+                    or approved.get("devinSoleRuleDigest") != sha256_hex(procedure.devin_rule())
+                ):
+                    raise LifecycleError("review-policy-invalid", "Changed original Devin approval")
 
             def admit() -> bool:
                 if launch is None or launch.admit() is not True:
@@ -119,16 +134,21 @@ class HostRunner:
                     read_session=launch.read_session,
                 )
 
-            restore = partial(
-                restore_capture,
-                key=key,
-                model=self.model,
-                packet=wire,
-                job_root=self.job_root,
-                request=self.request,
-                preparation=self.preparation,
-                command=self.command,
-            )
+            def restore(raw: Capture) -> Observation:
+                observation = restore_capture(
+                    raw,
+                    key=key,
+                    model=self.model,
+                    packet=wire,
+                    job_root=self.job_root,
+                    request=self.request,
+                    preparation=self.preparation,
+                    command=self.command,
+                )
+                if procedure is not None:
+                    procedure.require_devin_delivery(raw.export)
+                return observation
+
             return FileOwner(
                 self.root,
                 key,

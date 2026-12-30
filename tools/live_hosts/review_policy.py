@@ -8,7 +8,7 @@ from typing import Any, NamedTuple
 from tools.live_hosts.review_mesh_runner import Route
 
 from agent_lifecycle.adapter_sessions.external_jobs import ProcessRunner
-from agent_lifecycle.contracts import LifecycleError, canonical_digest, sha256_hex
+from agent_lifecycle.contracts import LifecycleError, canonical_digest, load_json_object, sha256_hex
 from agent_lifecycle.contracts.paths import read_stable_repository_file
 
 
@@ -45,6 +45,31 @@ class ProcedureFiles(NamedTuple):
     name: str
     skill: bytes
     boundary: bytes | None
+
+    def instructions(self) -> bytes:
+        return self.skill if self.boundary is None else self.skill + b"\n\n" + self.boundary
+
+    def devin_rule(self) -> bytes:
+        return b"---\ntrigger: always_on\n---\n" + self.instructions()
+
+    def require_devin_delivery(self, export: bytes) -> None:
+        """Check only system instructions. The capture reader verifies the user packet and terminal step."""
+        steps = load_json_object(export, label="private Devin export").get("steps")
+        if not isinstance(steps, list) or not all(type(step) is dict for step in steps):
+            raise LifecycleError("review-procedure-invalid", "Invalid Devin steps")
+        body = self.instructions().decode("utf-8")
+        seen_user = False
+        count = 0
+        for step in steps:
+            if step.get("source") == "user":
+                seen_user = True
+            if step.get("source") == "system":
+                message = step.get("message")
+                if type(message) is not str or (seen_user and body in message):
+                    raise LifecycleError("review-procedure-invalid", "Unexpected Devin system instructions")
+                count += message.count(body)
+        if not seen_user or count != 1:
+            raise LifecycleError("review-procedure-invalid", "Expected one installed procedure before the packet")
 
 
 def _read(root: Path, name: str) -> ProcedureFiles:
@@ -104,7 +129,9 @@ class ReviewEngines:
     builtin: ReviewProcedure
     ars: ReviewProcedure | None = None
 
-    def select(self, root: Path, reviewer: Route, independence: dict[str, Any]) -> tuple[ProcessRunner, dict[str, str]]:
+    def select(
+        self, root: Path, reviewer: Route, independence: dict[str, Any]
+    ) -> tuple[ReviewProcedure, dict[str, str]]:
         pin = choose_review(root, self.author, reviewer, ars_available=self.ars is not None)
         if (
             independence["required"]

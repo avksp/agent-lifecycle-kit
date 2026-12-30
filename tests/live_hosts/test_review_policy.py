@@ -6,7 +6,7 @@ from unittest.mock import Mock
 from tools.live_hosts.review_mesh_runner import Route
 from tools.live_hosts.review_policy import ReviewEngines, ReviewProcedure, choose_review
 
-from agent_lifecycle.contracts import LifecycleError
+from agent_lifecycle.contracts import LifecycleError, canonical_bytes
 
 
 class ReviewPolicyTests(unittest.TestCase):
@@ -126,3 +126,24 @@ class ReviewPolicyTests(unittest.TestCase):
                 self.assertEqual(agent["mode"], "primary")
                 expected = files.skill + (b"\n\nBoundary" if name == "ars-review-implementation" else b"")
                 self.assertEqual(agent["prompt"].encode(), expected)
+
+    def test_devin_system_delivery(self):
+        for name in ("alk-verify", "ars-review-implementation"):
+            files = self.procedure(name).files
+            body = files.instructions().decode()
+            self.assertEqual(files.devin_rule(), b"---\ntrigger: always_on\n---\n" + body.encode())
+            system = dict(source="system", message="Rule\n" + body)
+            user = dict(source="user", message=body)
+            agent = dict(source="agent", message=body)
+            files.require_devin_delivery(canonical_bytes(dict(steps=[system, user, agent])))
+            for invalid in (
+                [user, agent],
+                [user, system],
+                [system, user, system],
+                [system, system, user],
+                [dict(system, message=body[:-1]), user],
+                [system],
+                [None],
+            ):
+                with self.subTest(name=name, steps=invalid), self.assertRaises(LifecycleError):
+                    files.require_devin_delivery(canonical_bytes(dict(steps=invalid)))

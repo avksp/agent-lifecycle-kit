@@ -15,9 +15,7 @@ from agent_lifecycle.host_protocol.usage_normalizers import parse_bounded_jsonl_
 
 def procedure_profile(procedure: ProcedureFiles) -> dict[str, Any]:
     """Private overlay for a fresh isolated host. Only accept the qualified procedure."""
-    prompt = procedure.skill.decode("utf-8")
-    if procedure.boundary is not None:
-        prompt += "\n\n" + procedure.boundary.decode("utf-8")
+    prompt = procedure.instructions().decode("utf-8")
     return {
         "agent": {"alk-reviewer": {"mode": "primary", "permission": {"*": "deny"}, "prompt": prompt}},
         "permission": {"*": "deny"},

@@ -747,11 +747,17 @@ class CaptureTests(unittest.TestCase):
     def test_changed_procedure_before_final_preflight(self):
         self.check_template(None, "drift")
 
+    @unittest.skipUnless(os.name == "posix", "Executable fixture uses a POSIX interpreter line")
+    def test_failed_delivery_preserved_on_replay(self):
+        self.check_template(None, "absent")
+
     def check_template(self, fault, engine=None):
         import shlex
 
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        scratch = home / "empty"
+        scratch.mkdir(mode=0o700)
         private = Path(self.enterContext(tempfile.TemporaryDirectory()))
         files = (
             self.cli_assignment(root, "implementation-audit" if engine else "plan-review")
@@ -761,11 +767,23 @@ class CaptureTests(unittest.TestCase):
         binary = root / "devin"
         # The synthetic export must contain the actual stdin bytes, not a copy from the host.
         doc = deepcopy(self.document)
+        user = 1 if engine else 0
+        load_rule = ""
+        if engine:
+            doc["steps"][0]["source"] = "system"
+            doc["steps"][1]["source"] = "user"
+            load_rule = (
+                "rule=pathlib.Path('../.windsurf/rules/approved.md').read_bytes(); "
+                "doc['steps'][0]['message']=rule.split(b'---\\n',2)[2].decode(); "
+            )
+        if engine == "absent":
+            load_rule = "doc['steps'][0]['message']='unrelated'; "
         doc["steps"][0]["message"] = None
+        doc["steps"][user]["message"] = None
         script = (
             "import sys,json,pathlib; "
-            f"doc={doc!r}; "
-            "doc['steps'][0]['message']=sys.stdin.buffer.read().decode(); "
+            f"doc={doc!r}; {load_rule}"
+            f"doc['steps'][{user}]['message']=sys.stdin.buffer.read().decode(); "
             "assert sys.argv[sys.argv.index('--model')+1]==doc['steps'][-1]['model_name']; "
             "out=pathlib.Path(sys.argv[sys.argv.index('--export')+1]); "
             "out.open('xb').write(json.dumps(doc,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()); "
@@ -822,8 +840,12 @@ class CaptureTests(unittest.TestCase):
                 builtin=bind("alk-verify", unused if engine == "ars" else installed),
                 ars=bind("ars-review-implementation", installed) if engine == "ars" else None,
             )
-            _, pin = engines.select(root, self.route, self.profile["crossCheckProfile"]["independencePolicy"])
+            selected, pin = engines.select(root, self.route, self.profile["crossCheckProfile"]["independencePolicy"])
             evidence["reviewPolicy"] = pin
+            rule = home / ".windsurf/rules/approved.md"
+            rule.parent.mkdir(parents=True)
+            rule.write_bytes(selected.files.devin_rule())
+            evidence["devinSoleRuleDigest"] = sha256_hex(rule.read_bytes())
         args = self.approved(root, self.job_request(), command, **evidence)
         host = HostRunner(
             root=private,
@@ -834,6 +856,7 @@ class CaptureTests(unittest.TestCase):
             request=args["request"],
             job_root=args["job_root"],
             preparation=args["preparation"],
+            devin_approval=(selected.files, canonical_bytes(args["qualification"]())) if engine else None,
         )
         launch = Launch(
             repository_root=root,
@@ -850,6 +873,13 @@ class CaptureTests(unittest.TestCase):
             return host.run(**files, launch=launch)
 
         if engine:
+            with self.assertRaisesRegex(LifecycleError, "sole active"):
+                host.run(
+                    **files,
+                    launch=replace(
+                        launch, qualification=lambda: dict(args["qualification"](), devinSoleRuleDigest=None)
+                    ),
+                )
             config.write_text('[review]\nengine="builtin"')
             with self.assertRaises(LifecycleError):
                 execute()
@@ -865,6 +895,26 @@ class CaptureTests(unittest.TestCase):
                 host.run(**files, launch=replace(launch, admit=lambda: False))
             self.assertFalse(list(private.iterdir()))
             self.assertFalse(calls)
+
+        if engine == "absent":
+            scope = private / self.key.assignment
+            with self.assertRaisesRegex(LifecycleError, "one installed procedure"):
+                execute()
+            export = scratch / "review.atif.json"
+            self.assertEqual((scope / "capture/export").read_bytes(), export.read_bytes())
+            self.assertTrue((scope / "capture/pins").is_file())
+            snapshot = args["preparation"].journal.snapshot("run")
+            export.unlink()
+            scratch.rmdir()
+            binary.unlink()
+            config.unlink()
+            rule.unlink()
+            with self.assertRaisesRegex(LifecycleError, "one installed procedure"):
+                host.run(**files)
+            self.assertFalse((scope / "import").exists())
+            self.assertEqual(calls, [command.arguments(self.route)])
+            self.assertEqual(snapshot, args["preparation"].journal.snapshot("run"))
+            return
 
         if engine == "drift":
             from agent_lifecycle.adapter_sessions import external_jobs
@@ -899,7 +949,7 @@ class CaptureTests(unittest.TestCase):
         export = scratch / "review.atif.json"
         stored = private / self.key.assignment / "capture"
         self.assertEqual((stored / "export").read_bytes(), export.read_bytes())
-        self.assertEqual(json.loads(export.read_bytes())["steps"][0]["message"].encode(), self.wire)
+        self.assertEqual(json.loads(export.read_bytes())["steps"][user]["message"].encode(), self.wire)
         export.unlink()
         scratch.rmdir()
         binary.unlink()
@@ -910,8 +960,14 @@ class CaptureTests(unittest.TestCase):
             replace(host, access=lambda: False).run(**files)
         if engine:
             config.unlink()
+            rule.unlink()
             (plugin / "skills/alk-verify/SKILL.md").unlink()
             unused.assert_not_called()
+            with self.assertRaisesRegex(LifecycleError, "Missing original"):
+                replace(host, devin_approval=None).run(**files)
+            altered = selected.files._replace(skill=b"changed")
+            with self.assertRaisesRegex(LifecycleError, "Changed original"):
+                replace(host, devin_approval=(altered, host.devin_approval[1])).run(**files)
         result = host.run(**files)
         self.assertEqual(result, execute())
         from tests.cli.helpers import _run_cli

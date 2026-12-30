@@ -56,6 +56,19 @@ Keep the approved packet on stdin unchanged. The qualification pins the
 content of both files. A changed or incomplete bound procedure stops the
 launch. Only omit the ARS binding when no qualified ARS runner is available.
 
+For Devin 3000.18.13, use a fresh private Git root with an empty scratch
+subdirectory. Write `procedure.devin_rule()` under the private root's
+`.windsurf/rules/` as a Markdown file. From scratch, the host must confirm
+via `devin rules list` and `devin rules show` that this is the sole active
+rule, always on, with the exact approved body. Reject extra rules or uncertain
+discovery. Only then attest the SHA-256 of the rule file as
+`devinSoleRuleDigest` in the original and refreshed qualification.
+Retain `HostRunner.devin_approval=(procedure, original_qualification_bytes)`
+privately with the journal. The host still needs an independent session pin.
+On first import and replay ALK checks for the procedure once in ATIF system
+text before the user packet. A mismatch retains the capture and blocks import.
+This check cannot establish model compliance or isolation on its own.
+
 For OpenCode 2.7.0, merge the result of
 `tools.live_hosts.opencode_review.procedure_profile(procedure)` into the
 trusted host's private configuration before encoding `OPENCODE_CONFIG_CONTENT`.
