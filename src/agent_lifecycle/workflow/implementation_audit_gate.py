@@ -307,7 +307,7 @@ def _verify_accepted_history(state_path: Path, state: dict, task: dict, manifest
     from agent_lifecycle.workflow.runtime_ownership import verified_attempt_paths
 
     if task.get("status") == "ACCEPTED" and task.get("attemptHistory"):
-        verified_attempt_paths(package_root(state_path, state), state_path, state, task, manifest)
+        verified_attempt_paths(package_root(state_path, state), state, task, manifest)
 
 
 def _historical_product(

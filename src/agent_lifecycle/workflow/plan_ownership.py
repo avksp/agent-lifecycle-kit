@@ -250,7 +250,7 @@ def classify_controller_files(
                 check_grant=bool(signed) and _unowned_grant(root, state, task),
             )
         )
-        runtime.update(_retained_paths(root, state_path, state, task, candidates, manifest))
+        runtime.update(_retained_paths(root, state, task, candidates, manifest))
     remaining = candidates - frozen - runtime
     storage = state.get("storage")
     if isinstance(storage, dict) and any(path.startswith(f"{storage.get('root')}/objects/") for path in remaining):
@@ -328,7 +328,11 @@ def _prior_inventory(root: Path, snapshot: dict, prior: dict, candidates: set[st
     review = _observed_identity(prior.get("unappliedRework"), candidates)
     directory = snapshot["manifestPath"].rpartition("/")[0] + "/"
     if len(paths) != 3 or not (
-        report or review or paths & candidates or any(p.startswith(directory) for p in candidates)
+        report
+        or review
+        or prior.get("attemptHistory")
+        or paths & candidates
+        or any(p.startswith(directory) for p in candidates)
     ):
         return set()
     manifest, frozen = _verified_inventory(root, snapshot, index)
@@ -343,12 +347,25 @@ def _prior_inventory(root: Path, snapshot: dict, prior: dict, candidates: set[st
     if not paths <= runtime or runtime & frozen:
         raise LifecycleError("runtime-binding-mismatch", "Ambiguous archived controller inventory")
     verified = runtime | frozen
+    _include_prior_reports(root, snapshot, prior, manifest, audit, verified)
+    return candidates & verified
+
+
+def _include_prior_reports(
+    root: Path, snapshot: dict, prior: dict, manifest: dict, audit: dict | None, verified: set[str]
+) -> None:
+    if prior.get("attemptHistory"):
+        # Historical snapshots omit budgets. Use the verified plan that governed these attempts.
+        archived = dict(snapshot, budgets=manifest.get("orchestration"))
+        earlier = verified_attempt_paths(root, archived, prior, manifest)
+        if earlier & verified:
+            raise LifecycleError("runtime-binding-mismatch", "Overlapping archived attempts")
+        verified.update(earlier)
     if audit:
         retained = verified_prior_audit(root, snapshot, prior, audit, manifest)
         if retained & verified:
             raise LifecycleError("runtime-binding-mismatch", "Overlapping archived report")
         verified.update(retained)
-    return candidates & verified
 
 
 def _path_ownership(raw_path: str, scopes: dict[str, list[str]], repository_root: Path | None) -> dict[str, Any]:
@@ -598,7 +615,6 @@ def _uses_git_inventory(root: Path, task: dict[str, Any]) -> bool:
 
 def _retained_paths(
     root: Path,
-    state_path: Path,
     state: dict[str, Any],
     task: dict[str, Any],
     candidates: set[str],
@@ -616,7 +632,7 @@ def _retained_paths(
     verified: set[str] = set()
     for owner in owners:
         if owner.get("attemptHistory"):
-            verified.update(candidates & verified_attempt_paths(root, state_path, state, owner, manifest))
+            verified.update(candidates & verified_attempt_paths(root, state, owner, manifest))
     return verified
 
 

@@ -24,10 +24,16 @@ class AttemptOwnershipTests(unittest.TestCase):
     def test_reference_storage_retains_the_prior_change_set(self):
         self._exercise(shared=False, version=5)
 
-    def _exercise(self, *, shared, version=4):
+    def test_adoption_retains_earlier_attempt(self):
+        self._exercise(shared=False, replace=True)
+
+    def test_adoption_retains_history_without_second_audit(self):
+        self._exercise(shared=False, replace=True, review_only=True)
+
+    def _exercise(self, *, shared, version=4, replace=False, review_only=False):
         with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
             root = Path.cwd()
-            state, _, command, opts, review, audit, rev = _audit_inputs(
+            state, manifest, command, opts, review, audit, rev = _audit_inputs(
                 self,
                 root,
                 False,
@@ -78,8 +84,7 @@ class AttemptOwnershipTests(unittest.TestCase):
                         *args,
                         "--review",
                         name,
-                        "--implementation-audit",
-                        audit_path,
+                        *(("--implementation-audit", audit_path) if audit_path else ()),
                         "--expected-revision",
                         str(load_state(state)["stateRevision"]),
                         "--operation-id",
@@ -111,17 +116,33 @@ class AttemptOwnershipTests(unittest.TestCase):
             if shared:
                 for receipt in Path("work/shared").glob("*.json"):
                     receipt.unlink()
-            _write_receipts(
-                root, current, current["tasks"][0], snapshot, evidence_dir="work/shared" if shared else "work/attempt-2"
-            )
+            if not review_only:
+                _write_receipts(
+                    root,
+                    current,
+                    current["tasks"][0],
+                    snapshot,
+                    evidence_dir="work/shared" if shared else "work/attempt-2",
+                )
             second = _review(attempt=2, result_hash=canonical_digest(result), plan_digest=current["planDigest"])
             second.update(
                 taskPacketHash=result["taskPacketHash"], reviewId="review-2", acceptanceChecks=first["acceptanceChecks"]
             )
             name = review.replace("attempt-1", "attempt-2")
+            if replace:
+                second.update(verdict="REWORK", findings=[dict(first["findings"][0], id="F2")])
             write_json_create(root / name, second)
             command = [arg.replace("attempt-1", "attempt-2") for arg in command]
             command[-1] = "work/audit2.json"
+            if replace:
+                if not review_only:
+                    rc, report = _run_cli(command)
+                    self.assertEqual(rc, 0, report)
+                    self.assertEqual(report["verdict"], "REWORK")
+                rc, reply = apply(name, None if review_only else command[-1], "--record-rework-only")
+                self.assertEqual(rc, 0, reply)
+                self._check_replacement(root, state, manifest, rev, history)
+                return
             if not shared:
                 incomplete = command.copy()
                 incomplete[-1] = "work/incomplete.json"
@@ -156,6 +177,52 @@ class AttemptOwnershipTests(unittest.TestCase):
             self.assertEqual(load_state(state)["tasks"][0]["status"], "ACCEPTED")
             self.assertEqual(history, {p: p.read_bytes() for p in history})
             self._check_final_archive(state, command[-1], history)
+
+    def _check_replacement(self, root, state, manifest, rev, history):
+        from agent_lifecycle.contracts import LifecycleError
+        from agent_lifecycle.workflow import adopt_plan, authorize_execution, plan_ownership, start_execution
+        from tests.workflow.test_authorization import _receipt
+        from tests.workflow.test_record_rework import _replacement
+
+        adopt_plan(
+            state,
+            manifest_path=_replacement(root, manifest),
+            operation_id="adopt-next",
+            expected_revision=load_state(state)["stateRevision"],
+            source_revision=rev,
+            reset_tasks=True,
+            start_mode="approval-required",
+            authorized_by=None,
+        )
+        current = load_state(state)
+        paths = {p.as_posix() for p in history}
+        task = current["tasks"][0]
+        self.assertEqual(plan_ownership.verified_prior_paths(root, current, task, paths | {"other.json"}), paths)
+        before = state.read_bytes(), Path("events.jsonl").read_bytes()
+        for path, raw in history.items():
+            with self.subTest(path=path):
+                try:
+                    path.write_bytes(raw + b" ")
+                    with self.assertRaises(LifecycleError):
+                        plan_ownership.verified_prior_paths(root, current, task, {path.as_posix()})
+                finally:
+                    path.write_bytes(raw)
+        self.assertEqual(before, (state.read_bytes(), Path("events.jsonl").read_bytes()))
+
+        def options(op):
+            return dict(
+                operation_id=op,
+                expected_revision=load_state(state)["stateRevision"],
+                source_revision=rev,
+                reason="test",
+            )
+
+        write_json_create(root / "grant.json", _receipt(current))
+        authorize_execution(state, receipt_path="grant.json", **options("grant-next"))
+        start_execution(state, **options("run-next"))
+        start_task(state, task_id="WS-01", **options("start-next"))
+        self.assertEqual(load_state(state)["tasks"][0]["status"], "RUNNING")
+        self.assertEqual(history, {p: p.read_bytes() for p in history})
 
     def _check_final_archive(self, state, report, history):
         from agent_lifecycle.audit.implementation import build_final_implementation_audit

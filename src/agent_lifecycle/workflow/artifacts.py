@@ -216,6 +216,12 @@ def read_archived_receipt(root: Path, item: dict[str, Any]) -> bytes:
 def read_attempt_history(
     state_path: Path, state: dict[str, Any], task: dict[str, Any]
 ) -> list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any] | None]]:
+    return read_attempt_history_at_root(package_root(state_path, state), state, task)
+
+
+def read_attempt_history_at_root(
+    root: Path, state: dict[str, Any], task: dict[str, Any]
+) -> list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any] | None]]:
     verified = []
     history = task.get("attemptHistory", [])
     if not isinstance(history, list):
@@ -223,7 +229,6 @@ def read_attempt_history(
     max_attempts = _max_task_attempts(state)
     if len(history) > max_attempts - 1:
         raise LifecycleError("task-attempt-history-invalid", "task attemptHistory exceeds the attempt budget")
-    root = package_root(state_path, state)
     current_attempt = _task_attempt(task)
     history_start = task.get("attemptHistoryStart", 1)
     if (

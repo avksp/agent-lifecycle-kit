@@ -16,7 +16,7 @@ from agent_lifecycle.workflow.artifacts import (
     artifact_path,
     evidence_artifact_path,
     read_archived_receipt,
-    read_attempt_history,
+    read_attempt_history_at_root,
     recorded_rework_identity,
     require_artifact_identity,
 )
@@ -406,14 +406,13 @@ def verified_prior_audit(root: Path, snapshot: dict, prior: dict, identity: dict
 
 def verified_attempt_paths(
     root: Path,
-    state_path: Path,
     state: dict[str, Any],
     task: dict[str, Any],
     manifest: dict[str, Any],
 ) -> set[str]:
     """Classify retained attempts of this task only, without replaying their decisions."""
     verified: set[str] = set()
-    for entry, result, review, report in read_attempt_history(state_path, state, task):
+    for entry, result, review, report in read_attempt_history_at_root(root, state, task):
         attempt = entry["attempt"]
         if attempt >= task["attempt"]:
             continue
