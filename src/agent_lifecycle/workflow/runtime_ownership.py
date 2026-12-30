@@ -237,20 +237,37 @@ def verified_plan_runtime_paths(
     )
     for owner in siblings:
         if owner.get("status") == "ACCEPTED" and owner.get("planCompatibilityReceipt") is None:
-            verified.update(_accepted_pair(root, state, owner, candidates))
+            verified.update(_accepted_pair(root, state, owner, candidates, manifest))
     return verified
 
 
-def _accepted_pair(root: Path, state: dict[str, Any], owner: dict[str, Any], candidates: set[str]) -> set[str]:
+def observed_audit(report: object, manifest: dict, owner: dict, candidates: set[str]) -> dict | None:
+    # Git can expose the receipts independently of the report that binds them.
+    if not isinstance(report, dict):
+        return None
+    if report.get("path") in candidates or any(
+        evidence_artifact_path(entry["artifactPath"], owner["attempt"]) in candidates
+        for entry in manifest.get("acceptance", {}).get("evidence", [])
+        if entry.get("id") in owner.get("evidenceIds", [])
+        and isinstance(entry.get("validation"), dict)
+        and isinstance(entry.get("artifactPath"), str)
+    ):
+        return report
+    return None
+
+
+def _accepted_pair(
+    root: Path, state: dict[str, Any], owner: dict[str, Any], candidates: set[str], manifest: dict
+) -> set[str]:
     attempt = owner.get("attempt")
     if type(attempt) is not int or attempt < 1:
         return set()
     paths = {role: artifact_path(owner, role, attempt) for role in ("result", "review")}
-    audit = owner.get("implementationAuditReport")
-    if isinstance(audit, dict) and audit.get("path") in candidates:
+    audit = observed_audit(owner.get("implementationAuditReport"), manifest, owner, candidates)
+    if audit and audit.get("path") in candidates:
         paths["audit"] = audit["path"]
     observed = set(paths.values()) & candidates
-    if not observed:
+    if not observed and not audit:
         return set()
     common = {
         "runId": state["runId"],
@@ -273,11 +290,12 @@ def _accepted_pair(root: Path, state: dict[str, Any], owner: dict[str, Any], can
             _require_review_metadata(ref, value)
         if type(value.get("attempt")) is not int or any(value.get(key) != v for key, v in expected.items()):
             raise LifecycleError("runtime-binding-mismatch", "Accepted artifacts differ from the frozen task")
-    if "audit" in paths and isinstance(audit, dict):
+    if audit:
         report = require_artifact_identity(root, audit, label="accepted task audit")
         _require_stored_audit(state, owner, report, audit)
         _require_audit_metadata(audit, report)
         _require_audit_subject(report, owner, owner["review"])
+        observed.update(candidates & _verified_attempt_evidence(root, manifest, owner, attempt, report))
     return observed
 
 

@@ -227,8 +227,18 @@ def _prepare(
 
 
 def _audit_inputs(
-    case, root, tracked, *, typed=False, signed=False, visible_state=None, legacy=None,
-    evidence_dir="work", remediation=False, approval=False
+    case,
+    root,
+    tracked,
+    *,
+    typed=False,
+    signed=False,
+    visible_state=None,
+    legacy=None,
+    evidence_dir="work",
+    remediation=False,
+    approval=False,
+    dependent=False,
 ):
     state, mpath, paths, rev, task, s, common = _prepare(
         root,
@@ -238,6 +248,7 @@ def _audit_inputs(
         legacy=legacy,
         evidence_dir=evidence_dir,
         remediation=remediation,
+        dependent=dependent,
         approval=approval,
         signed=signed,
     )
@@ -304,9 +315,16 @@ def _audit_inputs(
     return state, mpath, command, opts, reviewp, ap, rev
 
 
-def _audit(case, root, tracked, *, typed=False, signed=False, visible_state=None, legacy=None):
+def _audit(case, root, tracked, *, typed=False, signed=False, visible_state=None, legacy=None, dependent=False):
     state, mpath, command, opts, reviewp, ap, rev = _audit_inputs(
-        case, root, tracked, typed=typed, signed=signed, visible_state=visible_state, legacy=legacy
+        case,
+        root,
+        tracked,
+        typed=typed,
+        signed=signed,
+        visible_state=visible_state,
+        legacy=legacy,
+        dependent=dependent,
     )
     rc, audit = _run_cli(command)
     case.assertEqual(rc, 0, audit)
@@ -319,6 +337,8 @@ def _audit(case, root, tracked, *, typed=False, signed=False, visible_state=None
         freeze = (mpath.parent / "operator-freeze-signature.json").relative_to(root).as_posix()
         case.assertEqual(signed_paths[freeze], "plan-authority")
     expected = _registered_paths(load_state(state)) | {reviewp}
+    if dependent:
+        expected.add(load_state(state)["tasks"][1]["packet"]["path"])
     if visible_state:
         expected.update({"run.state.json", "events.jsonl"})
         if visible_state == 5:
@@ -519,6 +539,36 @@ class PlanOwnershipTest(unittest.TestCase):
                 self.assertIn(path.as_posix(), {e["path"] for e in entries if e["category"] == "unowned"})
                 if typed:
                     self.assertIn("evidence-receipt-invalid", {b["code"] for b in audit["blockers"]})
+
+    def test_accepted_predecessor_receipts_rechecked_before_start(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            state, _, command = _audit(self, Path.cwd(), False, typed=True, visible_state=4, dependent=True)
+            rc, response = _run_cli(command)
+            self.assertEqual(rc, 0, response)
+            opts = ["workflow", "task-preflight", "--state", str(state), "--task", "WS-02"]
+            before = state.read_bytes(), Path("events.jsonl").read_bytes()
+            rc, response = _run_cli(opts)
+            self.assertEqual(rc, 0, response)
+            Path(".git/info/exclude").write_text("/work/audit.json\n/work/WS-01/attempt-1/\n")
+            rc, response = _run_cli(opts)
+            self.assertEqual(rc, 0, response)
+            receipt = Path("work/EV-01.json")
+            raw = receipt.read_bytes()
+            receipt.write_bytes(raw + b" ")
+            rc, response = _run_cli(opts)
+            self.assertNotEqual(rc, 0, response)
+            self.assertEqual((state.read_bytes(), Path("events.jsonl").read_bytes()), before)
+            receipt.write_bytes(raw)
+            current = load_state(state)
+            start_task(
+                state,
+                task_id="WS-02",
+                operation_id="start-next",
+                expected_revision=current["stateRevision"],
+                source_revision=current["sourceRevision"],
+                reason="fixture",
+            )
+            self.assertEqual(load_state(state)["tasks"][1]["status"], "RUNNING")
 
     def test_typed_receipts_rechecked_before_acceptance(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
