@@ -300,6 +300,13 @@ def next_available_attempt(
     for attempt in range(current + 1, max_attempts + 1):
         if not attempt_artifacts_exist(state_path, state, task, attempt):
             return attempt
+        # Only the first slot of a new plan may skip occupied paths.
+        if current:
+            raise LifecycleError(
+                "task-attempt-output-conflict",
+                "Next attempt would leave a gap in the archived history",
+                {"attempt": attempt, "maxTaskAttempts": max_attempts},
+            )
     raise LifecycleError(
         "task-attempt-output-conflict",
         f"task {task.get('id')} has no unoccupied attempt artifact path",
