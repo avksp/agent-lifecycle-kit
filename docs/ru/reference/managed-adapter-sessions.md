@@ -59,7 +59,10 @@ agent-lifecycle adapter run \
   --state <workflow-state.json> \
   --manifest <plan.manifest.json> \
   --lock <plan.lock.json> \
-  --task <task-id>
+  --task <task-id> \
+  --operation-id <operation-id> \
+  --expected-revision <n> \
+  --source-revision <git-sha>
 ```
 
 К обычному входу планирования можно добавить `--launch` только при состоянии

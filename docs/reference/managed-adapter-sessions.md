@@ -56,7 +56,10 @@ agent-lifecycle adapter run \
   --state <workflow-state.json> \
   --manifest <plan.manifest.json> \
   --lock <plan.lock.json> \
-  --task <task-id>
+  --task <task-id> \
+  --operation-id <operation-id> \
+  --expected-revision <n> \
+  --source-revision <git-sha>
 ```
 
 Raw planning input may add `--launch` only when the profile's exact-version
