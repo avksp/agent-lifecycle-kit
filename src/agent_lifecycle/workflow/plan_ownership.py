@@ -249,7 +249,8 @@ def classify_controller_files(
                 state_path,
                 state,
                 candidates - initial,
-                check_grant=bool(signed) and _unowned_grant(root, state, task),
+                # Ownership of the current grant says nothing about a prior grant.
+                check_grant=bool(signed) and (bool(state.get("priorSnapshots")) or _unowned_grant(root, state, task)),
             )
         )
         runtime.update(_retained_paths(root, state, task, candidates, manifest))
@@ -300,6 +301,14 @@ def verified_prior_paths(root: Path, state: dict[str, Any], task: dict[str, Any]
             continue
         if not prior.get("result") and snapshot.get("sourceRevision") != state.get("sourceRevision"):
             continue
+        policy = snapshot.get("operatorSignaturePolicy")
+        if (
+            state.get("schemaVersion") == WORKFLOW_STATE_V7
+            and isinstance(policy, dict)
+            and policy.get("mode") == "required"
+            and policy == state.get("operatorSignaturePolicy")
+        ):
+            snapshot = dict(snapshot, schemaVersion=WORKFLOW_STATE_V7)
         verified.update(_prior_inventory(root, snapshot, prior, candidates))
     return verified
 
@@ -317,7 +326,10 @@ def _prior_packet_paths(snapshot: dict) -> set[str]:
 def _prior_plan(root: Path, snapshot: dict, prior: dict, packets: set[str]) -> tuple[dict, set[str]]:
     from agent_lifecycle.compiler.task_packets import verified_packet_paths
 
-    manifest, frozen = _verified_inventory(root, snapshot, snapshot["packetSet"])
+    signed: set[str] = set()
+    manifest, frozen = _verified_inventory(root, snapshot, snapshot["packetSet"], signed=signed)
+    if frozen:
+        frozen.update(signed)
     if not frozen or manifest.get("planRevision") != snapshot["planRevision"] or packets & frozen:
         raise LifecycleError("runtime-binding-mismatch", "Archived inventory does not match the prior plan")
     # A single completed task already binds its packet and index through verified_runtime_paths.

@@ -91,6 +91,7 @@ def _prepare(
     worker=None,
     approval=False,
     signed=False,
+    advisory=False,
     dependent=False,
     evidence_dir="work",
     remediation=False,
@@ -154,6 +155,10 @@ def _prepare(
     if remediation:
         manifest.setdefault("orchestration", {}).update(remediationMode="bounded-auto", maxTaskAttempts=2)
     manifest["planFiles"].sort()
+    if advisory:
+        from tests.contracts.test_operator_signature import policy
+
+        manifest["operatorSignaturePolicy"] = policy("advisory")
     if signed:
         from agent_lifecycle.contracts.operator_signature_schemas import operator_authority_marker
         from tests.contracts.test_operator_signature import envelope, policy

@@ -11,7 +11,7 @@ from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical
 from agent_lifecycle.contracts.authority_io import authority_location, read_authority_bytes
 from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES, load_json_object
 from agent_lifecycle.contracts.paths import normalize_repo_path
-from agent_lifecycle.contracts.workflow_state_authority import validate_workflow_authority
+from agent_lifecycle.contracts.workflow_state_authority import historical_snapshots, validate_workflow_authority
 from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V4, WORKFLOW_STATE_V5, WORKFLOW_STATE_V7
 from agent_lifecycle.contracts.workflow_storage_schemas import uses_reference_storage
 from agent_lifecycle.workflow._review_journal import hold_review_journal
@@ -90,12 +90,55 @@ def signed_grant_paths(state: dict[str, Any]) -> set[str]:
     return {path, path + ".operator-signature.json"}
 
 
-def _verify_signed_grant(root: Path, state: dict, events: dict) -> None:
+def _verify_signed_grant(root: Path, state: dict, events: dict, candidates: set[str]) -> set[str]:
     from agent_lifecycle.workflow.authorization import verify_current_execution_grant
 
     if any(not key or event["stateRevision"] != n for n, (key, event) in enumerate(events.items(), 2)):
         raise LifecycleError("task-snapshot-journal-mismatch", "Expected continuous signed workflow history")
-    verify_current_execution_grant(root, state, events.values(), failure_code="runtime-binding-mismatch")
+    records: list[tuple[dict, dict]] = []
+    verify_current_execution_grant(
+        root, state, events.values(), failure_code="runtime-binding-mismatch", execution_records=records
+    )
+    if not candidates or len(records) < 2 or not state.get("priorSnapshots"):
+        return set()
+    return _prior_signed_grants(root, state, records[:-1], candidates)
+
+
+def _require_consumed_operation(state: dict, event: dict, receipt: dict) -> None:
+    ledger = {key: event[key] for key in ("stateRevision", "eventType", "recordedAt")}
+    if (
+        state["operationLedger"].get(event["operationId"]) != ledger
+        or receipt.get("stateRevision") != event["stateRevision"] - 1
+        or receipt.get("receiptDigest") != canonical_digest({k: v for k, v in receipt.items() if k != "receiptDigest"})
+    ):
+        raise LifecycleError("runtime-binding-mismatch", "Consumed authorization differs from its operation")
+
+
+def _prior_signed_grants(root: Path, state: dict, records: list[tuple[dict, dict]], candidates: set[str]) -> set[str]:
+    from agent_lifecycle.workflow.authorization import _require_predecessor_signature
+
+    keys = ("runId", "packageId", "planRevision", "planDigest", "sourceRevision")
+    plans = {
+        tuple(plan.get(k) for k in keys): {
+            k: plan.get(k) for k in (*keys, "operatorSignaturePolicy", "operatorSignatureAuthority")
+        }
+        for plan in historical_snapshots(state, root=root)
+        if plan.get("operatorSignaturePolicy") == state.get("operatorSignaturePolicy")
+        and plan["planRevision"] < state["planRevision"]
+    }
+    verified: set[str] = set()
+    for event, receipt in records:
+        payload = event["payload"]
+        path = payload["authorizationReceipt"]["path"]
+        observed = candidates & {path, path + ".operator-signature.json"}
+        prior = plans.get(tuple(receipt.get(k) for k in keys))
+        if not observed or prior is None:
+            continue
+        _require_consumed_operation(state, event, receipt)
+        subject = dict(prior, schemaVersion=WORKFLOW_STATE_V7, authorization=payload)
+        _require_predecessor_signature(root, subject, receipt, event, failure_code="runtime-binding-mismatch")
+        verified.update(observed)
+    return verified
 
 
 def _verified_v4_grants(root: Path, state: dict, events: dict, candidates: set[str]) -> set[str]:
@@ -121,15 +164,9 @@ def _verified_v4_grants(root: Path, state: dict, events: dict, candidates: set[s
         path = event["payload"]["authorizationReceipt"]["path"]
         if path not in candidates:
             continue
-        ledger = {key: event[key] for key in ("stateRevision", "eventType", "recordedAt")}
-        if (
-            state["operationLedger"].get(event["operationId"]) != ledger
-            or tuple(receipt.get(key) for key in keys) not in plans
-            or receipt.get("stateRevision") != event["stateRevision"] - 1
-            or receipt.get("receiptDigest")
-            != canonical_digest({k: v for k, v in receipt.items() if k != "receiptDigest"})
-        ):
+        if tuple(receipt.get(key) for key in keys) not in plans:
             raise LifecycleError("runtime-binding-mismatch", "Consumed authorization differs from its operation")
+        _require_consumed_operation(state, event, receipt)
         paths.add(path)
     return paths
 
@@ -168,7 +205,7 @@ def verified_authority_paths(
         if legacy:
             paths.update(_verified_v4_grants(root, state, events, candidates))
         if grant:
-            _verify_signed_grant(root, state, events)
+            paths.update(_verify_signed_grant(root, state, events, candidates))
             paths.update(grant & candidates)
         if verify_commit is not None:
             paths.update({verify_commit(events)} & candidates)

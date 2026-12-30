@@ -21,7 +21,7 @@ from tests.workflow import helpers, test_task_execution
 from tests.workflow.test_plan_ownership import _audit_inputs
 
 
-def _replacement(root, manifest):
+def _replacement(root, manifest, *, upgrade_revision=None):
     old = root / "plans/package"
     new = root / "plans/successor"
     shutil.copytree(old / ".agent-plan", new / ".agent-plan")
@@ -33,6 +33,22 @@ def _replacement(root, manifest):
     paths = data["workstreams"][0]["artifactPaths"]
     for key, value in paths.items():
         paths[key] = value.replace("work/", "work/revised/")
+    if upgrade_revision:
+        from agent_lifecycle.contracts.operator_signature_schemas import operator_authority_marker
+        from tests.contracts.test_operator_signature import policy
+
+        data["baseRevision"] = {"sha": upgrade_revision, "ref": "HEAD"}
+        data["operatorSignaturePolicy"] = policy()
+        data["operatorSignatureAuthority"] = operator_authority_marker(data["operatorSignaturePolicy"])
+        data["packageIntegrity"]["allowedUnlistedFiles"].append("operator-freeze-signature.json")
+    if data.get("operatorSignaturePolicy"):
+        data["leadOwned"] = [
+            {"path": path, "reason": "operator input"}
+            for path in ("grant2.json", "grant2.json.operator-signature.json")
+        ]
+        from tests.contracts.test_operator_signature import envelope
+
+        (target.parent / "operator-freeze-signature.json").write_bytes(canonical_bytes(envelope(data)) + b"\n")
     target.write_bytes(canonical_bytes(data) + b"\n")
     lock = build_plan_lock_v2(data, repository_root=root)
     (target.parent / "plan.lock.json").write_bytes(canonical_bytes(lock) + b"\n")
@@ -41,6 +57,78 @@ def _replacement(root, manifest):
 
 
 class RecordedReworkTests(unittest.TestCase):
+    def test_signed_replacement_keeps_previous_controller_files(self):
+        self._signed_replacement(upgrade=False)
+
+    def test_upgrade_retains_previous_advisory_plan(self):
+        self._signed_replacement(upgrade=True)
+
+    def _signed_replacement(self, *, upgrade):
+        from agent_lifecycle.contracts import write_json_create
+        from agent_lifecycle.workflow import authorize_execution, start_execution
+        from tests.contracts.test_operator_signature import envelope
+        from tests.workflow.test_authorization import _receipt
+        from tests.workflow.test_plan_ownership import _prepare
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            root = Path.cwd()
+
+            def replace(path):
+                previous = load_state(path)
+
+                def opts(op):
+                    return dict(
+                        operation_id=op,
+                        expected_revision=load_state(path)["stateRevision"],
+                        source_revision=previous["sourceRevision"],
+                    )
+
+                adopt_plan(
+                    path,
+                    manifest_path=_replacement(
+                        root,
+                        root / previous["manifestPath"],
+                        upgrade_revision=previous["sourceRevision"] if upgrade else None,
+                    ),
+                    reset_tasks=False,
+                    start_mode="approval-required",
+                    **opts("adopt-next"),
+                )
+                current = load_state(path)
+                grant = _receipt(current)
+                grant["authorizationId"] = "auth-2"
+                del grant["receiptDigest"]
+                grant["receiptDigest"] = canonical_digest(grant)
+                write_json_create(root / "grant2.json", grant)
+                write_json_create(
+                    root / "grant2.json.operator-signature.json",
+                    envelope(current, "authorize", operation_id="grant-next", subject=grant),
+                )
+                authorize_execution(path, receipt_path="grant2.json", reason="fixture", **opts("grant-next"))
+                start_execution(path, reason="fixture", **opts("run-next"))
+                command = ["workflow", "task-preflight", "--state", str(path), "--task", "WS-01"]
+                rc, result = _run_cli(command)
+                self.assertEqual(rc, 0, result)
+                if upgrade:
+                    return
+                before = path.read_bytes(), (root / "events.jsonl").read_bytes()
+                signature = (root / previous["manifestPath"]).with_name("operator-freeze-signature.json")
+                for artifact in (root / "grant.json", root / "grant.json.operator-signature.json", signature):
+                    with self.subTest(artifact=artifact):
+                        saved = artifact.read_bytes()
+                        try:
+                            artifact.write_bytes(saved + b" ")
+                            rc, result = _run_cli(command)
+                            self.assertEqual(rc, 2, result)
+                            self.assertEqual(before, (path.read_bytes(), (root / "events.jsonl").read_bytes()))
+                        finally:
+                            artifact.write_bytes(saved)
+
+            _, _, _, _, task, _, _ = _prepare(
+                root, False, signed=not upgrade, advisory=upgrade, typed=True, before_start=replace
+            )
+            self.assertEqual(task["status"], "RUNNING")
+
     def test_replacement_before_first_result(self):
         from agent_lifecycle.workflow import start_execution
         from tests.workflow.test_plan_ownership import _prepare
