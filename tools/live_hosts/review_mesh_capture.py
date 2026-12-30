@@ -207,7 +207,8 @@ def observe(
         return Observation(response, usage, model.route.digest())
     doc = load_json_object(export, label="private Devin export")
     session = safe_session_identifier(doc.get("session_id"))
-    _require(session is not None and sha256_hex(session.encode()) == receipt.session)
+    if session is None or sha256_hex(session.encode()) != receipt.session:
+        raise LifecycleError("review-host-capture-invalid", "Missing or inconsistent Devin session")
     last = _terminal(doc, packet, model)
     final = doc.get("final_metrics")
     if isinstance(final, dict) and final.get("total_steps") is not None:
@@ -285,6 +286,36 @@ def _empty_scratch(scratch: Path) -> Iterator[None]:
         yield
 
 
+def devin_session(read: opencode_review.SessionReader, binary: Path, scratch: Path, *, before: bool) -> str:
+    raw = read([str(binary), "list", "--format", "json", "--process-model", "in-process"], scratch)
+    _require(type(raw) is bytes and 0 < len(raw) <= 65536)
+    doc = load_json_object(b'{"sessions":' + raw + b"}")
+    rows = doc.get("sessions", [])
+    _require(set(doc) == {"sessions"} and isinstance(rows, list))
+    if before:
+        _require(not rows)
+        return ""
+    _require(len(rows) == 1)
+    row = _object(rows[0])
+    expected_keys = {
+        "id",
+        "short_id",
+        "working_directory",
+        "working_directory_display",
+        "last_activity_at",
+        "last_activity_ago",
+        "title",
+        "state",
+    }
+    _require(set(row) == expected_keys)
+    _require(row["state"] is None)
+    _require(row["working_directory"] == str(scratch))
+    session = safe_session_identifier(row["id"])
+    if session is None or row["short_id"] != session:
+        raise LifecycleError("review-host-capture-invalid", "Expected one local Devin session")
+    return session
+
+
 def capture_job(
     *,
     key: Key,
@@ -310,11 +341,11 @@ def capture_job(
     _require(
         route == model.route and route.host in TEMPLATES and type(argv) is ReviewCommand and argv.selector == model.uid
     )
-    if route.host == "opencode":
+    if read_session is not None:
         _require(session_hash is None and callable(read_session))
     else:
         _require(
-            read_session is None
+            route.host == "devin"
             and type(session_hash) is str
             and re.fullmatch("[0-9a-f]{64}", session_hash) is not None
         )
@@ -364,7 +395,8 @@ def capture_job(
         nonlocal initial, checked_empty
         if read_session is not None and not initial:
             _require(not checked_empty)
-            opencode_review.listed_session(read_session, argv.binary, scratch, before=True)
+            listing = devin_session if route.host == "devin" else opencode_review.listed_session
+            listing(read_session, argv.binary, scratch, before=True)
             checked_empty = True
         initial = False
         evidence = dict(qualification())
@@ -407,11 +439,20 @@ def capture_job(
             key, model, session_hash or "", "", stdout[0], attempt, cmd_hash, starts[0], process["receiptDigest"]
         )
         _completed_process(canonical_bytes(process), pin)
-        if read_session is not None:
+        if read_session is not None and route.host == "opencode":
             digest, export = opencode_review.read_export(read_session, argv.binary, scratch)
             pin = pin._replace(session=digest)
         else:
             export = read_authority_bytes(scratch / "review.atif.json", root=scratch, max_bytes=MAX_JSON_INPUT_BYTES)
+            if read_session is not None:
+                # Keep the export even if the independent observation failed.
+                # An empty pin is never eligible for import or retry.
+                try:
+                    session = devin_session(read_session, argv.binary, scratch, before=False)
+                except Exception:  # noqa: BLE001 - preserve the rejected capture on any host callback failure
+                    session = None
+                if session is not None:
+                    pin = pin._replace(session=sha256_hex(session.encode()))
     return _pack(pin, dispatch, request, export)
 
 

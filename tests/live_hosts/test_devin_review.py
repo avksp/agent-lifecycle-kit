@@ -397,6 +397,43 @@ class CaptureTests(unittest.TestCase):
                 reader.assert_called_once()
                 launch.assert_not_called()
 
+    def devin_row(self, scratch):
+        return dict(
+            id="synthetic-1",
+            short_id="synthetic-1",
+            working_directory=str(scratch),
+            working_directory_display="empty",
+            last_activity_at=123,
+            last_activity_ago="now",
+            title="sample",
+            state=None,
+        )
+
+    def test_devin_listing_requires_exactly_one_new_local_session(self):
+        scratch = Path.cwd()
+        binary = scratch / "devin"
+        row = self.devin_row(scratch)
+        listing = [str(binary), "list", "--format", "json", "--process-model", "in-process"]
+        reader = Mock(side_effect=[b"[]", canonical_bytes([row])])
+        capture_host.devin_session(reader, binary, scratch, before=True)
+        self.assertEqual(capture_host.devin_session(reader, binary, scratch, before=False), row["id"])
+        self.assertEqual([call.args for call in reader.call_args_list], [(listing, scratch)] * 2)
+        for invalid in (
+            [],
+            [row, row],
+            [dict(row, working_directory="other")],
+            [dict(row, short_id="wrong")],
+            [dict(row, state="running")],
+            [dict(row, extra=True)],
+            [dict(row, id="../bad", short_id="../bad")],
+            [None],
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(LifecycleError):
+                capture_host.devin_session(Mock(return_value=canonical_bytes(invalid)), binary, scratch, before=False)
+        for raw in (canonical_bytes([row]), b"{}", b'[],"more":[]', b" " * 65536 + b"[]"):
+            with self.assertRaises(LifecycleError):
+                capture_host.devin_session(Mock(return_value=raw), binary, scratch, before=True)
+
     def test_opencode_ambiguous_session_never_exported(self):
         scratch = Path.cwd()
         binary = scratch / "opencode"
@@ -751,6 +788,12 @@ class CaptureTests(unittest.TestCase):
     def test_failed_delivery_preserved_on_replay(self):
         self.check_template(None, "absent")
 
+    @unittest.skipUnless(os.name == "posix", "Executable fixture uses a POSIX interpreter line")
+    def test_devin_listing_failure_preserves_export(self):
+        for failure in ("unlisted", "unavailable", "mismatch"):
+            with self.subTest(failure=failure):
+                self.check_template(None, failure)
+
     def check_template(self, fault, engine=None):
         import shlex
 
@@ -846,6 +889,14 @@ class CaptureTests(unittest.TestCase):
             rule.parent.mkdir(parents=True)
             rule.write_bytes(selected.files.devin_rule())
             evidence["devinSoleRuleDigest"] = sha256_hex(rule.read_bytes())
+            evidence["freshSessionStore"] = True
+        row = self.devin_row(scratch)
+        failures = {
+            "unlisted": b"[]",
+            "unavailable": OSError("listing unavailable"),
+            "mismatch": canonical_bytes([dict(row, id="another", short_id="another")]),
+        }
+        reader = Mock(side_effect=[b"[]", failures.get(engine, canonical_bytes([row]))])
         args = self.approved(root, self.job_request(), command, **evidence)
         host = HostRunner(
             root=private,
@@ -866,7 +917,8 @@ class CaptureTests(unittest.TestCase):
             qualification=args["qualification"],
             isolated_runner=unused if engine else isolated,
             engines=engines,
-            session_hash="0" * 64 if fault == "session" else self.pin.session,
+            session_hash=None if engine else "0" * 64 if fault == "session" else self.pin.session,
+            read_session=reader if engine else None,
         )
 
         def execute():
@@ -896,9 +948,10 @@ class CaptureTests(unittest.TestCase):
             self.assertFalse(list(private.iterdir()))
             self.assertFalse(calls)
 
-        if engine == "absent":
+        if engine == "absent" or engine in failures:
+            failure = "one installed procedure" if engine == "absent" else "session"
             scope = private / self.key.assignment
-            with self.assertRaisesRegex(LifecycleError, "one installed procedure"):
+            with self.assertRaisesRegex(LifecycleError, failure):
                 execute()
             export = scratch / "review.atif.json"
             self.assertEqual((scope / "capture/export").read_bytes(), export.read_bytes())
@@ -909,9 +962,10 @@ class CaptureTests(unittest.TestCase):
             binary.unlink()
             config.unlink()
             rule.unlink()
-            with self.assertRaisesRegex(LifecycleError, "one installed procedure"):
+            with self.assertRaisesRegex(LifecycleError, failure):
                 host.run(**files)
             self.assertFalse((scope / "import").exists())
+            self.assertEqual(reader.call_count, 2)
             self.assertEqual(calls, [command.arguments(self.route)])
             self.assertEqual(snapshot, args["preparation"].journal.snapshot("run"))
             return
@@ -970,6 +1024,7 @@ class CaptureTests(unittest.TestCase):
                 replace(host, devin_approval=(altered, host.devin_approval[1])).run(**files)
         result = host.run(**files)
         self.assertEqual(result, execute())
+        self.assertEqual(reader.call_count, 2 if engine else 0)
         from tests.cli.helpers import _run_cli
 
         (root / "output.json").write_bytes(self.answer)

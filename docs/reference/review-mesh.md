@@ -64,7 +64,14 @@ rule, always on, with the exact approved body. Reject extra rules or uncertain
 discovery. Only then attest the SHA-256 of the rule file as
 `devinSoleRuleDigest` in the original and refreshed qualification.
 Retain `HostRunner.devin_approval=(procedure, original_qualification_bytes)`
-privately with the journal. The host still needs an independent session pin.
+privately with the journal. Supply exactly one independent session source. Either provide the original
+host-pinned `session_hash`, or pass a bounded local `read_session` callback
+and attest `freshSessionStore = true` in the qualification. Use the same
+private store and scratch directory for both reads. With the callback,
+`devin list --format json --process-model in-process` must return an empty
+list before launch and one entry for that exact directory after completion.
+Its ID must match the ATIF export. A failed final read preserves the export
+and prevents import. Replay never queries the live store.
 On first import and replay ALK checks for the procedure once in ATIF system
 text before the user packet. A mismatch retains the capture and blocks import.
 This check cannot establish model compliance or isolation on its own.
