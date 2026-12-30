@@ -298,19 +298,57 @@ def _baseline_entry(root: Path, baseline_sha: str, path: str) -> dict[str, Any]:
     return _baseline_entries(root, baseline_sha, [path])[path]
 
 
-def _path_batches(paths: list[str]) -> Iterator[list[str]]:
+def _path_batches(paths: list[str], *, byte_limit: int = 16_384) -> Iterator[list[str]]:
     """Keep argv bounded on Windows as well as POSIX; no per-file worker."""
     batch: list[str] = []
     size = 0
     for path in paths:
         cost = len(path.encode("utf-8")) + 3
-        if batch and (len(batch) >= 128 or size + cost > 16_384):
+        if batch and (len(batch) >= 128 or size + cost > byte_limit):
             yield batch
             batch, size = [], 0
         batch.append(path)
         size += cost
     if batch:
         yield batch
+
+
+def require_visible_writes(root: Path, writes: list[str]) -> None:
+    """Legacy snapshots cannot bind untracked outputs excluded by Git."""
+    paths = sorted({normalize_authority_path(path, label="task write path") for path in writes})
+    require_changed_file_limit(len(paths))
+    deadline = time.monotonic() + GIT_TIMEOUT_SECONDS
+    # Fit a multi-path request in one pipe write. A longer single path
+    # produces no response until Git receives its terminating NUL.
+    for batch in _path_batches(paths, byte_limit=1024):
+        data = b"".join(path.encode("utf-8") + b"\0" for path in batch)
+        try:
+            with BoundedProcess(
+                ["git", "check-ignore", "--stdin", "-z"],
+                cwd=root,
+                deadline=deadline,
+                max_stdout_bytes=len(data),
+                writable=True,
+                isolate_git_environment=True,
+            ) as process:
+                for offset in range(0, len(data), 1024):
+                    process.write_request(data[offset : offset + 1024])
+                process.write_request(None)
+                output = process.stdout.read_all()
+                status = process.wait()
+        except (OSError, LifecycleError) as exc:
+            raise LifecycleError("task-write-visibility-unavailable", "Cannot verify Git ignore rules") from exc
+        if status == 1 and not output:
+            continue
+        ignored = set(output.split(b"\0")[:-1])
+        blocked = [path for path in batch if path.encode("utf-8") in ignored]
+        if status != 0 or not blocked or output != b"".join(path.encode("utf-8") + b"\0" for path in blocked):
+            raise LifecycleError("task-write-visibility-unavailable", "Unexpected Git ignore response")
+        raise LifecycleError(
+            "task-write-not-observable",
+            "Declared task writes are ignored by this Git snapshot. Use a visible output or a managed v7 workflow.",
+            {"paths": blocked},
+        )
 
 
 def read_baseline_entries(root: Path, baseline_sha: str, paths: list[str]) -> dict[str, dict[str, Any]]:

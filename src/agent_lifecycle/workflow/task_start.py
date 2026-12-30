@@ -111,6 +111,8 @@ def start_task(
         except LifecycleError:
             raise LifecycleError("decision-research-review-invalid", "Decision research review is invalid") from None
 
+    # Keep the on-disk task identities for intake while preparing the new strategy.
+    intake_state = {**state, "tasks": [dict(item) for item in state["tasks"]]}
     clear_task_risk_profile(task)
     _clear_task_execution_strategy(task)
     risk_profile: dict[str, Any] | None = None
@@ -150,7 +152,13 @@ def start_task(
         operation_id=operation_id,
         attempt=attempt,
     )
-    check_protected_intake(root, state, task, attempt)
+    check_protected_intake(
+        root,
+        intake_state,
+        task,
+        attempt,
+        state_path=state_path if source_worktree is None else None,
+    )
     _mark_task_running(state, task, attempt, reason)
     _pin_start_git_metadata(task, root)
     if a5_decision is not None:

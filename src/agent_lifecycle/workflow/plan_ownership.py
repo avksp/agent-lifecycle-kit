@@ -7,7 +7,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from agent_lifecycle.changesets.snapshot import task_changed_paths
+from agent_lifecycle.changesets.git import changed_path_inventory
+from agent_lifecycle.changesets.snapshot import require_changed_file_limit, require_visible_writes, task_changed_paths
 from agent_lifecycle.contracts import LifecycleError, canonical_digest
 from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES, load_json_object
 from agent_lifecycle.contracts.ownership_paths import (
@@ -19,12 +20,14 @@ from agent_lifecycle.contracts.ownership_paths import (
 )
 from agent_lifecycle.contracts.paths import normalize_repo_path, read_stable_repository_file
 from agent_lifecycle.contracts.workflow_state_authority import historical_snapshots
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V7
 from agent_lifecycle.contracts.workflow_storage import verified_storage_paths
 from agent_lifecycle.freeze import verify_plan_package_integrity
-from agent_lifecycle.workflow.authority_ownership import verified_authority_paths
+from agent_lifecycle.workflow.authority_ownership import verified_authority_paths, verified_initial_state
 from agent_lifecycle.workflow.runtime_ownership import (
     verified_attempt_paths,
     verified_audit_path,
+    verified_plan_runtime_paths,
     verified_runtime_paths,
 )
 from agent_lifecycle.workflow.task_snapshots import task_result_freshness_required
@@ -68,6 +71,15 @@ def _verified_inventory(
     return manifest, files | {lock_path}
 
 
+def _plan_was_adopted(state: dict[str, Any]) -> bool:
+    return any(op.get("eventType") == "plan-adopted" for op in state["operationLedger"].values())
+
+
+def _require_product_inventory(state: dict[str, Any], files: set[str]) -> None:
+    if state.get("manifestPath") not in files and _plan_was_adopted(state):
+        raise LifecycleError("plan-manifest-identity-mismatch", "Adopted manifest is outside the verified inventory")
+
+
 def verified_snapshot_paths(
     root: Path,
     state_path: Path,
@@ -108,6 +120,8 @@ def classify_controller_files(
     state_path: Path | None = None,
     audit_identity: dict[str, Any] | None = None,
     review_identity: dict[str, Any] | None = None,
+    before_start: bool = False,
+    ignored_at_start: set[str] | frozenset[str] = frozenset(),
     verified_evidence: set[str] | None = None,
 ) -> None:
     """Use the same adopted inventory in managed audit and application."""
@@ -115,15 +129,29 @@ def classify_controller_files(
     if not task_result_freshness_required(state) or not isinstance(state.get("manifestPath"), str):
         return
     manifest, frozen = _verified_inventory(root, state, state["packetSet"])
+    initial: set[str] = set()
+    if before_start and state_path is not None and state["schemaVersion"] == WORKFLOW_STATE_V7:
+        from agent_lifecycle.contracts.workflow_state_authority import require_storage_root
+
+        require_storage_root(state_path, state)
+        _require_product_inventory(state, frozen)
+        initial = verified_initial_state(root, state_path, state, candidates & ignored_at_start)
+        directory = manifest["package"]["planArtifactRoot"].rstrip("/")
+        frozen.update(ignored_at_start & {state["manifestPath"], f"{directory}/plan.lock.json"})
     runtime = verified_runtime_paths(root, state, task, candidates, manifest, review_identity=review_identity)
+    runtime.update(initial)
+    runtime.update(
+        verified_plan_runtime_paths(
+            root, state, task, manifest, candidates - frozen - runtime, before_start=before_start
+        )
+    )
     if audit_identity is not None and audit_identity.get("path") in candidates:
         runtime.update(verified_audit_path(root, task, audit_identity, review_identity, entries))
     if verified_evidence:
         runtime.update(candidates & verified_evidence)
     if state_path is not None:
-        runtime.update(verified_authority_paths(root, state_path, state, candidates))
-        if task.get("attemptHistory"):
-            runtime.update(verified_attempt_paths(root, state_path, state, task, candidates, manifest))
+        runtime.update(verified_authority_paths(root, state_path, state, candidates - initial))
+        runtime.update(_retained_paths(root, state_path, state, task, candidates, manifest))
     remaining = candidates - frozen - runtime
     storage = state.get("storage")
     if isinstance(storage, dict) and any(path.startswith(f"{storage.get('root')}/objects/") for path in remaining):
@@ -273,6 +301,7 @@ def validate_task_write_scope(
     review_identity: dict[str, Any] | None = None,
     verified_evidence: set[str] | None = None,
     before_start: bool = False,
+    ignored_at_start: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     changed_files = result.get("changedFiles") if changed_files is None else changed_files
     if not isinstance(changed_files, list) or not all(isinstance(path, str) for path in changed_files):
@@ -316,6 +345,8 @@ def validate_task_write_scope(
             audit_identity=audit_identity,
             review_identity=review_identity,
             verified_evidence=verified_evidence,
+            before_start=before_start,
+            ignored_at_start=ignored_at_start,
         )
     blocking_categories = {"forbidden", "read-only"} if protected_only else {"forbidden", "read-only", "unowned"}
     blockers = [entry for entry in entries if entry["category"] in blocking_categories]
@@ -335,26 +366,98 @@ def validate_task_write_scope(
     if blockers:
         message = "task result changed files are outside task write scope"
         if before_start:
-            message = "protected changes already exist before task start"
+            message = "changes outside permitted scope already exist before task start"
         raise LifecycleError("task-ownership-violation", message, {"ownership": receipt})
     return receipt
 
 
-def check_protected_intake(root: Path, state: dict[str, Any], task: dict[str, Any], attempt: int) -> None:
+def check_protected_intake(
+    root: Path,
+    state: dict[str, Any],
+    task: dict[str, Any],
+    attempt: int,
+    *,
+    state_path: Path | None = None,
+    linked_product: bool = False,
+) -> None:
     """Refuse existing protected changes before charging a managed attempt."""
     policy = state.get("writePolicy")
-    if not isinstance(policy, dict) or not task_result_freshness_required(state):
+    if not task_result_freshness_required(state):
         return
-    if not any(scope.get(key) for scope in (policy, task) for key in ("forbiddenWrites", "readOnly")):
+    if state_path is not None and "path" in state["packetSet"] and not _uses_git_inventory(root, task):
+        state_path = None
+    if state_path is not None and state["schemaVersion"] != WORKFLOW_STATE_V7:
+        require_visible_writes(root, task.get("writes", []))
+    indexed = state_path is not None and "path" in state["packetSet"] and isinstance(state.get("manifestPath"), str)
+    protected = isinstance(policy, dict) and any(
+        scope.get(key) for scope in (policy, task) for key in ("forbiddenWrites", "readOnly")
+    )
+    if not indexed and not protected:
         return
     paths = task_changed_paths(root, baseline=state["sourceRevision"])
+    prospective = dict(task, attempt=attempt)
+    for key in ("result", "review", "sourceWorktreeBinding"):
+        prospective.pop(key, None)
+    ignored: set[str] = set()
+    if linked_product or (state_path is not None and state["schemaVersion"] == WORKFLOW_STATE_V7):
+        paths, ignored = _product_intake_paths(root, state["sourceRevision"], paths)
     validate_task_write_scope(
         state,
-        {**task, "attempt": attempt},
+        prospective,
         {},
         changed_files=paths,
         include_plan_scope=True,
         repository_root=root,
-        protected_only=True,
+        protected_only=not indexed,
+        state_path=state_path,
         before_start=True,
+        ignored_at_start=ignored,
     )
+
+
+def _uses_git_inventory(root: Path, task: dict[str, Any]) -> bool:
+    """A standalone plan can carry a source hash without a Git worktree."""
+    if "gitMetaPins" in task:
+        return True
+    for directory in (root, *root.parents):
+        try:
+            (directory / ".git").lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise LifecycleError("task-write-visibility-unavailable", "Cannot determine Git context") from exc
+        return True
+    return False
+
+
+def _retained_paths(
+    root: Path,
+    state_path: Path,
+    state: dict[str, Any],
+    task: dict[str, Any],
+    candidates: set[str],
+    manifest: dict[str, Any],
+) -> set[str]:
+    owners = [task]
+    if "path" in state["packetSet"]:
+        owners.extend(
+            owner
+            for owner in state["tasks"]
+            if owner["id"] != task["id"]
+            and owner.get("status") == "ACCEPTED"
+            and owner.get("planCompatibilityReceipt") is None
+        )
+    verified: set[str] = set()
+    for owner in owners:
+        if owner.get("attemptHistory"):
+            verified.update(verified_attempt_paths(root, state_path, state, owner, candidates, manifest))
+    return verified
+
+
+def _product_intake_paths(root: Path, baseline: str, ordinary: list[str]) -> tuple[list[str], set[str]]:
+    """Match the product snapshot inventory, keeping tracked paths visible."""
+    inventory = changed_path_inventory(root, base=baseline)
+    complete = set(inventory.tracked).union(inventory.untracked, ordinary)
+    require_changed_file_limit(len(complete))
+    ignored = set(inventory.untracked).difference(ordinary, inventory.tracked)
+    return sorted(complete), ignored

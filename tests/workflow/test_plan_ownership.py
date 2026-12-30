@@ -88,6 +88,7 @@ def _prepare(
     legacy=None,
     restrictions=None,
     before_start=None,
+    dependent=False,
     evidence_dir="work",
     remediation=False,
 ):
@@ -104,6 +105,7 @@ def _prepare(
     (root / ".gitignore").write_text(
         ("" if visible_state else "/run.state.json\n/events.jsonl\n/work/audit.json\n")
         + ("" if typed or legacy else "/work/EV-01.json\n/work/EV-02.json\n")
+        + ("/work/WS-*/EV-*.json\n" if dependent else "")
     )
     git("add", "src", ".gitignore")
     mpath = _write_authority_bundle(
@@ -118,6 +120,20 @@ def _prepare(
         doc = plan / f"part{n}.md"
         doc.write_text(f"Fixture section {n}\n")
         manifest["planFiles"].append(doc.relative_to(root).as_posix())
+    if dependent:
+        manifest["specification"]["tier"] = "S1"
+        first = manifest["workstreams"][0]
+        manifest["workstreams"].append(
+            {
+                **first,
+                "id": "WS-02",
+                "dependsOn": ["WS-01"],
+                "writes": ["src/second.py"],
+                "artifactPaths": {
+                    role: path.replace("WS-01", "WS-02") for role, path in first["artifactPaths"].items()
+                },
+            }
+        )
     if typed:
         manifest.setdefault("validation", {})["commands"] = ["python3 -m unittest"]
         manifest["acceptance"]["evidence"] = [

@@ -105,6 +105,7 @@ def verified_packet_paths(
     if paths.isdisjoint(candidates):
         return set()
     records = []
+    digest = canonical_digest(manifest)
     try:
         for item in _workstreams(manifest):
             name = item["id"]
@@ -112,19 +113,16 @@ def verified_packet_paths(
                 return set()
             raw = read(names[name])
             packet = load_json_object(raw, label="snapshot task packet")
-            subject = packet.get("task")
-            if (
-                canonical_digest(packet) != hashes[name]
-                or raw != canonical_bytes(packet) + b"\n"
-                or not isinstance(subject, dict)
-                or subject.get("id") != name
-                or not isinstance(subject.get("dependsOn"), list)
-            ):
+            # The strategy is bound by the adopted packet hash, outside the manifest projection.
+            expected = _packet(manifest, digest, item)
+            if "executionStrategy" in packet:
+                expected["executionStrategy"] = packet["executionStrategy"]
+            if canonical_digest(packet) != hashes[name] or raw != canonical_bytes(expected) + b"\n":
                 return set()
             records.append(_packet_record(directory, packet))
         if len(records) != len(hashes):
             return set()
-        index = _index(manifest, canonical_digest(manifest), directory, records)
+        index = _index(manifest, digest, directory, records)
         if read(index_path) != canonical_bytes(index) + b"\n":
             return set()
     except (LifecycleError, OSError):

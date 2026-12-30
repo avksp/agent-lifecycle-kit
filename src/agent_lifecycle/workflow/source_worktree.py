@@ -19,6 +19,8 @@ from agent_lifecycle.workflow.artifacts import artifact_path, require_artifact_i
 from agent_lifecycle.workflow.events import current_task_starts
 from agent_lifecycle.workflow.gates import require_committed_gate_receipts
 from agent_lifecycle.workflow.plan_ownership import (
+    _plan_was_adopted,
+    _require_product_inventory,
     _verified_inventory,
     check_protected_intake,
     validate_task_write_scope,
@@ -75,7 +77,7 @@ def bind_start_source_worktree(
             operation_root=source.root,
             expected_root_identity=source.root_identity,
         )
-        check_protected_intake(source.root, state, task, task["attempt"])
+        check_protected_intake(source.root, state, task, task["attempt"], linked_product=True)
         binding = {
             "schemaVersion": "agent-task-source-worktree-binding.v1",
             "runId": state["runId"],
@@ -281,15 +283,6 @@ def _require_current_source(source: LinkedGitSource, binding: dict[str, Any]) ->
 def _require_source_pins(source: LinkedGitSource, binding: dict[str, Any]) -> None:
     if binding.get("gitMetaPins") != capture_git_meta_pins(source.root):
         raise LifecycleError(_MISMATCH, "Linked source Git metadata changed since native start")
-
-
-def _plan_was_adopted(state: dict[str, Any]) -> bool:
-    return any(op.get("eventType") == "plan-adopted" for op in state["operationLedger"].values())
-
-
-def _require_product_inventory(state: dict[str, Any], files: set[str]) -> None:
-    if state.get("manifestPath") not in files and _plan_was_adopted(state):
-        raise LifecycleError("plan-manifest-identity-mismatch", "Adopted manifest is outside the verified inventory")
 
 
 def _protected_product_paths(state: dict[str, Any], manifest: dict[str, Any], frozen: set[str]) -> set[str]:

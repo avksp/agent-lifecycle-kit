@@ -112,7 +112,7 @@ def _matches_index(state: dict[str, Any], manifest: dict[str, Any], index: dict[
 
 def require_snapshot_packets(
     root: Path, state: dict[str, Any], task: dict[str, Any], manifest: dict[str, Any], *, adopted: bool
-) -> None:
+) -> dict[str, str]:
     """Bind the task set even for legacy records that retain only packet hashes."""
 
     package = manifest["package"]
@@ -144,6 +144,7 @@ def require_snapshot_packets(
         raise LifecycleError("task-snapshot-packet-mismatch", "Task packet set differs from the adopted plan")
     if indexed:
         _check_snapshot_index(root, state, task, manifest, tasks)
+    return hashes
 
 
 def _check_snapshot_roles(
@@ -206,6 +207,106 @@ def _check_snapshot_index(
         raise LifecycleError("task-snapshot-packet-mismatch", "Active packet does not describe this task")
 
 
+def verified_plan_runtime_paths(
+    root: Path,
+    state: dict[str, Any],
+    task: dict[str, Any],
+    manifest: dict[str, Any],
+    candidates: set[str],
+    *,
+    before_start: bool = False,
+) -> set[str]:
+    """At intake also bind the active packet and index before a result exists."""
+    from agent_lifecycle.compiler.task_packets import verified_packet_paths
+    from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES
+    from agent_lifecycle.contracts.paths import read_stable_repository_file
+
+    siblings = [owner for owner in state["tasks"] if owner["id"] != task["id"]]
+    if not candidates or (not siblings and not before_start) or "path" not in state["packetSet"]:
+        return set()
+    hashes = require_snapshot_packets(root, state, task, manifest, adopted=True)
+    directory = manifest["package"]["artifactRoot"].rstrip("/") + "/workflow/task-packets"
+    packets = {f"{directory}/{owner['id']}.task-packet.json" for owner in siblings}
+    verified = verified_packet_paths(
+        manifest,
+        hashes,
+        candidates if before_start else packets & candidates,
+        read=lambda path: read_stable_repository_file(root, path, max_bytes=MAX_JSON_INPUT_BYTES),
+    )
+    for owner in siblings:
+        if owner.get("status") == "ACCEPTED" and owner.get("planCompatibilityReceipt") is None:
+            verified.update(_accepted_pair(root, state, owner, candidates))
+    return verified
+
+
+def _accepted_pair(root: Path, state: dict[str, Any], owner: dict[str, Any], candidates: set[str]) -> set[str]:
+    attempt = owner.get("attempt")
+    if type(attempt) is not int or attempt < 1:
+        return set()
+    paths = {role: artifact_path(owner, role, attempt) for role in ("result", "review")}
+    audit = owner.get("implementationAuditReport")
+    if isinstance(audit, dict) and audit.get("path") in candidates:
+        paths["audit"] = audit["path"]
+    observed = set(paths.values()) & candidates
+    if not observed:
+        return set()
+    common = {
+        "runId": state["runId"],
+        "taskId": owner["id"],
+        "planDigest": state["planDigest"],
+        "attempt": attempt,
+        "taskPacketHash": owner["packet"]["sha256"],
+    }
+    for role in ("result", "review"):
+        path = paths[role]
+        ref = owner.get(role)
+        if not isinstance(ref, dict) or ref.get("path") != path:
+            return set()
+        value = require_artifact_identity(root, ref, label=f"accepted task {role}")
+        expected = {**common, "schemaVersion": f"agent-task-{role}.v2"}
+        if role == "result":
+            expected.update(sourceRevision=state["sourceRevision"])
+        else:
+            expected.update(resultHash=owner["result"]["sha256"], verdict="ACCEPTED")
+            _require_review_metadata(ref, value)
+        if type(value.get("attempt")) is not int or any(value.get(key) != v for key, v in expected.items()):
+            raise LifecycleError("runtime-binding-mismatch", "Accepted artifacts differ from the frozen task")
+    if "audit" in paths and isinstance(audit, dict):
+        report = require_artifact_identity(root, audit, label="accepted task audit")
+        _require_stored_audit(state, owner, report, audit)
+        _require_audit_metadata(audit, report)
+        _require_audit_subject(report, owner, owner["review"])
+    return observed
+
+
+def _require_review_metadata(ref: dict[str, Any], value: dict[str, Any]) -> None:
+    reviewer = value.get("reviewer")
+    if not isinstance(reviewer, dict) or reviewer.get("independent") is not True:
+        raise LifecycleError("runtime-binding-mismatch", "Missing independent reviewer")
+    expected = {
+        "verdict": "ACCEPTED",
+        "reviewId": value.get("reviewId"),
+        "reviewer": reviewer.get("id"),
+        "surface": reviewer.get("surface"),
+        "reviewerRunId": reviewer.get("runId"),
+    }
+    if any(not isinstance(v, str) or not v or ref.get(k) != v for k, v in expected.items()):
+        raise LifecycleError("runtime-binding-mismatch", "Accepted task review identity differs")
+
+
+def _require_audit_metadata(ref: dict[str, Any], report: dict[str, Any]) -> None:
+    fields = ("taskId", "attempt", "verdict", "auditor")
+    if (
+        report.get("verdict") != "ACCEPTED"
+        or type(report.get("attempt")) is not int
+        or type(report.get("planRevision")) is not int
+        or type(ref.get("attempt")) is not int
+        or ref.get("independentEvidenceIds") != report.get("independentEvidenceIds", [])
+        or any(ref.get(key) != report.get(key) for key in fields)
+    ):
+        raise LifecycleError("runtime-binding-mismatch", "Accepted task audit identity differs")
+
+
 def verified_review_path(
     root: Path,
     task: dict[str, Any],
@@ -261,6 +362,18 @@ def _require_audit_subject(report: dict[str, Any], task: dict[str, Any], review:
             raise LifecycleError("runtime-binding-mismatch", "Current task differs from the implementation audit")
 
 
+def _require_stored_audit(
+    state: dict[str, Any], task: dict[str, Any], report: dict[str, Any], identity: dict[str, Any]
+) -> None:
+    check = validate_implementation_audit_report(report, state=state, task=task)
+    if (
+        check["status"] != "PASS"
+        or identity.get("validation") != {"status": "PASS", "validationDigest": check["validationDigest"]}
+        or identity.get("reportDigest") != report["reportDigest"]
+    ):
+        raise LifecycleError("runtime-binding-mismatch", "Archived audit validation differs")
+
+
 def verified_attempt_paths(
     root: Path,
     state_path: Path,
@@ -291,13 +404,7 @@ def verified_attempt_paths(
         if report is None or report.get("schemaVersion") != IMPLEMENTATION_AUDIT_SCHEMA:
             continue
         identity = entry["implementationAuditReport"]
-        check = validate_implementation_audit_report(report, state=state, task={"id": task["id"], "attempt": attempt})
-        if (
-            check["status"] != "PASS"
-            or identity.get("validation") != {"status": "PASS", "validationDigest": check["validationDigest"]}
-            or identity.get("reportDigest") != report["reportDigest"]
-        ):
-            raise LifecycleError("runtime-binding-mismatch", "Archived audit validation differs")
+        _require_stored_audit(state, {"id": task["id"], "attempt": attempt}, report, identity)
         _require_audit_subject(report, entry, entry["review"])
         verified.add(identity["path"])
         verified.update(_verified_attempt_evidence(root, manifest, task, attempt, report))

@@ -585,6 +585,12 @@ See [workflow completeness and recovery](workflow-completeness.md) for the full 
   then resume only after the matching receipt is present. Both operations bind
   run, plan and source lineage and use the normal revision/idempotency checks.
 - `agent-lifecycle workflow task-start`: open a bounded task attempt.
+  In a single checkout, managed workflows before state v7 check declared
+  `writes` against Git ignore rules. An ignored untracked path causes
+  `task-write-not-observable` before an attempt is recorded. Declare exact
+  output paths. A directory check cannot predict exclusions inside it.
+  Keep private data out of the index. Managed v7 snapshots include ignored
+  task outputs.
   For a managed task, use `--source-worktree PATH` to select a separate linked
   Git worktree of the same repository at the frozen revision. Relative paths
   start at the workflow package root. The selection belongs to this attempt.

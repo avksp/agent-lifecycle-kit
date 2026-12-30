@@ -98,3 +98,26 @@ def verified_authority_paths(
             _verify_backup(root, name, state, events, receipt)
             paths.add(backup)
     return paths
+
+
+def verified_initial_state(root: Path, state_path: Path, state: dict[str, Any], ignored: set[str]) -> set[str]:
+    """Only the canonical first state can precede creation of the first event."""
+    _, name = authority_location(state_path, root=root)
+    if (
+        name not in ignored
+        or state["stateRevision"] != 1
+        or state["operationLedger"]
+        or state.get("priorSnapshots")
+        or state.get("storageMigration")
+        or any(t.get("attempt") != 0 or t.get("attemptHistory") for t in state["tasks"])
+    ):
+        return set()
+    try:
+        event_log_path(state_path, state).lstat()
+    except FileNotFoundError:
+        raw = read_authority_bytes(state_path, root=root, max_bytes=MAX_JSON_INPUT_BYTES)
+        if raw == canonical_bytes(state) + b"\n":
+            return {name}
+    except OSError as exc:
+        raise LifecycleError("task-snapshot-journal-mismatch", "Cannot inspect initial workflow journal") from exc
+    return set()
