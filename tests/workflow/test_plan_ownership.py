@@ -88,6 +88,7 @@ def _prepare(
     legacy=None,
     restrictions=None,
     before_start=None,
+    worker=None,
     approval=False,
     signed=False,
     dependent=False,
@@ -216,13 +217,15 @@ def _prepare(
 
         migrate_workflow_state(state, target_schema="agent-workflow-state.v5", **common("storage"))
     start_execution(state, reason="fixture", **common("run"))
+    if worker:
+        git("worktree", "add", "-q", "--detach", str(worker), rev)
     if before_start:
         before_start(state)
-    start_task(state, task_id="WS-01", reason="fixture", **common("start"))
+    start_task(state, task_id="WS-01", source_worktree=worker, reason="fixture", **common("start"))
     s = load_state(state)
     task = s["tasks"][0]
     for path in paths:
-        (root / path).write_text("value = 2\n")
+        ((worker or root) / path).write_text("value = 2\n")
     return state, mpath, paths, rev, task, s, common
 
 
@@ -378,6 +381,60 @@ def _registered_paths(state):
 
 
 class SignedCheckoutTests(unittest.TestCase):
+    def test_linked_task_rechecks_controller_grant(self):
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root, worker = parent / "controller", parent / "worker"
+        root.mkdir()
+        self.enterContext(contextlib.chdir(root))
+        signature = root / "grant.json.operator-signature.json"
+
+        def check_refusal(state, operation):
+            before = state.read_bytes(), (root / "events.jsonl").read_bytes()
+            saved = signature.read_bytes()
+            try:
+                signature.unlink()
+                with self.assertRaises(LifecycleError):
+                    operation()
+                self.assertEqual(before, (state.read_bytes(), (root / "events.jsonl").read_bytes()))
+            finally:
+                signature.write_bytes(saved)
+
+        def before_start(path):
+            current = load_state(path)
+
+            def launch():
+                start_task(
+                    path,
+                    task_id="WS-01",
+                    source_worktree=worker,
+                    reason="fixture",
+                    operation_id="check",
+                    expected_revision=current["stateRevision"],
+                    source_revision=current["sourceRevision"],
+                )
+
+            check_refusal(path, launch)
+
+        state, _, _, _, task, _, common = _prepare(root, False, signed=True, worker=worker, before_start=before_start)
+        from agent_lifecycle.workflow.task_preflight import inspect_task_outputs
+
+        def inspect():
+            return inspect_task_outputs(state, "WS-01", extra_paths=[], review_path=None)
+
+        check_refusal(state, inspect)
+        self.assertTrue(inspect()["linked"])
+        result = _fresh_result(worker, state, attempt=1)
+        result["taskPacketHash"] = task["packet"]["sha256"]
+        path = "work/WS-01/attempt-1/task-result.json"
+        write_json_create(root / path, result)
+
+        def submit():
+            commit_task_result(state, task_id="WS-01", result_path=path, reason="fixture", **common("result"))
+
+        check_refusal(state, submit)
+        submit()
+        self.assertEqual(load_state(state)["tasks"][0]["status"], "VERIFYING")
+
     def test_signed_controller_paths_in_one_checkout(self):
         for mode in ("visible", "ignored", "staged"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:

@@ -37,6 +37,7 @@ from agent_lifecycle.workflow.artifacts import (
     validate_attempt_history,
 )
 from agent_lifecycle.workflow.attempt_budget_limits import require_file_budget_route
+from agent_lifecycle.workflow.authority_ownership import verified_authority_paths
 from agent_lifecycle.workflow.authorization import read_registration_inputs, verify_retained_result_registration
 from agent_lifecycle.workflow.gates import record_gate_receipts, validate_controller_gates
 from agent_lifecycle.workflow.implementation_audit_gate import (
@@ -360,6 +361,8 @@ def _prepare_task_result(
         raise LifecycleError("artifact-path-mismatch", "task result path does not match frozen template")
     root = package_root(state_path, state)
     require_git_meta_pins(task, root)
+    if "sourceWorktreeBinding" in task:
+        verified_authority_paths(root, state_path, state, set(), check_grant=True)
     result = read_json_object(root / expected_path, label="task result")
     identity = artifact_identity(root, expected_path, result)
     freshness = validate_task_result(

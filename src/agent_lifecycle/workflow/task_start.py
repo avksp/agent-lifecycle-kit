@@ -28,6 +28,7 @@ from agent_lifecycle.workflow.artifacts import (
     package_root,
     validate_attempt_history,
 )
+from agent_lifecycle.workflow.authority_ownership import verified_authority_paths
 from agent_lifecycle.workflow.gates import record_gate_receipts, validate_controller_gates
 from agent_lifecycle.workflow.immutable_input import evaluate_task_admission, is_unadopted_ordinary_context
 from agent_lifecycle.workflow.model_usage import validate_attempt_model_route
@@ -64,6 +65,8 @@ def start_task(
     state = load_for_update(state_path, operation_id=operation_id, expected_revision=expected_revision)
     task, attempt = _launchable_task(state_path, state, task_id, source_revision, None)
     root = package_root(state_path, state)
+    if source_worktree is not None:
+        verified_authority_paths(root, state_path, state, set(), check_grant=True)
     a5_decision = None
     manifest = None
     if not is_unadopted_ordinary_context(state, task, immutable_input_request):

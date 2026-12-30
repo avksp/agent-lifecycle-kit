@@ -7,6 +7,7 @@ from typing import Any
 from agent_lifecycle.contracts import LifecycleError
 from agent_lifecycle.contracts.workflow_state_authority import historical_snapshots
 from agent_lifecycle.workflow.artifacts import package_root, require_artifact_identity
+from agent_lifecycle.workflow.authority_ownership import verified_authority_paths
 from agent_lifecycle.workflow.evidence_forecast import forecast_outputs
 from agent_lifecycle.workflow.plan_ownership import (
     _prior_task,
@@ -88,6 +89,8 @@ def _inspect(
     linked = False
     if task["status"] == "RUNNING":
         require_git_meta_pins(task, root)
+        if "sourceWorktreeBinding" in task:
+            verified_authority_paths(root, state_path, state, set(), check_grant=True)
         attempt = task["attempt"]
         with hold_attempt_source_worktree(root, state, task) as source:
             if source is not None:
