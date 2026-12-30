@@ -151,6 +151,17 @@ class RetainedResultRegistrationTests(unittest.TestCase):
             "sha": "different" if drift == "base" else state["sourceRevision"],
             "ref": "fixture",
         }
+        if mode == "required" and worker is None:
+            # Declare the operator inputs before freezing. The worker has no grant on work/.
+            inputs = [
+                PRIOR,
+                PRIOR + ".operator-signature.json",
+                plan.with_name("operator-freeze-signature.json").relative_to(root).as_posix(),
+            ]
+            if prior_plan:
+                inputs.append("work/earlier-plan-grant.json")
+            state["writePolicy"]["leadOwned"] = [{"path": name, "reason": "operator input"} for name in inputs]
+            manifest.update(state["writePolicy"])
         if worker is not None:
             manifest.update(state["writePolicy"])
             manifest["workstreams"].append({key: sibling[key] for key in ("id", "owner", "writes", "dependsOn")})
@@ -189,15 +200,21 @@ class RetainedResultRegistrationTests(unittest.TestCase):
                 state, stateRevision=1, planRevision=1, planDigest="9" * 64, authorizationId="earlier-plan-id"
             )
             write(root / old_path, old)
-            # Legacy journal entries stored receipt references.
+            # Preserve a consistent journal at launch. The registration test then
+            # exercises the original legacy receipt-reference representation.
+            state["operationLedger"]["earlier-authorize"] = {
+                "stateRevision": 2,
+                "eventType": "execution-authorized",
+                "recordedAt": stamp(START - timedelta(minutes=2)),
+            }
             write(
                 root / "events.jsonl",
                 {
                     "runId": state["runId"],
                     "packageId": state["packageId"],
-                    "stateRevision": 2,
+                    "schemaVersion": "agent-workflow-event.v1",
                     "operationId": "earlier-authorize",
-                    "eventType": "execution-authorized",
+                    **state["operationLedger"]["earlier-authorize"],
                     "payload": {"authorizationReceipt": artifact_identity(root, old_path, old)},
                 },
             )
@@ -529,6 +546,10 @@ class RetainedResultRegistrationTests(unittest.TestCase):
                 state = load_state(path)
                 journal = root / "events.jsonl"
                 events = [json.loads(line) for line in journal.read_bytes().splitlines()]
+                if events[0]["operationId"] == "earlier-authorize":
+                    state["operationLedger"].pop("earlier-authorize")
+                    events[0].pop("schemaVersion")
+                    events[0].pop("recordedAt")
                 code = "invalid-retained-result-authorization"
                 if change == "revoked":
                     state["authorization"]["revoked"] = True

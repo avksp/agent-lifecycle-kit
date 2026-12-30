@@ -20,13 +20,17 @@ from agent_lifecycle.workflow.events import current_task_starts
 from agent_lifecycle.workflow.gates import require_committed_gate_receipts
 from agent_lifecycle.workflow.plan_ownership import (
     _plan_was_adopted,
+    _protected_product_paths,
     _require_product_inventory,
     _verified_inventory,
-    check_protected_intake,
     validate_task_write_scope,
     verified_snapshot_paths,
 )
-from agent_lifecycle.workflow.task_snapshots import capture_linked_task_product, task_result_freshness_required
+from agent_lifecycle.workflow.task_snapshots import (
+    capture_linked_task_product,
+    linked_product_paths,
+    task_result_freshness_required,
+)
 
 _DIGEST = "sourceWorktreeBindingDigest"
 _MISMATCH = "git-source-binding-mismatch"
@@ -77,7 +81,6 @@ def bind_start_source_worktree(
             operation_root=source.root,
             expected_root_identity=source.root_identity,
         )
-        check_protected_intake(source.root, state, task, task["attempt"], linked_product=True)
         binding = {
             "schemaVersion": "agent-task-source-worktree-binding.v1",
             "runId": state["runId"],
@@ -93,6 +96,16 @@ def bind_start_source_worktree(
             "writesDigest": canonical_digest(frozen[0].get("writes", [])),
             "gitMetaPins": capture_git_meta_pins(source.root),
         }
+        with linked_product_paths(source) as paths:
+            validate_task_write_scope(
+                state,
+                {**task, "sourceWorktreeBinding": binding},
+                {},
+                changed_files=paths,
+                repository_root=source.root,
+                include_plan_scope=True,
+                before_start=True,
+            )
     task["sourceWorktreeBinding"] = binding
     return {"sourceWorktreeBindingDigest": canonical_digest(binding)}
 
@@ -283,27 +296,6 @@ def _require_current_source(source: LinkedGitSource, binding: dict[str, Any]) ->
 def _require_source_pins(source: LinkedGitSource, binding: dict[str, Any]) -> None:
     if binding.get("gitMetaPins") != capture_git_meta_pins(source.root):
         raise LifecycleError(_MISMATCH, "Linked source Git metadata changed since native start")
-
-
-def _protected_product_paths(state: dict[str, Any], manifest: dict[str, Any], frozen: set[str]) -> set[str]:
-    """Identify controller destinations before reading any product bytes."""
-    storage = state["storage"]["root"]
-    paths = {storage.removesuffix(".storage"), storage, state["eventLog"], state["manifestPath"]}
-    paths.update(frozen)
-    package = manifest["package"]
-    paths.add(package["planArtifactRoot"].rstrip("/") + "/plan.lock.json")
-    if not isinstance(package.get("artifactRoot"), str) or not package["artifactRoot"].rstrip("/"):
-        raise LifecycleError("task-snapshot-artifact-binding", "Invalid task artifact root")
-    directory = package["artifactRoot"].rstrip("/") + "/workflow/task-packets"
-    paths.add(f"{directory}/index.json")
-    for owner in state["tasks"]:
-        paths.add(f"{directory}/{owner['id']}.task-packet.json")
-        for role in _object(owner.get("artifactPaths")):
-            paths.add(artifact_path(owner, role, owner.get("attempt", 0)))
-        for gate in owner.get("controllerGates", []):
-            if isinstance(gate.get("receiptPath"), str):
-                paths.add(gate["receiptPath"])
-    return paths
 
 
 def require_release_receipt_destination(root: Path, state: dict[str, Any], path: str, outputs: set[str]) -> None:

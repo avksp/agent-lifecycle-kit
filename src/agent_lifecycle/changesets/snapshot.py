@@ -65,6 +65,16 @@ def _current_pending_path(value: _PendingResult | None, snapshot: dict[str, Any]
     return value[0]
 
 
+def require_product_separation(root: Path, write_paths: list[str], protected_paths: set[str]) -> None:
+    """Apply the same path boundaries before launch and at capture."""
+    for prefix in write_paths:
+        for path in protected_paths:
+            if is_under_authority_path(path, prefix, operation_root=root) or is_under_authority_path(
+                prefix, path, operation_root=root
+            ):
+                raise LifecycleError("task-snapshot-runtime-overlap", "Task writes overlap controller paths")
+
+
 def capture_managed_task_change_set(
     repository_root: Path,
     *,
@@ -77,12 +87,7 @@ def capture_managed_task_change_set(
     """Keep every observed product visible unless the caller proves controller ownership."""
     root = repository_root.resolve()
     sha = resolve_revision(root, baseline, label="task result baseline")
-    for prefix in write_paths:
-        for path in protected_paths:
-            if is_under_authority_path(path, prefix, operation_root=root) or is_under_authority_path(
-                prefix, path, operation_root=root
-            ):
-                raise LifecycleError("task-snapshot-runtime-overlap", "Task writes overlap controller paths")
+    require_product_separation(root, write_paths, protected_paths)
     inventory = changed_path_inventory(root, base=sha)
     ordinary = changed_files(root, base=sha)
     complete = sorted(set(inventory.tracked) | set(inventory.untracked) | set(ordinary))

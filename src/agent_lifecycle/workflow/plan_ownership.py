@@ -8,7 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from agent_lifecycle.changesets.git import changed_path_inventory
-from agent_lifecycle.changesets.snapshot import require_changed_file_limit, require_visible_writes, task_changed_paths
+from agent_lifecycle.changesets.snapshot import (
+    require_changed_file_limit,
+    require_product_separation,
+    require_visible_writes,
+    task_changed_paths,
+)
 from agent_lifecycle.contracts import LifecycleError, canonical_digest
 from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES, load_json_object
 from agent_lifecycle.contracts.ownership_paths import (
@@ -23,6 +28,7 @@ from agent_lifecycle.contracts.workflow_state_authority import historical_snapsh
 from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V7
 from agent_lifecycle.contracts.workflow_storage import verified_storage_paths
 from agent_lifecycle.freeze import verify_plan_package_integrity
+from agent_lifecycle.workflow.artifacts import artifact_path
 from agent_lifecycle.workflow.authority_ownership import verified_authority_paths, verified_initial_state
 from agent_lifecycle.workflow.runtime_ownership import (
     verified_attempt_paths,
@@ -80,6 +86,68 @@ def _require_product_inventory(state: dict[str, Any], files: set[str]) -> None:
         raise LifecycleError("plan-manifest-identity-mismatch", "Adopted manifest is outside the verified inventory")
 
 
+def _protected_product_paths(
+    state: dict[str, Any], manifest: dict[str, Any], frozen: set[str], *, prospective: dict[str, Any] | None = None
+) -> set[str]:
+    """Identify controller destinations before reading any product bytes."""
+    storage = state["storage"]["root"]
+    paths = {storage.removesuffix(".storage"), storage, state["eventLog"], state["manifestPath"]}
+    paths.update(frozen)
+    package = manifest["package"]
+    paths.add(package["planArtifactRoot"].rstrip("/") + "/plan.lock.json")
+    if not isinstance(package.get("artifactRoot"), str) or not package["artifactRoot"].rstrip("/"):
+        raise LifecycleError("task-snapshot-artifact-binding", "Invalid task artifact root")
+    directory = package["artifactRoot"].rstrip("/") + "/workflow/task-packets"
+    paths.add(f"{directory}/index.json")
+    for owner in state["tasks"]:
+        paths.add(f"{directory}/{owner['id']}.task-packet.json")
+        attempt = owner.get("attempt", 0)
+        if prospective is not None and owner["id"] == prospective["id"]:
+            attempt = prospective["attempt"]
+        templates = owner.get("artifactPaths")
+        for role in templates if isinstance(templates, dict) else ():
+            paths.add(artifact_path(owner, role, attempt))
+        for gate in owner.get("controllerGates", []):
+            if isinstance(gate.get("receiptPath"), str):
+                paths.add(gate["receiptPath"])
+    return paths
+
+
+def _require_start_separation(
+    root: Path, state: dict[str, Any], task: dict[str, Any], manifest: dict[str, Any], frozen: set[str]
+) -> None:
+    _require_product_inventory(state, frozen)
+    protected = _protected_product_paths(state, manifest, frozen, prospective=task)
+    require_product_separation(root, task.get("writes", []), protected)
+
+
+def _verified_intake_paths(
+    root: Path,
+    state_path: Path,
+    state: dict[str, Any],
+    task: dict[str, Any],
+    manifest: dict[str, Any],
+    frozen: set[str],
+    ignored: set[str],
+) -> set[str]:
+    from agent_lifecycle.compiler.task_packets import verified_packet_paths
+    from agent_lifecycle.contracts.workflow_state_authority import require_storage_root
+    from agent_lifecycle.workflow.runtime_ownership import require_snapshot_packets
+
+    require_storage_root(state_path, state)
+    _require_start_separation(root, state, task, manifest, frozen)
+    initial = verified_initial_state(root, state_path, state, ignored)
+    directory = manifest["package"]["planArtifactRoot"].rstrip("/")
+    frozen.update(ignored & {state["manifestPath"], f"{directory}/plan.lock.json"})
+    if "path" not in state["packetSet"]:
+        packets = manifest["package"]["artifactRoot"].rstrip("/") + "/workflow/task-packets/"
+        adopted = _plan_was_adopted(state)
+        if adopted or any(path.startswith(packets) for path in ignored):
+            hashes = require_snapshot_packets(root, state, task, manifest, adopted=adopted)
+            initial.update(verified_packet_paths(manifest, hashes, ignored, read=lambda path: _read(root, path)))
+    return initial
+
+
 def verified_snapshot_paths(
     root: Path,
     state_path: Path,
@@ -131,13 +199,7 @@ def classify_controller_files(
     manifest, frozen = _verified_inventory(root, state, state["packetSet"])
     initial: set[str] = set()
     if before_start and state_path is not None and state["schemaVersion"] == WORKFLOW_STATE_V7:
-        from agent_lifecycle.contracts.workflow_state_authority import require_storage_root
-
-        require_storage_root(state_path, state)
-        _require_product_inventory(state, frozen)
-        initial = verified_initial_state(root, state_path, state, candidates & ignored_at_start)
-        directory = manifest["package"]["planArtifactRoot"].rstrip("/")
-        frozen.update(ignored_at_start & {state["manifestPath"], f"{directory}/plan.lock.json"})
+        initial = _verified_intake_paths(root, state_path, state, task, manifest, frozen, candidates & ignored_at_start)
     runtime = verified_runtime_paths(root, state, task, candidates, manifest, review_identity=review_identity)
     runtime.update(initial)
     runtime.update(
@@ -378,28 +440,32 @@ def check_protected_intake(
     attempt: int,
     *,
     state_path: Path | None = None,
-    linked_product: bool = False,
 ) -> None:
     """Refuse existing protected changes before charging a managed attempt."""
     policy = state.get("writePolicy")
     if not task_result_freshness_required(state):
         return
-    if state_path is not None and "path" in state["packetSet"] and not _uses_git_inventory(root, task):
+    same_root_v7 = state_path is not None and state["schemaVersion"] == WORKFLOW_STATE_V7
+    managed = same_root_v7 or "path" in state["packetSet"]
+    if state_path is not None and managed and not _uses_git_inventory(root, task):
         state_path = None
     if state_path is not None and state["schemaVersion"] != WORKFLOW_STATE_V7:
         require_visible_writes(root, task.get("writes", []))
-    indexed = state_path is not None and "path" in state["packetSet"] and isinstance(state.get("manifestPath"), str)
+    full_intake = state_path is not None and managed and isinstance(state.get("manifestPath"), str)
     protected = isinstance(policy, dict) and any(
         scope.get(key) for scope in (policy, task) for key in ("forbiddenWrites", "readOnly")
     )
-    if not indexed and not protected:
-        return
-    paths = task_changed_paths(root, baseline=state["sourceRevision"])
     prospective = dict(task, attempt=attempt)
     for key in ("result", "review", "sourceWorktreeBinding"):
         prospective.pop(key, None)
+    if not full_intake:
+        if same_root_v7 and state.get("manifestPath"):
+            _require_start_separation(root, state, prospective, *_verified_inventory(root, state, state["packetSet"]))
+        if not protected:
+            return
+    paths = task_changed_paths(root, baseline=state["sourceRevision"])
     ignored: set[str] = set()
-    if linked_product or (state_path is not None and state["schemaVersion"] == WORKFLOW_STATE_V7):
+    if same_root_v7:
         paths, ignored = _product_intake_paths(root, state["sourceRevision"], paths)
     validate_task_write_scope(
         state,
@@ -408,7 +474,7 @@ def check_protected_intake(
         changed_files=paths,
         include_plan_scope=True,
         repository_root=root,
-        protected_only=not indexed,
+        protected_only=not full_intake,
         state_path=state_path,
         before_start=True,
         ignored_at_start=ignored,

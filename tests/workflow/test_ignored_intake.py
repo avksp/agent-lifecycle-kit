@@ -74,7 +74,7 @@ class IgnoredIntakeTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(self.journal.read_bytes(), b"")
 
-    def test_next_start_requires_the_existing_journal(self):
+    def _add_second_task(self):
         from tests.workflow.helpers import _bind_managed_git_fixture
 
         first = self.state["tasks"][0]
@@ -92,6 +92,9 @@ class IgnoredIntakeTests(unittest.TestCase):
         )
         _bind_managed_git_fixture(self.root, self.state, manifest)
         _write_canonical_fixture(self.path, self.state)
+
+    def test_next_start_requires_the_existing_journal(self):
+        self._add_second_task()
         self.start()
         before = self.path.read_bytes()
         journal = self.journal.read_bytes()
@@ -116,5 +119,93 @@ class IgnoredIntakeTests(unittest.TestCase):
         with self.assertRaises(LifecycleError) as error:
             check_protected_intake(self.root, state, state["tasks"][0], 1, state_path=self.path)
         self.assertEqual(error.exception.code, "plan-manifest-identity-mismatch")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse(self.journal.exists())
+
+    def _keep_hashes_only(self):
+        for key in ("path", "bytes", "sha256"):
+            del self.state["packetSet"][key]
+        for task in self.state["tasks"]:
+            task["packet"] = {"sha256": task["packet"]["sha256"]}
+        _write_canonical_fixture(self.path, self.state)
+
+    def test_hash_only_inventory_accepts_only_verified_ignored_packets(self):
+        from agent_lifecycle.workflow.reviews import build_current_task_change_set
+
+        self._keep_hashes_only()
+        before = self.path.read_bytes()
+        paths = ("extra.txt", "work/workflow/task-packets/extra.json")
+        for name in paths:
+            (self.root / name).write_bytes(b"prior")
+        with self.assertRaises(LifecycleError) as error:
+            self.start()
+        self.assertEqual(error.exception.code, "task-ownership-violation")
+        self.assertEqual({item["path"] for item in error.exception.details["ownership"]["blockers"]}, set(paths))
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse(self.journal.exists())
+        for name in paths:
+            (self.root / name).unlink()
+        self.start()
+        snapshot = build_current_task_change_set(self.path, task_id="WS-01")
+        self.assertEqual(snapshot["allChangedFiles"], [])
+
+    def test_hash_only_inventory_refuses_changed_packet_or_index(self):
+        packet = self.root / self.state["tasks"][0]["packet"]["path"]
+        index = self.root / self.state["packetSet"]["path"]
+        self._keep_hashes_only()
+        before = self.path.read_bytes()
+        for path in (index, packet):
+            with self.subTest(name=path.name):
+                original = path.read_bytes()
+                path.write_bytes(original + b" ")
+                with self.assertRaises(LifecycleError) as error:
+                    self.start()
+                self.assertEqual(error.exception.code, "task-ownership-violation")
+                self.assertIn(
+                    path.relative_to(self.root).as_posix(),
+                    {b["path"] for b in error.exception.details["ownership"]["blockers"]},
+                )
+                self.assertEqual(self.path.read_bytes(), before)
+                self.assertFalse(self.journal.exists())
+                path.write_bytes(original)
+
+    def test_hash_only_inventory_checks_whole_set_binding(self):
+        self._keep_hashes_only()
+        self.state["packetSet"]["packetSetHash"] = "f" * 64
+        _write_canonical_fixture(self.path, self.state)
+        before = self.path.read_bytes()
+        with self.assertRaises(LifecycleError) as error:
+            self.start()
+        self.assertEqual(error.exception.code, "task-snapshot-packet-mismatch")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse(self.journal.exists())
+
+    def test_hash_only_inventory_requires_canonical_sibling_packet(self):
+        self._add_second_task()
+        sibling = self.root / self.state["tasks"][1]["packet"]["path"]
+        self._keep_hashes_only()
+        original = sibling.read_bytes()
+        before = self.path.read_bytes()
+        sibling.write_bytes(original + b" ")
+        with self.assertRaises(LifecycleError) as error:
+            self.start()
+        self.assertEqual(error.exception.code, "task-ownership-violation")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse(self.journal.exists())
+        sibling.write_bytes(original)
+        self.start()
+        self.assertTrue(self.journal.is_file())
+
+    def test_hash_only_packet_proof_never_hides_a_staged_file(self):
+        import subprocess
+
+        name = self.state["packetSet"]["path"]
+        self._keep_hashes_only()
+        subprocess.run(["git", "add", "-f", "--", name], cwd=self.root, check=True)
+        before = self.path.read_bytes()
+        with self.assertRaises(LifecycleError) as error:
+            self.start()
+        self.assertEqual(error.exception.code, "task-ownership-violation")
+        self.assertEqual([b["path"] for b in error.exception.details["ownership"]["blockers"]], [name])
         self.assertEqual(self.path.read_bytes(), before)
         self.assertFalse(self.journal.exists())

@@ -1468,9 +1468,11 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, "task-result-stale-snapshot")
 
     def test_managed_acceptance_allows_disjoint_changes_owned_by_another_plan_task(self) -> None:
+        from agent_lifecycle.workflow import start_execution
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state_path = _write_state(root, phase="RUNNING", max_attempts=2, schema_version=WORKFLOW_STATE_V7)
+            state_path = _write_state(root, phase="READY", max_attempts=2, schema_version=WORKFLOW_STATE_V7)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["tasks"].append(
                 {
@@ -1487,11 +1489,19 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
             # Keep generated workflow storage out of the managed fixture's source change set.
             with (root / ".git/info/exclude").open("a", encoding="utf-8") as exclude:
                 exclude.write(f'\n/{state["storage"]["root"]}/\n')
+            # Establish the native journal before launching beside the accepted task.
+            start_execution(
+                state_path,
+                operation_id="run-owned",
+                expected_revision=1,
+                source_revision=source_revision,
+                reason="fixture",
+            )
             start_task(
                 state_path,
                 task_id="WS-01",
                 operation_id="start-owned",
-                expected_revision=1,
+                expected_revision=2,
                 source_revision=source_revision,
                 reason="launch",
             )
@@ -1506,7 +1516,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
                 state_path,
                 task_id="WS-01",
                 operation_id="result-owned",
-                expected_revision=2,
+                expected_revision=3,
                 source_revision=source_revision,
                 result_path=result_path,
                 reason="done",
@@ -1518,7 +1528,7 @@ class WorkflowTaskExecutionTests(unittest.TestCase):
                 state_path,
                 task_id="WS-01",
                 operation_id="accept-owned",
-                expected_revision=3,
+                expected_revision=4,
                 review_path=review_path,
                 reason="accepted",
             )
