@@ -158,6 +158,16 @@ def evidence_artifact_path(path: Any, attempt: Any) -> str:
     return path.replace("{attempt}", str(attempt))
 
 
+def recorded_rework_identity(task: dict[str, Any], blocker: dict[str, Any]) -> dict[str, Any]:
+    if (
+        blocker.get("attempt") != task["attempt"]
+        or blocker.get("taskId") != task["id"]
+        or blocker.get("result") != task["result"]
+    ):
+        raise LifecycleError("prior-rework-invalid", "Recorded rework does not match the active attempt")
+    return {**blocker["review"], "findingIds": blocker["findingIds"]}
+
+
 def require_artifact_identity(root: Path, identity: dict[str, Any], *, label: str) -> dict[str, Any]:
     path = identity.get("path")
     if not isinstance(path, str):
@@ -206,6 +216,12 @@ def read_archived_receipt(root: Path, item: dict[str, Any]) -> bytes:
 def read_attempt_history(
     state_path: Path, state: dict[str, Any], task: dict[str, Any]
 ) -> list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any] | None]]:
+    return read_attempt_history_at_root(package_root(state_path, state), state, task)
+
+
+def read_attempt_history_at_root(
+    root: Path, state: dict[str, Any], task: dict[str, Any]
+) -> list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any] | None]]:
     verified = []
     history = task.get("attemptHistory", [])
     if not isinstance(history, list):
@@ -213,7 +229,6 @@ def read_attempt_history(
     max_attempts = _max_task_attempts(state)
     if len(history) > max_attempts - 1:
         raise LifecycleError("task-attempt-history-invalid", "task attemptHistory exceeds the attempt budget")
-    root = package_root(state_path, state)
     current_attempt = _task_attempt(task)
     history_start = task.get("attemptHistoryStart", 1)
     if (
@@ -285,6 +300,13 @@ def next_available_attempt(
     for attempt in range(current + 1, max_attempts + 1):
         if not attempt_artifacts_exist(state_path, state, task, attempt):
             return attempt
+        # Only the first slot of a new plan may skip occupied paths.
+        if current:
+            raise LifecycleError(
+                "task-attempt-output-conflict",
+                "Next attempt would leave a gap in the archived history",
+                {"attempt": attempt, "maxTaskAttempts": max_attempts},
+            )
     raise LifecycleError(
         "task-attempt-output-conflict",
         f"task {task.get('id')} has no unoccupied attempt artifact path",

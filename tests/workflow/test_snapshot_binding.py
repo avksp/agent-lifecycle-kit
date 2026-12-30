@@ -226,7 +226,7 @@ class SnapshotBindingTests(unittest.TestCase):
         self.assertEqual(review, evidence[0])
         self.assertEqual(review["snapshotHash"], snapshot["snapshotHash"])
         task["evidenceIds"] = []
-        self.assertEqual(_historical_product(root, state, task, state, task, result, []), review)
+        self.assertEqual(_historical_product(path, state, task, state, task, result, []), review)
         product.write_text("two", encoding="utf-8")
         with self.assertRaises(LifecycleError) as error:
             validate_task_result(state, task, result, identity, repository_root=root)
@@ -256,7 +256,7 @@ class SnapshotBindingTests(unittest.TestCase):
             "snapshot": lambda: build_current_task_change_set(path, task_id=task["id"]),
             "review": lambda: validate_task_result(state, task, result, identity, repository_root=root),
             "audit": lambda: _validate_result_with_snapshot(state, task, result, identity, root, []),
-            "historical": lambda: _historical_product(root, state, task, state, task, result, []),
+            "historical": lambda: _historical_product(path, state, task, state, task, result, []),
         }
         with patch("agent_lifecycle.changesets.snapshot.capture_managed_task_change_set") as capture:
             capture.side_effect = AssertionError("product capture before checking the adopted inventory")

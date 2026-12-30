@@ -585,6 +585,12 @@ See [workflow completeness and recovery](workflow-completeness.md) for the full 
   then resume only after the matching receipt is present. Both operations bind
   run, plan and source lineage and use the normal revision/idempotency checks.
 - `agent-lifecycle workflow task-start`: open a bounded task attempt.
+  In a single checkout, managed workflows before state v7 check declared
+  `writes` against Git ignore rules. An ignored untracked path causes
+  `task-write-not-observable` before an attempt is recorded. Declare exact
+  output paths. A directory check cannot predict exclusions inside it.
+  Keep private data out of the index. Managed v7 snapshots include ignored
+  task outputs.
   For a managed task, use `--source-worktree PATH` to select a separate linked
   Git worktree of the same repository at the frozen revision. Relative paths
   start at the workflow package root. The selection belongs to this attempt.
@@ -593,6 +599,21 @@ See [workflow completeness and recovery](workflow-completeness.md) for the full 
   descriptor, capability-manifest and project-profile inputs to adopt a fully
   bound execution strategy. The transition recomputes every digest and blocks
   stale or incomplete inputs before mutation.
+- Run `agent-lifecycle workflow task-preflight --state "$STATE" --task WS-01 --path work/cmd.log`
+  before starting a managed task and again before expensive checks while it is
+  running. Repeat `--path` for planned controller files. Use `--review PATH` to
+  compare the planned review location with the attempt template. Check
+  `forecast.conflicts` even on exit 0. The forecast grants no write access.
+  After plan replacement, check `priorReworkFindingIds` for all required IDs.
+  `priorReworkSources` groups them by review, audit only and unknown origin.
+  On scope failure, inspect `details.ownership.blockers` and `details.priorReworkFindingIds`.
+  When the archived records can be verified, `details.priorReworkSources`
+  also shows where the required IDs came from.
+  A plain log outside task writes can block a shared checkout. Include product
+  logs in the task snapshot. A typed receipt still requires validation.
+  For v7 plans supporting linked sources, use `task-start --source-worktree PATH`
+  with a registered checkout at the frozen revision to separate controller
+  files from product changes. Ignored files in the product still count.
 - `agent-lifecycle workflow task-snapshot`: compute the current task-scoped
   Git file set and content digests without changing workflow state. Put the
   returned `claim` object in the task result before `task-result`. Add the

@@ -28,6 +28,7 @@ from agent_lifecycle.workflow.artifacts import (
     package_root,
     validate_attempt_history,
 )
+from agent_lifecycle.workflow.authority_ownership import verified_authority_paths
 from agent_lifecycle.workflow.gates import record_gate_receipts, validate_controller_gates
 from agent_lifecycle.workflow.immutable_input import evaluate_task_admission, is_unadopted_ordinary_context
 from agent_lifecycle.workflow.model_usage import validate_attempt_model_route
@@ -62,18 +63,10 @@ def start_task(
     """Start one dependency-ready task with optional exact strategy authority."""
 
     state = load_for_update(state_path, operation_id=operation_id, expected_revision=expected_revision)
-    if state["phase"] not in {"RUNNING", "REMEDIATING"}:
-        raise LifecycleError("invalid-phase", f"cannot start task from phase {state['phase']}")
-    require_source_and_authorization(state, source_revision)
-    task = find_task(state, task_id)
-    if task.get("status") not in {"READY", "REWORK"}:
-        raise LifecycleError("invalid-task-status", f"task {task_id} is not launchable")
-    _require_dependencies_accepted(state, task)
-    _require_parallel_capacity(state)
-    validate_attempt_history(state_path, state, task)
-    _validate_task_authority_paths(state_path, state)
-    attempt = next_available_attempt(state_path, state, task)
+    task, attempt = _launchable_task(state_path, state, task_id, source_revision, None)
     root = package_root(state_path, state)
+    if source_worktree is not None:
+        verified_authority_paths(root, state_path, state, set(), check_grant=True)
     a5_decision = None
     manifest = None
     if not is_unadopted_ordinary_context(state, task, immutable_input_request):
@@ -111,6 +104,8 @@ def start_task(
         except LifecycleError:
             raise LifecycleError("decision-research-review-invalid", "Decision research review is invalid") from None
 
+    # Keep the on-disk task identities for intake while preparing the new strategy.
+    intake_state = {**state, "tasks": [dict(item) for item in state["tasks"]]}
     clear_task_risk_profile(task)
     _clear_task_execution_strategy(task)
     risk_profile: dict[str, Any] | None = None
@@ -150,7 +145,15 @@ def start_task(
         operation_id=operation_id,
         attempt=attempt,
     )
-    check_protected_intake(root, state, task, attempt)
+    check_protected_intake(
+        root,
+        intake_state,
+        task,
+        attempt,
+        state_path=state_path if source_worktree is None else None,
+    )
+    diagnostics: dict[str, Any] = {}
+    _forecast_start(diagnostics, root, manifest, task, attempt, source_worktree)
     _mark_task_running(state, task, attempt, reason)
     _pin_start_git_metadata(task, root)
     if a5_decision is not None:
@@ -182,7 +185,46 @@ def start_task(
         event_type="task-started",
         payload=payload,
     )
-    return status(state_path)
+    return {**status(state_path), **diagnostics}
+
+
+def _forecast_start(
+    diagnostics: dict[str, Any] | None,
+    root: Path,
+    manifest: dict[str, Any] | None,
+    task: dict[str, Any],
+    attempt: int,
+    source_worktree: Path | None,
+) -> None:
+    if diagnostics is not None and manifest is not None and task.get("evidenceIds") and source_worktree is None:
+        from agent_lifecycle.workflow.evidence_forecast import forecast_outputs
+
+        try:
+            forecast = forecast_outputs(root, manifest, task, attempt, extra_paths=[], review_path=None, linked=False)
+        except LifecycleError as exc:
+            diagnostics["outputForecast"] = {"unavailable": exc.code}
+        else:
+            if forecast["conflicts"]:
+                diagnostics["outputForecast"] = forecast
+
+
+def _launchable_task(
+    state_path: Path, state: dict[str, Any], task_id: str, source_revision: str, expected_attempt: int | None
+) -> tuple[dict[str, Any], int]:
+    if state["phase"] not in {"RUNNING", "REMEDIATING"}:
+        raise LifecycleError("invalid-phase", f"cannot start task from phase {state['phase']}")
+    require_source_and_authorization(state, source_revision)
+    task = find_task(state, task_id)
+    if task.get("status") not in {"READY", "REWORK"}:
+        raise LifecycleError("invalid-task-status", f"task {task_id} is not launchable")
+    _require_dependencies_accepted(state, task)
+    _require_parallel_capacity(state)
+    validate_attempt_history(state_path, state, task)
+    _validate_task_authority_paths(state_path, state)
+    attempt = next_available_attempt(state_path, state, task)
+    if expected_attempt is not None and attempt != expected_attempt:
+        raise LifecycleError("task-attempt-output-conflict", "Next attempt would leave a gap in the archived history")
+    return task, attempt
 
 
 def _pin_start_git_metadata(task: dict[str, Any], root: Path) -> None:

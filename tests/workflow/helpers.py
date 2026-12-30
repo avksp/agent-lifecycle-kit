@@ -155,11 +155,7 @@ def _write_state(
     return path
 
 
-def _initialize_managed_git_state(
-    root: Path, state_path: Path, *, max_attempts: int = 2, linked: bool = False, descriptor: dict | None = None
-) -> str:
-    """Turn a lightweight workflow fixture into a managed Git-backed state."""
-
+def _initialize_git_baseline(root: Path) -> str:
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
     subprocess.run(["git", "config", "user.email", "tests@example.invalid"], cwd=root, check=True)
     subprocess.run(["git", "config", "user.name", "ALK Tests"], cwd=root, check=True)
@@ -169,13 +165,21 @@ def _initialize_managed_git_state(
     source.write_text("value = 1\n", encoding="utf-8")
     subprocess.run(["git", "add", ".gitignore", "src/example.py"], cwd=root, check=True)
     subprocess.run(["git", "commit", "-qm", "fixture baseline"], cwd=root, check=True)
-    revision = subprocess.run(
+    return subprocess.run(
         ["git", "rev-parse", "HEAD"],
         cwd=root,
         check=True,
         capture_output=True,
         text=True,
     ).stdout.strip()
+
+
+def _initialize_managed_git_state(
+    root: Path, state_path: Path, *, max_attempts: int = 2, linked: bool = False, descriptor: dict | None = None
+) -> str:
+    """Turn a lightweight workflow fixture into a managed Git-backed state."""
+
+    revision = _initialize_git_baseline(root)
     state = json.loads(state_path.read_text(encoding="utf-8"))
     state["sourceRevision"] = revision
     state["budgets"]["remediationMode"] = "ask"

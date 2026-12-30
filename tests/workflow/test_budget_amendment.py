@@ -37,10 +37,9 @@ from tests.contracts.test_operator_signature import envelope, inventory, policy
 from tests.workflow.helpers import (
     _bind_managed_git_fixture,
     _budget_policy,
-    _initialize_managed_git_state,
+    _initialize_git_baseline,
     _model_usage_receipt,
     _write_canonical_fixture,
-    _write_state,
 )
 from tests.workflow.test_authorization import _receipt
 from tests.workflow.test_plan_adoption import _write_authority_bundle
@@ -53,9 +52,7 @@ class BudgetAmendmentTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(chdir(self.root))
-        fixture_path = _write_state(self.root, phase="RUNNING")
-        self.source = _initialize_managed_git_state(self.root, fixture_path)
-        fixture_path.unlink()
+        self.source = _initialize_git_baseline(self.root)
         self.signature = "work/decision.signature.json"
         self.journal, self.store = self._store()
         self.delta = {"maxBillableTokens": 1050, "maxInvocations": 4}
@@ -69,14 +66,26 @@ class BudgetAmendmentTests(unittest.TestCase):
         self.state_path = self.root / "work/controller.json"
         initialize_workflow_state(self.state_path, package_id="package", run_id="run", package_root="..")
         manifest_path = _write_authority_bundle(self.root, kind="integrity")
+        # Only the canonical plan is part of this run. Declare the four controller inputs before signing.
+        (self.root / "plans/package/plan.manifest.json").unlink()
         manifest = read_json_object(manifest_path)
+        signature = manifest_path.with_name("operator-freeze-signature.json")
+        manifest["leadOwned"] = [
+            {"path": path, "reason": "operator input"}
+            for path in (
+                signature.relative_to(self.root).as_posix(),
+                "work/grant.json",
+                "work/grant.json.operator-signature.json",
+                "work/risk-profile.json",
+            )
+        ]
         manifest["orchestration"].update(maxTaskAttempts=3, remediationMode="ask")
         manifest["baseRevision"] = {"sha": self.source, "ref": "fixture"}
         manifest["operatorSignaturePolicy"] = policy()
         manifest["operatorSignatureAuthority"] = operator_authority_marker(manifest["operatorSignaturePolicy"])
         manifest["packageIntegrity"]["allowedUnlistedFiles"].append("operator-freeze-signature.json")
         _write_canonical_fixture(manifest_path, manifest)
-        _write_canonical_fixture(manifest_path.with_name("operator-freeze-signature.json"), envelope(manifest))
+        _write_canonical_fixture(signature, envelope(manifest))
         _write_canonical_fixture(
             manifest_path.with_name("plan.lock.json"), build_plan_lock_v2(manifest, repository_root=self.root)
         )

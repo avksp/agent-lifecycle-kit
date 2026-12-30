@@ -201,6 +201,7 @@ def _validate_authorization_history(
     state: dict[str, Any],
     events: Iterable[dict[str, Any]],
     *,
+    execution_records: list[tuple[dict, dict]] | None = None,
     strict_native: bool = False,
 ) -> tuple[set[str], dict[str, Any] | None, dict[str, Any] | None]:
     used_ids: set[str] = set()
@@ -243,6 +244,8 @@ def _validate_authorization_history(
                 raise LifecycleError("invalid-workflow-event-log", "Recorded execution authorization ID differs")
             if not initial:
                 _require_renewal_predecessor(payload, receipt, latest, execution_id, strict_native=strict_native)
+            if execution_records is not None:
+                execution_records.append((event, receipt))
             latest, latest_receipt, execution_id = event, receipt, actual
             if strict_native and actual in used_ids:
                 raise LifecycleError("invalid-workflow-event-log", "Repeated authorization ID")
@@ -343,6 +346,7 @@ def verify_current_execution_grant(
     events: Iterable[dict[str, Any]],
     *,
     failure_code: str,
+    execution_records: list[tuple[dict, dict]] | None = None,
 ) -> dict[str, Any]:
     """Verify historical identity on a complete validated snapshot held by the caller.
 
@@ -351,7 +355,9 @@ def verify_current_execution_grant(
     if state.get("schemaVersion") != WORKFLOW_STATE_V7 or not require_operator_authority(state, state=True):
         raise LifecycleError(failure_code, "A signed native v7 execution grant is required")
     grant = require_consumed_execution_grant(state, failure_code=failure_code)
-    _, latest, receipt = _validate_authorization_history(root, state, events, strict_native=True)
+    _, latest, receipt = _validate_authorization_history(
+        root, state, events, strict_native=True, execution_records=execution_records
+    )
     if receipt is None:
         raise LifecycleError(failure_code, "Execution grant has no consuming event")
     latest = _require_current_predecessor(state, receipt, latest, failure_code=failure_code)

@@ -285,6 +285,10 @@ def _dispatch_source_usage_prepare(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _dispatch_workflow_task(args: argparse.Namespace, state_path: Path) -> dict[str, Any]:
+    if args.workflow_command == "task-preflight":
+        from agent_lifecycle.workflow.task_preflight import inspect_task_outputs
+
+        return inspect_task_outputs(state_path, args.task, extra_paths=args.path, review_path=args.review)
     if args.workflow_command == "task-snapshot":
         return _dispatch_task_snapshot(args, state_path)
     if args.workflow_command == "cancel":
