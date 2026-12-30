@@ -22,6 +22,7 @@ from agent_lifecycle.contracts.ownership_paths import (
     is_under_authority_path,
     normalize_authority_path,
     observed_authority_paths,
+    ownership_comparisons,
 )
 from agent_lifecycle.contracts.paths import normalize_repo_path, read_stable_repository_file
 
@@ -172,6 +173,18 @@ def capture_release_change_set(
     return current
 
 
+def _in_write_scope(
+    root: Path, path: str, authority: list[str], expected_root_identity: tuple[int, int] | None
+) -> bool:
+    if expected_root_identity is not None:
+        return any(
+            is_under_authority_path(path, prefix, operation_root=root, expected_root_identity=expected_root_identity)
+            for prefix in authority
+        )
+    with ownership_comparisons(root) as compare:
+        return any(compare(path, prefix) for prefix in authority)
+
+
 def capture_selected_task_change_set(
     root: Path,
     baseline_sha: str,
@@ -192,19 +205,7 @@ def capture_selected_task_change_set(
     scoped = (
         all_changed
         if authority == all_changed
-        else [
-            path
-            for path in all_changed
-            if any(
-                is_under_authority_path(
-                    path,
-                    prefix,
-                    operation_root=root,
-                    expected_root_identity=expected_root_identity,
-                )
-                for prefix in authority
-            )
-        ]
+        else [path for path in all_changed if _in_write_scope(root, path, authority, expected_root_identity)]
     )
     transitions: list[dict[str, Any]] = []
     current_entries: list[dict[str, Any]] = []

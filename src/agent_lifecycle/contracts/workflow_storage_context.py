@@ -192,6 +192,7 @@ class StorageOperation:
                 "workflow-storage-deadline-exceeded",
                 "Storage cooperative I/O deadline exceeded",
                 {
+                    "deadlineSource": "StorageOperation.check",
                     "elapsedSeconds": self.elapsed_seconds,
                     "publications": list(
                         self.publications,

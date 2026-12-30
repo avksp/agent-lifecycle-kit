@@ -300,6 +300,32 @@ def _registered_paths(state):
 
 
 class PlanOwnershipTest(unittest.TestCase):
+    def test_windows_scope_comparisons_hold_one_parent_per_path(self):
+        from unittest.mock import patch
+
+        from agent_lifecycle.contracts import ownership_paths as paths
+        from agent_lifecycle.workflow.plan_ownership import _path_ownership
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            scopes = {"forbidden": [f"other{i}" for i in range(100)], "task": ["src"]}
+            name = "src/file.py"
+            with patch.object(paths, "_WINDOWS", False):
+                expected = _path_ownership(name, scopes, root)
+            self.assertEqual(expected["category"], "task")
+            with (
+                patch.object(paths, "_WINDOWS", True),
+                patch.object(paths, "_parent", wraps=paths._parent) as opened,
+                patch.object(paths, "_filesystem_identity", wraps=paths._filesystem_identity) as leaf,
+            ):
+                for count in (1, 2):
+                    self.assertEqual(_path_ownership(name, scopes, root), expected)
+                    self.assertEqual(opened.call_count, count)
+                    self.assertEqual(leaf.call_count, 200 * count)
+                scopes["forbidden"].append("src")
+                self.assertEqual(_path_ownership(name, scopes, root)["category"], "forbidden")
+
     def test_typed_receipt_path_matches_current_attempt_only(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
             _, _, command, *_ = _audit_inputs(

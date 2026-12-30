@@ -19,6 +19,59 @@ from agent_lifecycle.contracts import LifecycleError  # noqa: E402
 
 
 class OwnershipTests(unittest.TestCase):
+    def test_report_reuses_only_the_held_parent_and_rechecks_each_leaf(self) -> None:
+        from unittest.mock import patch
+
+        from agent_lifecycle.contracts import ownership_paths as paths
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            names = [f"src/file{i}" for i in range(52)]
+            policy = {"forbiddenWrites": ["docs", "tests"], "workstreams": [{"id": "WS-01", "writes": ["src"]}]}
+            with patch.object(paths, "_WINDOWS", False):
+                expected = build_ownership_report_from_manifest(policy, names, repository_root=root)
+            with (
+                patch.object(paths, "_WINDOWS", True),
+                patch.object(paths, "_parent", wraps=paths._parent) as opened,
+                patch.object(paths, "_filesystem_identity", wraps=paths._filesystem_identity) as leaf,
+            ):
+                for n in (1, 2):
+                    self.assertEqual(
+                        build_ownership_report_from_manifest(policy, names, repository_root=root), expected
+                    )
+                    self.assertEqual(opened.call_count, n)
+                    self.assertEqual(leaf.call_count, n * 52 * 2 * 2)
+
+    def test_comparison_parent_exit_failure_aborts_report(self) -> None:
+        from contextlib import contextmanager
+        from unittest.mock import patch
+
+        from agent_lifecycle.contracts import ownership_paths as paths
+
+        original = paths._parent
+
+        @contextmanager
+        def broken(*args, **kwargs):
+            with original(*args, **kwargs) as held:
+                yield held
+            raise FileNotFoundError("binding changed on exit")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            for forbidden in (["src/missing"], ["src/missing", "other"]):
+                with (
+                    self.subTest(forbidden=forbidden),
+                    patch.object(paths, "_WINDOWS", True),
+                    patch.object(paths, "_parent", broken),
+                    self.assertRaises(LifecycleError) as raised,
+                ):
+                    build_ownership_report_from_manifest(
+                        {"forbiddenWrites": forbidden}, ["src/a", "src/b"], repository_root=root
+                    )
+                self.assertEqual(raised.exception.code, "filesystem-policy-unavailable")
+
     def test_conflicting_declarations_block_an_empty_ownership_report(self) -> None:
         with self.assertRaises(LifecycleError) as raised:
             build_ownership_report_from_manifest(

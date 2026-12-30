@@ -62,6 +62,12 @@ def _main(raw_argv: list[str]) -> int:
         require_known_arguments(args, remainder)
         payload = dispatch(args, remainder)
     except LifecycleError as exc:
+        if exc.code == "workflow-storage-deadline-exceeded":
+            # Only use parser-defined command choices, never positional or option values.
+            stage = args.command
+            if stage in {"audit", "workflow"}:
+                stage = f"{stage} {getattr(args, stage + '_command')}"
+            exc.details.update(commandStage=stage, commandElapsedSeconds=time.monotonic() - started)
         _write(exc.to_json())
         return 2
     except Exception as exc:  # noqa: BLE001 - the root boundary must redact unknown failures
