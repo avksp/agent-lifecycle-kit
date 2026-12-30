@@ -165,6 +165,9 @@ class RetainedResultRegistrationTests(unittest.TestCase):
         if worker is not None:
             manifest.update(state["writePolicy"])
             manifest["workstreams"].append({key: sibling[key] for key in ("id", "owner", "writes", "dependsOn")})
+            state["packetSet"]["packetSetHash"] = canonical_digest(
+                {"packets": {t["id"]: t["packet"]["sha256"] for t in state["tasks"]}}
+            )
             _git(root, "worktree", "add", "-q", "--detach", str(worker), state["sourceRevision"])
         if drift == "package":
             manifest["package"]["id"] = "different"
