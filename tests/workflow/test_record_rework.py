@@ -194,9 +194,18 @@ class RecordedReworkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
             self._record_and_replace(Path.cwd(), 4, audit_only=True)
 
-    def _record_and_replace(self, root, version, *, audit_only=False, blocked=False, approval=False, dependent=False):
+    def _record_and_replace(
+        self, root, version, *, audit_only=False, blocked=False, approval=False, dependent=False, expanded_rework=False
+    ):
         state, manifest, command, opts, name, audit, revision = _audit_inputs(
-            self, root, False, typed=True, visible_state=version, approval=approval, dependent=dependent
+            self,
+            root,
+            False,
+            typed=True,
+            visible_state=version,
+            approval=approval,
+            dependent=dependent,
+            expanded_rework=expanded_rework,
         )
         original = load_state(state)
         path = root / name
@@ -227,6 +236,7 @@ class RecordedReworkTests(unittest.TestCase):
             self.assertEqual((state.read_bytes(), journal.read_bytes()), before)
 
         refuse(request, "task-rework-verdict-required")
+        review_ids = ["F1", "F2", "F3"] if expanded_rework else ["F1"]
         if audit_only:
             # Submit a complete review but omit a required receipt from the audit.
             index = command.index("--evidence")
@@ -235,8 +245,12 @@ class RecordedReworkTests(unittest.TestCase):
         else:
             review = json.loads(path.read_bytes())
             review.update(
-                verdict="REWORK", findings=[{"id": "F1", "status": "open", "severity": "HIGH", "message": "fix"}]
+                verdict="REWORK",
+                findings=[{"id": key, "status": "open", "severity": "HIGH", "message": "fix"} for key in review_ids],
             )
+            if expanded_rework:
+                for i, check in enumerate(review["acceptanceChecks"]):
+                    check.update(status="FAIL", findingIds=[review_ids[i % len(review_ids)]])
             path.write_bytes(canonical_bytes(review) + b"\n")
         rc, info = _run_cli(command)
         self.assertEqual(rc, 0, info)
@@ -250,7 +264,8 @@ class RecordedReworkTests(unittest.TestCase):
             report.pop("reportDigest")
             report["reportDigest"] = canonical_digest(report)
             audit_path.write_bytes(canonical_bytes(report) + b"\n")
-        ids = sorted({f["id"] for f in report["findings"] if f["status"] == "open"} | (set() if audit_only else {"F1"}))
+        audit_ids = {f["id"] for f in report["findings"] if f["status"] == "open"}
+        ids = sorted(audit_ids if audit_only else audit_ids.union(review_ids))
         self.assertGreater(len(ids), 0 if audit_only else 1)
         with patch("agent_lifecycle.workflow.task_transitions.task_implementation_audit_required", return_value=True):
             refuse(request, "task-rework-verdict-required" if audit_only else "implementation-audit-required")

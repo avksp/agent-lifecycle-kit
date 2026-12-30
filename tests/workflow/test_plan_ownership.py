@@ -90,6 +90,7 @@ def _prepare(
     before_start=None,
     worker=None,
     approval=False,
+    expanded_rework=False,
     signed=False,
     advisory=False,
     dependent=False,
@@ -102,7 +103,7 @@ def _prepare(
     git("init", "-q")
     git("config", "user.name", "ALK fixture")
     git("config", "user.email", "test@example.invalid")
-    paths = [f"src/file{n}.py" for n in range(5)]
+    paths = [f"src/file{n}.py" for n in range(8 if expanded_rework else 5)]
     (root / "src").mkdir()
     for path in paths:
         (root / path).write_text("value = 1\n")
@@ -138,6 +139,14 @@ def _prepare(
                 },
             }
         )
+    if expanded_rework:
+        owner = manifest["workstreams"][0]
+        for i in range(3, 7):
+            ac, ev = f"AC-0{i}", f"EV-0{i}"
+            manifest["acceptance"]["criteria"].append({"id": ac, "requirementIds": ["REQ-01"], "evidenceIds": [ev]})
+            owner["acceptanceIds"].append(ac)
+            owner["evidenceIds"].append(ev)
+            manifest["finalAuditGates"].append(f"[{ac}|{ev}] criterion {i}")
     if typed:
         manifest.setdefault("validation", {})["commands"] = ["python3 -m unittest"]
         manifest["acceptance"]["evidence"] = [
@@ -246,6 +255,7 @@ def _audit_inputs(
     evidence_dir="work",
     remediation=False,
     approval=False,
+    expanded_rework=False,
     dependent=False,
 ):
     state, mpath, paths, rev, task, s, common = _prepare(
@@ -258,6 +268,7 @@ def _audit_inputs(
         remediation=remediation,
         dependent=dependent,
         approval=approval,
+        expanded_rework=expanded_rework,
         signed=signed,
     )
     if legacy in {"paths", "scoped"}:

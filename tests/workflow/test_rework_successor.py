@@ -27,7 +27,7 @@ class SuccessorTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(contextlib.chdir(self.enterContext(tempfile.TemporaryDirectory())))
         self.root = Path.cwd()
-        test_record_rework.RecordedReworkTests()._record_and_replace(self.root, 4, approval=True)
+        test_record_rework.RecordedReworkTests()._record_and_replace(self.root, 4, approval=True, expanded_rework=True)
         self.path = self.root / "run.state.json"
         self.opts = ["--state", str(self.path), "--task", "WS-01"]
         grant = _receipt(load_state(self.path))
@@ -77,7 +77,7 @@ class SuccessorTests(unittest.TestCase):
         exclude.write_text("/work/audit.json\n")
         before = self.path.read_bytes(), (self.root / "events.jsonl").read_bytes()
         response = self.cli("workflow", "task-preflight", *self.opts)
-        self.assertEqual(response["priorReworkSources"]["review"], ["F1"])
+        self.assertEqual(response["priorReworkSources"]["review"], ["F1", "F2", "F3"])
         receipt = self.root / "work/EV-01.json"
         original = receipt.read_bytes()
         receipt.write_bytes(original + b" ")
@@ -97,9 +97,9 @@ class SuccessorTests(unittest.TestCase):
     def test_accept_and_finalize(self):
         preflight = self.cli("workflow", "task-preflight", *self.opts)
         sources = preflight["priorReworkSources"]
-        self.assertEqual(sources["review"], ["F1"])
+        self.assertEqual(sources["review"], ["F1", "F2", "F3"])
         self.assertEqual(sources["unattributed"], [])
-        self.assertEqual(len(sources["auditOnly"]), 1)
+        self.assertEqual(len(sources["auditOnly"]), 7)
         start_task(self.path, task_id="WS-01", **self.args("start2"))
         state = load_state(self.path)
         task = state["tasks"][0]
@@ -107,7 +107,7 @@ class SuccessorTests(unittest.TestCase):
         self.assertEqual(running["priorReworkSources"], sources)
         self.assertEqual(running["priorReworkFindingIds"], task["priorReworkFindingIds"])
         snapshot = self.cli("workflow", "task-snapshot", *self.opts)
-        self.assertEqual(snapshot["changedFiles"], [f"src/file{i}.py" for i in range(5)])
+        self.assertEqual(snapshot["changedFiles"], [f"src/file{i}.py" for i in range(8)])
         result = _fresh_result(self.root, self.path, attempt=1)
         result["taskPacketHash"] = task["packet"]["sha256"]
         rp = "work/revised/WS-01/attempt-1/task-result.json"
@@ -145,14 +145,18 @@ class SuccessorTests(unittest.TestCase):
         ]
         before = self.path.read_bytes(), (self.root / "events.jsonl").read_bytes()
         original = (self.root / review_path).read_bytes()
-        missing = sources["auditOnly"][0]
-        review["findings"] = [item for item in review["findings"] if item["id"] != missing]
-        (self.root / review_path).write_bytes(canonical_bytes(review) + b"\n")
-        code, refused = _run_cli(audit_args)
-        self.assertEqual(code, 0, refused)
-        self.assertNotEqual(refused["status"], "PASS")
-        self.assertIn("prior-rework-unresolved", {b["code"] for b in refused["blockers"]})
-        self.assertEqual((self.path.read_bytes(), (self.root / "events.jsonl").read_bytes()), before)
+        required = task["priorReworkFindingIds"]
+        self.assertEqual(len(required), 10)
+        self.assertCountEqual(required, sources["review"] + sources["auditOnly"])
+        for missing in required:
+            with self.subTest(missing=missing):
+                incomplete = {**review, "findings": [item for item in review["findings"] if item["id"] != missing]}
+                (self.root / review_path).write_bytes(canonical_bytes(incomplete) + b"\n")
+                code, refused = _run_cli(audit_args)
+                self.assertEqual(code, 0, refused)
+                self.assertEqual(refused["status"], "FAIL")
+                self.assertIn("prior-rework-unresolved", {b["code"] for b in refused["blockers"]})
+                self.assertEqual((self.path.read_bytes(), (self.root / "events.jsonl").read_bytes()), before)
         (self.root / review_path).write_bytes(original)
         report = self.cli(
             *audit_args,
