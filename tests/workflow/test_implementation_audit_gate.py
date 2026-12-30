@@ -35,6 +35,35 @@ from tests.audit.test_implementation_audit import _write_bundle, _write_result_r
 
 
 class ImplementationAuditEvidenceGateTests(unittest.TestCase):
+    def test_git_evidence_reads_share_isolation_and_resource_limits(self) -> None:
+        from unittest.mock import patch
+
+        from agent_lifecycle.workflow import audit_evidence as evidence
+
+        root = Path("checkout")
+        for linked in (False, True):
+            prefix = ["git", "--git-dir=.git", "--work-tree=."] if linked else ["git"]
+            with self.subTest(linked=linked), patch.object(evidence, "run_bounded_command") as run:
+                run.return_value = subprocess.CompletedProcess([], 0, b"a b\x00one\ntwo\x00")
+                self.assertEqual(evidence._tracked_evidence_paths(root, linked=linked), {"a b", "one\ntwo"})
+                run.assert_called_once_with(
+                    [*prefix, "ls-files", "-z", "--cached"],
+                    cwd=root,
+                    max_stdout_bytes=8_388_608,
+                    timeout_seconds=20,
+                    isolate_git_environment=True,
+                )
+        with patch.object(evidence, "run_bounded_command") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, b"a" * 64 + b"\n")
+            self.assertEqual(evidence._current_git_commit(root), "a" * 64)
+            run.assert_called_once_with(
+                ["git", "rev-parse", "--verify", "HEAD"],
+                cwd=root,
+                max_stdout_bytes=128,
+                timeout_seconds=20,
+                isolate_git_environment=True,
+            )
+
     def test_exact_receipts_cover_each_id_and_current_references(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
