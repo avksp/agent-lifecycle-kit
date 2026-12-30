@@ -121,7 +121,29 @@ def _usage(*records: dict) -> dict:
 
 
 def _stream(stdout: bytes, session: str, message: str, text: str) -> dict:
-    events = parse_bounded_jsonl_objects(stdout, strict=True, max_events=3)
+    try:
+        events = parse_bounded_jsonl_objects(stdout, strict=True, max_events=3)
+    except LifecycleError as error:
+        # A successful export can omit a retry present in stdout. Never remove it to admit the answer.
+        if error.code == "usage-event-limit-exceeded":
+            prefix = b"\n".join(stdout.split(b"\n", 2)[:2])
+            first = parse_bounded_jsonl_objects(prefix, strict=True, max_events=2)
+            if (
+                len(first) == 2
+                and first[0].get("type") == "step_start"
+                and first[1].get("type") == "retry"
+                and first[0].get("sessionID") == first[1].get("sessionID") == session
+                and isinstance(part := first[0].get("part"), dict)
+                and part.get("type") == "step-start"
+                and part.get("sessionID") == session
+                and part.get("messageID") == first[1].get("messageID") == message
+            ):
+                raise LifecycleError(
+                    error.code,
+                    "OpenCode reported an internal retry. Preserve the capture and reconcile usage before another call.",
+                    {"reasonCode": "OPENCODE_RETRY_OBSERVED"},
+                ) from None
+        raise
     _require(stdout.endswith(b"\n") and len(events) == 3)
     ids = set()
     for event, kind, extra in zip(

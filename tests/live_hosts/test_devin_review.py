@@ -288,6 +288,31 @@ class CaptureTests(unittest.TestCase):
         self.stdout = b"".join(canonical_bytes(e) + b"\n" for e in self.events)
         self.pin = self.receipt()._replace(session=sha256_hex(b"ses_synthetic1"))
 
+    def test_opencode_internal_retry_cannot_be_imported_as_one_review(self):
+        self.opencode_case()
+        retry = dict(type="retry", sessionID="ses_synthetic1", messageID="msg_1", attempt=2, error={"status": 429})
+        for event, expected in (
+            (retry, {"reasonCode": "OPENCODE_RETRY_OBSERVED"}),
+            (dict(retry, sessionID="ses_other"), {}),
+            (dict(retry, messageID="msg_other"), {}),
+            (dict(retry, type="other"), {}),
+        ):
+            with self.subTest(event=event):
+                self.events.insert(1, event)
+                self.repin_opencode()
+                self.events.pop(1)
+                with self.assertRaises(LifecycleError) as caught:
+                    self.observe()
+                self.assertEqual(caught.exception.code, "usage-event-limit-exceeded")
+                self.assertEqual(caught.exception.details, expected)
+
+        self.events[0]["part"]["messageID"] = "msg_other"
+        self.events.insert(1, retry)
+        self.repin_opencode()
+        with self.assertRaises(LifecycleError) as caught:
+            self.observe()
+        self.assertEqual(caught.exception.details, {})
+
     def test_opencode_error_requires_bound_failure_and_exact_event(self):
         argv = [sys.executable, "-I", "-S", "-c", "raise SystemExit(1)"]
         digest = command_identity_hash(argv)

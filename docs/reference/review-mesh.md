@@ -101,6 +101,13 @@ applies to `provider.free-limit` with status 429 and a nonnegative integer
 uses complete JSONL events up to 64 KiB and ignores message text. Other errors
 keep their original diagnostics. Neither signal produces a review verdict.
 
+A single OpenCode process may repeat a provider request after HTTP 429.
+The session export can omit the retry even on success. Keep the original
+JSONL stream. If a matching `retry` follows `step_start` and exceeds the
+single-response event limit, ALK reports `OPENCODE_RETRY_OBSERVED`.
+Preserve the attempt, reconcile available usage and leave missing counts
+unknown. Do not relaunch or import the export alone.
+
 The host provides canonical author and reviewer routes and isolated runners
 with the procedures installed. Before approving the journal operation,
 call `ReviewEngines.select` with the repository root, reviewer route and
