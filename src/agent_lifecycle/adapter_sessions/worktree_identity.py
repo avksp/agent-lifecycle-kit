@@ -137,6 +137,7 @@ def _git_bytes(root: Path, args: list[str], deadline: float) -> bytes:
             cwd=root,
             timeout_seconds=remaining,
             max_stdout_bytes=MAX_GIT_CAPTURE_BYTES,
+            isolate_git_environment=True,
         )
     except (OSError, LifecycleError) as exc:
         raise LifecycleError(

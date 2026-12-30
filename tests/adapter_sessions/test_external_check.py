@@ -20,6 +20,38 @@ FIXTURES = ROOT / "tests/quality/fixtures/external-checks"
 
 
 class ExternalCheckAdapterTests(unittest.TestCase):
+    def test_source_snapshot_and_summary_use_the_checkout_index(self) -> None:
+        from agent_lifecycle.adapter_sessions.external_check import _source_snapshot
+        from agent_lifecycle.reporting import build_change_summary_receipt
+
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, env, clear=True):
+            root = Path(tmp) / "repo"
+            root.mkdir()
+
+            def git(*args: str) -> None:
+                subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+            git("init", "-q")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            (root / "base.txt").write_bytes(b"base\n")
+            git("add", "base.txt")
+            git("commit", "-qm", "baseline")
+            (root / "new.txt").write_bytes(b"staged\n")
+            git("add", "new.txt")
+            (root / "new.txt").unlink()  # Only the checkout index still lists this path.
+
+            snapshot = _source_snapshot(root, None)
+            summary = build_change_summary_receipt(project_root=root, staged=True)
+            self.assertEqual(summary["added"], 1)
+            with patch.dict(os.environ, {"GIT_INDEX_FILE": str(Path(tmp) / "other-index")}):
+                with self.subTest(view="snapshot"):
+                    self.assertEqual(_source_snapshot(root, None), snapshot)
+                with self.subTest(view="summary"):
+                    self.assertEqual(build_change_summary_receipt(project_root=root, staged=True), summary)
+
     def test_missing_executable_is_unavailable_without_starting_a_process(self) -> None:
         runner = Mock()
         result = run_external_check(
