@@ -172,6 +172,7 @@ class BoundedProcess:
             if isolate_git_environment:
                 # The metadata probe must see on-disk Git selection independently.
                 env = {name: value for name, value in env.items() if not name.upper().startswith("GIT_")}
+                env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
             env.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
         self.threads: list[threading.Thread] = []
         self.process = _spawn(argv, cwd, env, writable, deadline, on_started)
