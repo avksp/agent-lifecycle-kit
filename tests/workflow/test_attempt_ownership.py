@@ -155,3 +155,31 @@ class AttemptOwnershipTests(unittest.TestCase):
             self.assertEqual(rc, 0, response)
             self.assertEqual(load_state(state)["tasks"][0]["status"], "ACCEPTED")
             self.assertEqual(history, {p: p.read_bytes() for p in history})
+            self._check_final_archive(state, command[-1], history)
+
+    def _check_final_archive(self, state, report, history):
+        from agent_lifecycle.audit.implementation import build_final_implementation_audit
+        from agent_lifecycle.contracts import LifecycleError
+        from agent_lifecycle.workflow.implementation_audit_gate import validate_final_task_evidence_reports
+
+        current = load_state(state)
+        before = state.read_bytes(), Path("events.jsonl").read_bytes()
+
+        def final():
+            return build_final_implementation_audit(
+                manifest_path=Path(current["manifestPath"]), state_path=state, report_paths=[report]
+            )
+
+        saved = final()
+        self.assertEqual(saved["status"], "PASS", saved["blockers"])
+        for path, raw in history.items():
+            with self.subTest(archive=path):
+                try:
+                    path.write_bytes(raw + b" ")
+                    self.assertEqual(final()["status"], "FAIL")
+                    path.unlink()
+                    with self.assertRaises(LifecycleError):
+                        validate_final_task_evidence_reports(state, current, saved)
+                finally:
+                    path.write_bytes(raw)
+                self.assertEqual(before, (state.read_bytes(), Path("events.jsonl").read_bytes()))

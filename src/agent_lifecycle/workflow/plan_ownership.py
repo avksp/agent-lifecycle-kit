@@ -602,7 +602,7 @@ def _retained_paths(
     verified: set[str] = set()
     for owner in owners:
         if owner.get("attemptHistory"):
-            verified.update(verified_attempt_paths(root, state_path, state, owner, candidates, manifest))
+            verified.update(candidates & verified_attempt_paths(root, state_path, state, owner, manifest))
     return verified
 
 

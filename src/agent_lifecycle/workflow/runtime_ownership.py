@@ -409,7 +409,6 @@ def verified_attempt_paths(
     state_path: Path,
     state: dict[str, Any],
     task: dict[str, Any],
-    candidates: set[str],
     manifest: dict[str, Any],
 ) -> set[str]:
     """Classify retained attempts of this task only, without replaying their decisions."""
@@ -438,7 +437,7 @@ def verified_attempt_paths(
         _require_audit_subject(report, entry, entry["review"])
         verified.add(identity["path"])
         verified.update(_verified_attempt_evidence(root, manifest, task, attempt, report))
-    return candidates & verified
+    return verified
 
 
 def _verified_attempt_evidence(

@@ -303,8 +303,15 @@ def typed_audit_execution(
     return origin, owner
 
 
+def _verify_accepted_history(state_path: Path, state: dict, task: dict, manifest: dict) -> None:
+    from agent_lifecycle.workflow.runtime_ownership import verified_attempt_paths
+
+    if task.get("status") == "ACCEPTED" and task.get("attemptHistory"):
+        verified_attempt_paths(package_root(state_path, state), state_path, state, task, manifest)
+
+
 def _historical_product(
-    root: Path,
+    state_path: Path,
     state: dict[str, Any],
     task: dict[str, Any],
     origin: dict[str, Any],
@@ -318,9 +325,17 @@ def _historical_product(
     from agent_lifecycle.workflow.reviews import _validate_item_dispositions, _validate_task_result_body
     from agent_lifecycle.workflow.source_worktree import capture_task_product
 
+    root = package_root(state_path, state)
     if not origin.get("manifestPath") or not isinstance(origin.get("packetSet"), dict):
         raise LifecycleError("evidence-contract-invalid", "Original task plan unavailable")
     manifest, _ = _verified_inventory(root, origin, origin["packetSet"])
+    if task.get("attemptHistory", []) != owner.get("attemptHistory", []) or task.get(
+        "attemptHistoryStart"
+    ) != owner.get("attemptHistoryStart"):
+        raise LifecycleError("evidence-contract-invalid", "Preserved attempt history differs from the original task")
+    # Snapshots omit the package anchor and the original plan's attempt budget.
+    context = {**origin, "packageRoot": state.get("packageRoot", "."), "budgets": manifest.get("orchestration", {})}
+    _verify_accepted_history(state_path, context, owner, manifest)
     required = owner["evidenceIds"]
     prior = _typed_descriptors(manifest["acceptance"].get("evidence", []), required)
     current = _typed_descriptors(entries, required)
@@ -376,8 +391,9 @@ def _revalidate_task_evidence_report(
 
     snapshot = None
     if origin is not state:
-        snapshot = _historical_product(root, state, task, origin, owner, result, entries)
+        snapshot = _historical_product(state_path, state, task, origin, owner, result, entries)
     elif typed:
+        _verify_accepted_history(state_path, state, task, manifest)
         snapshot = validate_task_result(state, task, result, identity, repository_root=root, require_freshness=True)
     paths = _supplied_paths(evidence_summary)
     current = validate_task_evidence_paths(root, manifest, state, task, identity, snapshot, paths, execution=origin)

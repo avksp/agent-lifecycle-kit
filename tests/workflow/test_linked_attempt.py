@@ -395,7 +395,10 @@ class LinkedAttemptTests(unittest.TestCase):
         return state
 
     def test_adopted_typed_audit(self):
-        self._accepted_typed(adopted=True)
+        original = self._accepted_typed(adopted=True)
+        # Legacy accepted tasks can omit empty history. Adoption initializes it to [].
+        self.assertEqual(original["tasks"][0].pop("attemptHistory"), [])
+        _write_canonical_fixture(self.path, original)
         descriptor = _descriptor()
         descriptor["components"][0]["oraclePaths"] = ["src/example.py"]
         manifest = None
