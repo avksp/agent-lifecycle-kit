@@ -31,6 +31,13 @@ not start reviewers.
 
 ## Choosing the implementation reviewer
 
+For automated review, use a trusted ALK checkout outside the project under
+review. Match it to the revision used to build the installed package. The
+wheel and sdist contain the core CLI. The checkout supplies
+`tools/live_hosts/review_mesh_host.py`, its command catalog
+`adapters/hosts.toml` and the built-in procedure `skills/alk-verify/SKILL.md`.
+Keep their relative paths intact.
+
 The optional Python HostRunner reads `.alk/config.toml` for the
 `implementation-auditor` role in the `implementation-audit-panel` template's
 `implementation-audit` phase. Provide this file for new launches.
