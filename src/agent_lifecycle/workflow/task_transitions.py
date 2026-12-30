@@ -304,6 +304,26 @@ def _model_validation_summary(validation: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
+def _check_submission_scope(
+    state_path: Path,
+    root: Path,
+    state: dict[str, Any],
+    task: dict[str, Any],
+    result: dict[str, Any],
+    freshness: dict[str, Any] | None,
+) -> None:
+    _validate_task_write_scope(
+        state,
+        task,
+        result,
+        changed_files=freshness["allChangedFiles"] if freshness is not None else result.get("changedFiles", []),
+        include_plan_scope=freshness is not None,
+        repository_root=root,
+        protected_only=True,
+        state_path=state_path if freshness is not None else None,
+    )
+
+
 def _prepare_task_result(
     state_path: Path,
     state: dict[str, Any],
@@ -352,15 +372,7 @@ def _prepare_task_result(
         allow_non_accepting_outcome=has_current_workflow_semantics(state),
     )
     if "sourceWorktreeBinding" not in task and (retained or isinstance(state.get("writePolicy"), dict)):
-        _validate_task_write_scope(
-            state,
-            task,
-            result,
-            changed_files=freshness["allChangedFiles"] if freshness is not None else result.get("changedFiles", []),
-            include_plan_scope=freshness is not None,
-            repository_root=root,
-            protected_only=True,
-        )
+        _check_submission_scope(state_path, root, state, task, result, freshness)
     control_post_action = _validate_control_post_action(state, task, result, root)
     model_usage_identity = None
     budget_targets_identity = None

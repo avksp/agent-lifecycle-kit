@@ -16,6 +16,7 @@ from agent_lifecycle.changesets.snapshot import (
 )
 from agent_lifecycle.contracts import LifecycleError, canonical_digest
 from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES, load_json_object
+from agent_lifecycle.contracts.operator_signature import FREEZE_SIGNATURE_NAME
 from agent_lifecycle.contracts.ownership_paths import (
     is_under_authority_path,
     normalize_authority_path,
@@ -29,7 +30,11 @@ from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V7
 from agent_lifecycle.contracts.workflow_storage import verified_storage_paths
 from agent_lifecycle.freeze import verify_plan_package_integrity
 from agent_lifecycle.workflow.artifacts import artifact_path
-from agent_lifecycle.workflow.authority_ownership import verified_authority_paths, verified_initial_state
+from agent_lifecycle.workflow.authority_ownership import (
+    signed_grant_paths,
+    verified_authority_paths,
+    verified_initial_state,
+)
 from agent_lifecycle.workflow.runtime_ownership import (
     verified_attempt_paths,
     verified_audit_path,
@@ -49,6 +54,7 @@ def _verified_inventory(
     packet: dict[str, Any],
     *,
     observe_manifest: Callable[[bytes], None] | None = None,
+    signed: set[str] | None = None,
 ) -> tuple[dict[str, Any], set[str]]:
     path = state["manifestPath"]
     manifest_bytes = _read(root, path)
@@ -74,7 +80,23 @@ def _verified_inventory(
     files = {entry["path"] for entry in verification["entries"] if entry["path"].startswith(directory + "/")}
     if path not in files:
         return manifest, set()
+    signature = verification.get("operatorSignature")
+    if signed is not None and isinstance(signature, dict) and _bound_signature(state, manifest, signature):
+        signed.add(signature["artifact"]["path"])
     return manifest, files | {lock_path}
+
+
+def _bound_signature(state: dict, manifest: dict, signature: dict) -> bool:
+    return (
+        state.get("schemaVersion") == WORKFLOW_STATE_V7
+        and signature.get("mode") == "required"
+        and signature.get("signatureVerified") is True
+        and manifest.get("status") == "FROZEN"
+        and manifest["package"].get("id") == state["packageId"]
+        and manifest.get("planRevision") == state["planRevision"]
+        and manifest.get("baseRevision", {}).get("sha") == state["sourceRevision"]
+        and manifest.get("operatorSignaturePolicy") == state.get("operatorSignaturePolicy")
+    )
 
 
 def _plan_was_adopted(state: dict[str, Any]) -> bool:
@@ -93,8 +115,12 @@ def _protected_product_paths(
     storage = state["storage"]["root"]
     paths = {storage.removesuffix(".storage"), storage, state["eventLog"], state["manifestPath"]}
     paths.update(frozen)
+    paths.update(signed_grant_paths(state))
     package = manifest["package"]
-    paths.add(package["planArtifactRoot"].rstrip("/") + "/plan.lock.json")
+    plan_root = package["planArtifactRoot"].rstrip("/")
+    paths.add(plan_root + "/plan.lock.json")
+    if state.get("schemaVersion") == WORKFLOW_STATE_V7 and manifest.get("operatorSignatureAuthority"):
+        paths.add(plan_root + "/" + FREEZE_SIGNATURE_NAME)
     if not isinstance(package.get("artifactRoot"), str) or not package["artifactRoot"].rstrip("/"):
         raise LifecycleError("task-snapshot-artifact-binding", "Invalid task artifact root")
     directory = package["artifactRoot"].rstrip("/") + "/workflow/task-packets"
@@ -196,7 +222,9 @@ def classify_controller_files(
     candidates = {entry["path"] for entry in entries if entry["category"] == "unowned"}
     if not task_result_freshness_required(state) or not isinstance(state.get("manifestPath"), str):
         return
-    manifest, frozen = _verified_inventory(root, state, state["packetSet"])
+    signed: set[str] = set()
+    manifest, frozen = _verified_inventory(root, state, state["packetSet"], signed=signed)
+    frozen.update(signed)
     initial: set[str] = set()
     if before_start and state_path is not None and state["schemaVersion"] == WORKFLOW_STATE_V7:
         initial = _verified_intake_paths(root, state_path, state, task, manifest, frozen, candidates & ignored_at_start)
@@ -212,7 +240,15 @@ def classify_controller_files(
     if verified_evidence:
         runtime.update(candidates & verified_evidence)
     if state_path is not None:
-        runtime.update(verified_authority_paths(root, state_path, state, candidates - initial))
+        runtime.update(
+            verified_authority_paths(
+                root,
+                state_path,
+                state,
+                candidates - initial,
+                check_grant=bool(signed) and _unowned_grant(root, state, task),
+            )
+        )
         runtime.update(_retained_paths(root, state_path, state, task, candidates, manifest))
     remaining = candidates - frozen - runtime
     storage = state.get("storage")
@@ -221,6 +257,10 @@ def classify_controller_files(
         remaining.difference_update(runtime)
     if remaining and state.get("priorSnapshots"):
         runtime.update(verified_prior_paths(root, state, task, remaining))
+    _assign_controller_categories(entries, frozen, runtime)
+
+
+def _assign_controller_categories(entries: list[dict[str, Any]], frozen: set[str], runtime: set[str]) -> None:
     for entry in entries:
         if entry["category"] != "unowned":
             continue
@@ -349,6 +389,23 @@ def _ordered_scopes(
     }
 
 
+def _unowned_grant(root: Path, state: dict, task: dict) -> bool:
+    # An absent file has no Git entry. Verify the recorded destinations independently.
+    grant = signed_grant_paths(state)
+    if not grant:
+        return False
+    policy, writes, planned = _write_grants(state, task, root, True)
+    scopes = _ordered_scopes(policy, task, writes, planned)
+    return any(_path_ownership(name, scopes, root)["category"] == "unowned" for name in grant)
+
+
+def _check_submission_grant(
+    root: Path | None, state_path: Path | None, state: dict, task: dict, before_start: bool
+) -> None:
+    if not before_start and root is not None and state_path is not None and _unowned_grant(root, state, task):
+        verified_authority_paths(root, state_path, state, set(), check_grant=True)
+
+
 def validate_task_write_scope(
     state: dict[str, Any],
     task: dict[str, Any],
@@ -410,6 +467,8 @@ def validate_task_write_scope(
             before_start=before_start,
             ignored_at_start=ignored_at_start,
         )
+    if protected_only:
+        _check_submission_grant(repository_root, state_path, state, task, before_start)
     blocking_categories = {"forbidden", "read-only"} if protected_only else {"forbidden", "read-only", "unowned"}
     blockers = [entry for entry in entries if entry["category"] in blocking_categories]
     receipt = {

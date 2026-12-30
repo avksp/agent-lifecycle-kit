@@ -10,8 +10,9 @@ from typing import Any
 from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest
 from agent_lifecycle.contracts.authority_io import authority_location, read_authority_bytes
 from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES, load_json_object
+from agent_lifecycle.contracts.paths import normalize_repo_path
 from agent_lifecycle.contracts.workflow_state_authority import validate_workflow_authority
-from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V4, WORKFLOW_STATE_V5
+from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V4, WORKFLOW_STATE_V5, WORKFLOW_STATE_V7
 from agent_lifecycle.contracts.workflow_storage_schemas import uses_reference_storage
 from agent_lifecycle.workflow._review_journal import hold_review_journal
 from agent_lifecycle.workflow.events import event_log_path
@@ -70,6 +71,33 @@ def _verify_backup(
         raise LifecycleError("runtime-binding-mismatch", "Storage backup differs from its migration")
 
 
+def signed_grant_paths(state: dict[str, Any]) -> set[str]:
+    """Reserve destinations only. Classification requires the verified journal and grant."""
+    policy = state.get("operatorSignaturePolicy")
+    grant = state.get("authorization")
+    if (
+        state.get("schemaVersion") != WORKFLOW_STATE_V7
+        or not isinstance(policy, dict)
+        or policy.get("mode") != "required"
+    ):
+        return set()
+    if not isinstance(grant, dict) or grant.get("granted") is not True:
+        return set()
+    receipt = grant.get("authorizationReceipt")
+    if not isinstance(receipt, dict) or not isinstance(receipt.get("path"), str):
+        return set()
+    path = normalize_repo_path(receipt["path"])
+    return {path, path + ".operator-signature.json"}
+
+
+def _verify_signed_grant(root: Path, state: dict, events: dict) -> None:
+    from agent_lifecycle.workflow.authorization import verify_current_execution_grant
+
+    if any(not key or event["stateRevision"] != n for n, (key, event) in enumerate(events.items(), 2)):
+        raise LifecycleError("task-snapshot-journal-mismatch", "Expected continuous signed workflow history")
+    verify_current_execution_grant(root, state, events.values(), failure_code="runtime-binding-mismatch")
+
+
 def verified_authority_paths(
     root: Path,
     state_path: Path,
@@ -78,20 +106,25 @@ def verified_authority_paths(
     *,
     verify_commit: Callable[[dict[str, dict[str, Any]]], str] | None = None,
     observe_line: Callable[[bytes], None] | None = None,
+    check_grant: bool = False,
 ) -> set[str]:
     _, name = authority_location(state_path, root=root)
     journal = event_log_path(state_path, state)
     _, journal_name = authority_location(journal, root=root)
     paths = {name, journal_name} & candidates
+    grant = signed_grant_paths(state) if check_grant else set()
     receipt = state.get("storageMigration")
     backup = receipt.get("backupPath") if isinstance(receipt, dict) else None
     check_backup = isinstance(backup, str) and backup in candidates
-    if not paths and not check_backup and verify_commit is None:
+    if not paths and not grant and not check_backup and verify_commit is None:
         return set()
     raw = read_authority_bytes(state_path, root=root, max_bytes=MAX_JSON_INPUT_BYTES)
     if raw != canonical_bytes(state) + b"\n":
         raise LifecycleError("runtime-binding-mismatch", "Selected workflow state changed")
     with hold_review_journal(root, journal, state, observe_line=observe_line) as (events, _):
+        if grant:
+            _verify_signed_grant(root, state, events)
+            paths.update(grant & candidates)
         if verify_commit is not None:
             paths.update({verify_commit(events)} & candidates)
         if isinstance(receipt, dict) and isinstance(backup, str) and check_backup:
