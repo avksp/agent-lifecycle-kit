@@ -279,6 +279,7 @@ def _require_prior_job_settled(
         if (
             status["state"] != "FAILED"
             or result["complete"] is not False
+            or _has_review_failure(result)
             or result["outputBytes"] != 0
             or not isinstance(process, dict)
             or validate_process_execution_receipt(process)["status"] != "PASS"
@@ -577,6 +578,27 @@ def _invoke_external_job_process(
     return process, local_cancel
 
 
+_REVIEW_FAILURE_CODES = {
+    "PROVIDER_REFUSED": "adapter-provider-refused",
+    "ADAPTER_SETUP_FAILED": "adapter-setup-failed",
+}
+_INVALID_FAILURE = "adapter-review-failure-invalid"
+
+
+def _review_failure_blockers(process: dict[str, Any]) -> list[dict[str, str]]:
+    """Only the trusted runner reports a refusal. Never interpret process output."""
+    if "reviewFailure" not in process:
+        return []
+    failure = process["reviewFailure"]
+    code = _REVIEW_FAILURE_CODES.get(failure) if type(failure) is str else None
+    return [{"code": code or _INVALID_FAILURE}]
+
+
+def _has_review_failure(result: dict[str, Any]) -> bool:
+    codes = {*_REVIEW_FAILURE_CODES.values(), _INVALID_FAILURE}
+    return any(not isinstance(item, dict) or item.get("code") in codes for item in result["blockers"])
+
+
 def _finalize_external_job(
     context: _JobContext,
     process: dict[str, Any],
@@ -602,7 +624,13 @@ def _finalize_external_job(
     )
 
     response_blockers = _capture_private_response(context, process)
-    blockers = [*process.get("blockers", []), *child_blockers, *artifact_blockers, *response_blockers]
+    blockers = [
+        *_review_failure_blockers(process),
+        *process.get("blockers", []),
+        *child_blockers,
+        *artifact_blockers,
+        *response_blockers,
+    ]
     elapsed_ms = _elapsed_ms(process, observed_elapsed_ms=observed_elapsed_ms)
     wall_limit_ms = int(limits["maxWallSeconds"]) * 1000
     if elapsed_ms > wall_limit_ms:
