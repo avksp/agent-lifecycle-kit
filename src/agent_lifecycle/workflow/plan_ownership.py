@@ -14,6 +14,7 @@ from agent_lifecycle.contracts.ownership_paths import (
     is_under_authority_path,
     normalize_authority_path,
     observed_authority_paths,
+    ownership_comparisons,
     require_manifest_authority_paths,
 )
 from agent_lifecycle.contracts.paths import normalize_repo_path, read_stable_repository_file
@@ -182,10 +183,8 @@ def verified_prior_paths(root: Path, state: dict[str, Any], task: dict[str, Any]
 def _path_ownership(raw_path: str, scopes: dict[str, list[str]], repository_root: Path | None) -> dict[str, Any]:
     """Match in policy order so restrictions always take precedence over grants."""
     path = normalize_repo_path(raw_path, label="changed file path")
-    matches = {
-        category: [root for root in roots if is_under_authority_path(path, root, operation_root=repository_root)]
-        for category, roots in scopes.items()
-    }
+    with ownership_comparisons(repository_root) as compare:
+        matches = {category: [root for root in roots if compare(path, root)] for category, roots in scopes.items()}
     for category, matched in matches.items():
         if not matched:
             continue
