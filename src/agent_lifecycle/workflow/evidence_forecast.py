@@ -61,7 +61,7 @@ def forecast_outputs(
         ownership = {entry["path"]: entry for entry in report["entries"]}
     projected: list[dict[str, Any]] = []
     conflicts = []
-    seen = set()
+    seen = {artifact_path(task, "result", attempt)}
     for path, role, key in outputs:
         item: dict[str, Any] = {"path": path, "role": role, "evidenceId": key}
         if path in seen:

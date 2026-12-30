@@ -107,14 +107,21 @@ class TaskPreflightTests(unittest.TestCase):
         entry = manifest["acceptance"]["evidence"][0]
         entry.update(artifactPath="work/{attempt}/receipt.json", validation=_descriptor())
 
-        def project():
-            return forecast_outputs(self.root, manifest, task, 2, extra_paths=[], review_path=None, linked=False)
+        def project(linked=False):
+            return forecast_outputs(self.root, manifest, task, 2, extra_paths=[], review_path=None, linked=linked)
 
         report = project()
         self.assertFalse(report["conflicts"])
         by_path = {item["path"]: item["reason"] for item in report["entries"]}
         self.assertEqual(by_path["work/2/receipt.json"], "requires-validation")
         self.assertEqual(by_path["work/WS-01/attempt-2/task-review.json"], "requires-validation")
+        entry["artifactPath"] = "work/WS-01/attempt-{attempt}/task-result.json"
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                conflicts = project(linked)["conflicts"]
+                self.assertEqual(
+                    [(item["role"], item["reason"]) for item in conflicts], [("receipt", "duplicate-output")]
+                )
         del entry["validation"]
         entry["artifactPath"] = "src/example.py"
         report = project()
