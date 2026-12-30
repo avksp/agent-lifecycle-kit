@@ -32,6 +32,11 @@ def add_workflow_task_parsers(
     """Register task, snapshot, validation and budget transition parsers."""
 
     add_source_usage_prepare_parser(workflow_sub)
+    preflight = workflow_sub.add_parser("task-preflight", help="Inspect task inventory and planned controller outputs")
+    preflight.add_argument("--state", required=True)
+    preflight.add_argument("--task", required=True)
+    preflight.add_argument("--path", action="append", default=[], help="Additional planned controller output")
+    preflight.add_argument("--review", help="Planned review output to compare with the attempt template")
     workflow_task = workflow_sub.add_parser("task-start")
     workflow_task.add_argument("--state", required=True)
     workflow_task.add_argument("--task", required=True)
