@@ -336,6 +336,24 @@ class CaptureTests(unittest.TestCase):
             self.assertIs(classify(changed, digest, "job"), changed)
         pair = line(start) + line(auth)
         self.assertEqual(classify(sample(pair), digest, "job")["reviewFailure"], "PROVIDER_REFUSED")
+        quota = dict(auth["error"], type="provider.free-limit", status=429)
+
+        def refusal(error):
+            return sample(line(start) + line(dict(event, error=error)))
+
+        for delay in (0, 3000):
+            result = refusal(dict(quota, retryAfterMs=delay))
+            self.assertEqual(classify(result, digest, "job")["reviewFailure"], "PROVIDER_REFUSED")
+        for error in (
+            quota,
+            dict(auth["error"], retryAfterMs=0),
+            dict(quota, status=403, retryAfterMs=0),
+            dict(quota, status=429.0, retryAfterMs=0),
+            dict(quota, extra=True, retryAfterMs=0),
+            *(dict(quota, retryAfterMs=v) for v in (-1, 1.5, "0", False, None)),
+        ):
+            changed = refusal(error)
+            self.assertIs(classify(changed, digest, "job"), changed)
         for text in (
             line(auth),
             pair.rstrip(),
@@ -355,6 +373,12 @@ class CaptureTests(unittest.TestCase):
             self.assertIs(classify(changed, digest, "job"), changed)
 
     def test_opencode_structured_refusal_before_result_storage(self):
+        self._check_refusal(type="provider.auth", status=403)
+
+    def test_opencode_free_limit_before_result_storage(self):
+        self._check_refusal(type="provider.free-limit", status=429, retryAfterMs=3000)
+
+    def _check_refusal(self, **details):
         from agent_lifecycle.adapter_sessions.external_jobs import load_external_job_attempt
 
         self.opencode_case()
@@ -371,9 +395,7 @@ class CaptureTests(unittest.TestCase):
             type="error",
             timestamp=2,
             sessionID="ses_fixture",
-            error=dict(
-                type="provider.auth", message="fixture-private", status=403, response={"body": "fixture-private"}
-            ),
+            error=dict(message="fixture-private", response={"body": "fixture-private"}, **details),
         )
         self.stdout = b"".join(canonical_bytes(event) + b"\n" for event in (start, error))
         stub = self.stub_command(False)

@@ -54,9 +54,13 @@ def _error_kind(stdout: str) -> str:
     _require(start.get("type") == "step_start" and part.get("type") == "step-start")
     _require(start.get("sessionID") == part.get("sessionID") == session and start["timestamp"] <= terminal["timestamp"])
     _require(all(safe_session_identifier(part.get(key)) for key in ("id", "messageID")))
-    error = _record(terminal.get("error"), "type message status response")
-    _require(error.get("type") == "provider.auth" and isinstance(error.get("message"), str))
-    _require(type(error.get("status")) is int and error["status"] in (401, 403))
+    error = _record(terminal.get("error"), "type message status response retryAfterMs")
+    _require(isinstance(error.get("message"), str) and type(error.get("status")) is int)
+    if error.get("type") == "provider.free-limit":
+        delay = error.get("retryAfterMs")
+        _require(error["status"] == 429 and type(delay) is int and delay >= 0)
+    else:
+        _require(error.get("type") == "provider.auth" and error["status"] in (401, 403) and "retryAfterMs" not in error)
     response = _record(error.get("response"), "body")
     _require(isinstance(response.get("body"), str))
     return "PROVIDER_REFUSED"

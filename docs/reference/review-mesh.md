@@ -95,7 +95,9 @@ instructions reached the provider.
 
 For a bound OpenCode 2.7.0 exit 1, the host recognizes a single
 `provider.no-route` event as setup failure. A matching `step_start` followed
-by `provider.auth` with status 401 or 403 signals provider refusal. The host
+by `provider.auth` with status 401 or 403 signals provider refusal. The same
+applies to `provider.free-limit` with status 429 and a nonnegative integer
+`retryAfterMs`. The delay does not trigger an automatic retry. The host
 uses complete JSONL events up to 64 KiB and ignores message text. Other errors
 keep their original diagnostics. Neither signal produces a review verdict.
 
