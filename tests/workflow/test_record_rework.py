@@ -201,6 +201,8 @@ class RecordedReworkTests(unittest.TestCase):
 
             self.assertEqual(observed(files), files)
             self.assertEqual(observed({report}), {report})
+            receipts = {"work/EV-01.json", "work/EV-02.json"}
+            self.assertEqual(observed(receipts | {"work/extra.json"}), receipts)
             expected = files | {report}
             self.assertEqual(observed(expected | {"work/extra.json"}), expected)
             for path in (snapshot["manifestPath"], report, old["result"]["path"], old["unappliedRework"]["path"]):

@@ -29,7 +29,7 @@ from agent_lifecycle.contracts.workflow_state_authority import historical_snapsh
 from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V7
 from agent_lifecycle.contracts.workflow_storage import verified_storage_paths
 from agent_lifecycle.freeze import verify_plan_package_integrity
-from agent_lifecycle.workflow.artifacts import artifact_path
+from agent_lifecycle.workflow.artifacts import artifact_path, evidence_artifact_path
 from agent_lifecycle.workflow.authority_ownership import (
     signed_grant_paths,
     verified_authority_paths,
@@ -304,23 +304,37 @@ def _observed_identity(ref: object, candidates: set[str]) -> dict | None:
     return ref if isinstance(ref, dict) and ref.get("path") in candidates else None
 
 
+def _observed_audit(report: object, manifest: dict, prior: dict, candidates: set[str]) -> dict | None:
+    # Git can expose the receipts independently of the report that binds them.
+    if not isinstance(report, dict):
+        return None
+    if report.get("path") in candidates or any(
+        evidence_artifact_path(entry["artifactPath"], prior["attempt"]) in candidates
+        for entry in manifest.get("acceptance", {}).get("evidence", [])
+        if entry.get("id") in prior.get("evidenceIds", [])
+        and isinstance(entry.get("validation"), dict)
+        and isinstance(entry.get("artifactPath"), str)
+    ):
+        return report
+    return None
+
+
 def _prior_inventory(root: Path, snapshot: dict, prior: dict, candidates: set[str]) -> set[str]:
     index = snapshot["packetSet"]
     refs = (index, prior.get("packet"), prior.get("result"))
     paths = {ref["path"] for ref in refs if isinstance(ref, dict) and isinstance(ref.get("path"), str)}
     blocker = prior.get("blocker")
-    audit = (
-        _observed_identity(blocker.get("implementationAuditReport"), candidates) if isinstance(blocker, dict) else None
-    )
+    report = blocker.get("implementationAuditReport") if isinstance(blocker, dict) else None
     review = _observed_identity(prior.get("unappliedRework"), candidates)
     directory = snapshot["manifestPath"].rpartition("/")[0] + "/"
     if len(paths) != 3 or not (
-        audit or review or paths & candidates or any(p.startswith(directory) for p in candidates)
+        report or review or paths & candidates or any(p.startswith(directory) for p in candidates)
     ):
         return set()
     manifest, frozen = _verified_inventory(root, snapshot, index)
     if not frozen or manifest.get("planRevision") != snapshot["planRevision"]:
         raise LifecycleError("runtime-binding-mismatch", "Archived inventory does not match the prior plan")
+    audit = _observed_audit(report, manifest, prior, candidates)
     required = paths | candidates
     if audit and prior.get("unappliedRework"):
         review = prior["unappliedRework"]

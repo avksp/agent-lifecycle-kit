@@ -72,6 +72,28 @@ class SuccessorTests(unittest.TestCase):
                 else:
                     path.write_bytes(raw)
 
+    def test_receipts_visible_without_report_and_missing_source_diagnostics(self):
+        exclude = self.root / ".git/info/exclude"
+        exclude.write_text("/work/audit.json\n")
+        before = self.path.read_bytes(), (self.root / "events.jsonl").read_bytes()
+        response = self.cli("workflow", "task-preflight", *self.opts)
+        self.assertEqual(response["priorReworkSources"]["review"], ["F1"])
+        receipt = self.root / "work/EV-01.json"
+        original = receipt.read_bytes()
+        receipt.write_bytes(original + b" ")
+        code, refused = _run_cli(["workflow", "task-preflight", *self.opts])
+        self.assertEqual(code, 2, refused)
+        self.assertEqual(refused["details"]["priorReworkFindingIds"], response["priorReworkFindingIds"])
+        receipt.write_bytes(original)
+        exclude.write_text("/work/audit.json\n/work/EV-*.json\n")
+        (self.root / "work/audit.json").unlink()
+        code, reply = _run_cli(["workflow", "task-preflight", *self.opts])
+        self.assertEqual(code, 2, reply)
+        self.assertEqual(reply["code"], "archived-artifact-missing")
+        self.assertEqual(reply["details"]["priorReworkFindingIds"], response["priorReworkFindingIds"])
+        self.assertNotIn("priorReworkSources", reply["details"])
+        self.assertEqual((self.path.read_bytes(), (self.root / "events.jsonl").read_bytes()), before)
+
     def test_accept_and_finalize(self):
         preflight = self.cli("workflow", "task-preflight", *self.opts)
         sources = preflight["priorReworkSources"]

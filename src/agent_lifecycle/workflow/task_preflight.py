@@ -41,6 +41,10 @@ def inspect_task_outputs(
     pending = task.get("priorReworkFindingIds")
     try:
         result = _inspect(state_path, root, state, task, extra_paths, review_path)
+        if pending:
+            result["priorReworkFindingIds"] = pending
+            result["priorReworkSources"] = _sources(root, state, task_id, set(pending))
+        return result
     except LifecycleError as exc:
         if pending:
             exc.details["priorReworkFindingIds"] = pending
@@ -49,10 +53,6 @@ def inspect_task_outputs(
                 with suppress(LifecycleError):
                     exc.details["priorReworkSources"] = _sources(root, state, task_id, set(pending))
         raise
-    if pending:
-        result["priorReworkFindingIds"] = pending
-        result["priorReworkSources"] = _sources(root, state, task_id, set(pending))
-    return result
 
 
 def _sources(root: Path, state: dict, task_id: str, pending: set[str]) -> dict[str, list[str]]:
