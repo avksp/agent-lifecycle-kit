@@ -48,6 +48,14 @@ triggers another engine. A different model is required even on another
 host. Set `cross_review = "different_host"` to require both. Stricter
 Mesh profile requirements always apply.
 
+Use `ReviewProcedure.load(plugin_root, name, runner)` for each qualified
+procedure. The trusted host supplies a package outside the reviewed project.
+The isolated runner receives immutable `procedure` data by keyword. Use
+`procedure.skill` and the ARS `procedure.boundary` as private instructions.
+Keep the approved packet on stdin unchanged. The qualification pins the
+content of both files. A changed or incomplete bound procedure stops the
+launch. Only omit the ARS binding when no qualified ARS runner is available.
+
 The host provides canonical author and reviewer routes and isolated runners
 with the procedures installed. Before approving the journal operation,
 call `ReviewEngines.select` with the repository root, reviewer route and

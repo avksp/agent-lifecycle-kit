@@ -743,6 +743,10 @@ class CaptureTests(unittest.TestCase):
             with self.subTest(engine=engine):
                 self.check_template(None, engine)
 
+    @unittest.skipUnless(os.name == "posix", "Executable fixture uses a POSIX interpreter line")
+    def test_changed_procedure_before_final_preflight(self):
+        self.check_template(None, "drift")
+
     def check_template(self, fault, engine=None):
         import shlex
 
@@ -789,7 +793,25 @@ class CaptureTests(unittest.TestCase):
         evidence = {}
         unused = Mock(side_effect=AssertionError("unexpected engine"))
         if engine:
-            from tools.live_hosts.review_policy import ReviewEngines
+            from tools.live_hosts.review_policy import ReviewEngines, ReviewProcedure
+
+            def installed(argv, *, procedure, **kwargs):
+                self.assertEqual(procedure.name, "ars-review-implementation" if engine == "ars" else "alk-verify")
+                self.assertIn(b"name: " + procedure.name.encode(), procedure.skill)
+                if engine == "ars":
+                    self.assertTrue(procedure.boundary)
+                return isolated(argv, **kwargs)
+
+            plugin = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+            def bind(name, process):
+                folder = plugin / "skills" / name
+                folder.mkdir(parents=True)
+                (folder / "SKILL.md").write_text(f"---\nname: {name}\n---\nReview")
+                if name == "ars-review-implementation":
+                    (folder / "references").mkdir()
+                    (folder / "references/boundary.md").write_bytes(b"Scope")
+                return ReviewProcedure.load(plugin, name, process)
 
             config = root / ".alk/config.toml"
             config.parent.mkdir()
@@ -797,8 +819,8 @@ class CaptureTests(unittest.TestCase):
             config.write_text(settings)
             engines = ReviewEngines(
                 author=runner.Route("other", "author", "high", True),
-                builtin=isolated if engine == "builtin" else unused,
-                ars=isolated if engine == "ars" else None,
+                builtin=bind("alk-verify", unused if engine == "ars" else installed),
+                ars=bind("ars-review-implementation", installed) if engine == "ars" else None,
             )
             _, pin = engines.select(root, self.route, self.profile["crossCheckProfile"]["independencePolicy"])
             evidence["reviewPolicy"] = pin
@@ -844,6 +866,23 @@ class CaptureTests(unittest.TestCase):
             self.assertFalse(list(private.iterdir()))
             self.assertFalse(calls)
 
+        if engine == "drift":
+            from agent_lifecycle.adapter_sessions import external_jobs
+
+            original = external_jobs._prepare_external_job
+
+            def change(*args, **kwargs):
+                context = original(*args, **kwargs)
+                (plugin / "skills/alk-verify/SKILL.md").write_bytes(b"changed")
+                return context
+
+            with patch.object(external_jobs, "_prepare_external_job", side_effect=change) as prepare:
+                with self.assertRaises(LifecycleError):
+                    execute()
+                prepare.assert_called_once()
+            self.assertFalse(calls)
+            return
+
         if fault:
             for _ in range(2):
                 with self.assertRaises(LifecycleError):
@@ -871,6 +910,7 @@ class CaptureTests(unittest.TestCase):
             replace(host, access=lambda: False).run(**files)
         if engine:
             config.unlink()
+            (plugin / "skills/alk-verify/SKILL.md").unlink()
             unused.assert_not_called()
         result = host.run(**files)
         self.assertEqual(result, execute())
