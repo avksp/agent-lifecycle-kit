@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -169,14 +170,21 @@ class ArtifactAuthoringCliTests(unittest.TestCase):
     def test_sensitive_location_never_echoes_dynamic_keys_or_values(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            marker = uuid.uuid4().hex
+            outer_field = f"benign-outer-{marker}"
+            inner_field = f"benign-inner-{marker}-key"
+            inner_value = f"benign-value-{marker}"
             source = root / "input.json"
-            source.write_bytes(canonical_bytes({"private-field": [{"private-name-key": "private-value"}]}))
+            source.write_bytes(canonical_bytes({outer_field: [{inner_field: inner_value}]}))
             code, result = _run_cli(
                 ["task", "artifact-create", "--kind", "json", "--input", str(source), "--out", str(root / "new.json")]
             )
-            self.assertEqual(code, 2)
+            self.assertEqual((code, result["code"]), (2, "artifact-sensitive-input"))
             self.assertEqual(result["details"]["fieldPath"], "${0}[0]{0}")
-            self.assertNotIn("private", json.dumps(result))
+            serialized = json.dumps(result)
+            self.assertNotIn(outer_field, serialized)
+            self.assertNotIn(inner_field, serialized)
+            self.assertNotIn(inner_value, serialized)
             self.assertFalse((root / "new.json").exists())
 
     def test_create_json_preserves_qualified_rust_prose_and_refuses_mixed_credentials(self):
