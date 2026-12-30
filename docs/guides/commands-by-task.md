@@ -245,7 +245,8 @@ risk, write scope, required reviews and acceptance.
 ```
 agent-lifecycle report progress --state work/state.json --terminal
 agent-lifecycle report progress --state work/state.json --watch --terminal
-agent-lifecycle report status-view --project-root .
+agent-lifecycle report status-view --project-root . \
+  --artifact work/benchmark/evaluation.json
 agent-lifecycle context check \
   --profile profiles/small-context-profile.v1.json \
   --task-packet work/context/task-packet.json \
@@ -259,6 +260,9 @@ agent-lifecycle goal summarize \
 ```
 
 These commands are read-only projections. They do not call a model.
+
+Give `status-view` an existing JSON report. This example uses the output of
+`benchmark evaluate` below. Check `status` and `statusCounts`.
 
 For a long session, save and restore a bounded continuity packet explicitly:
 
@@ -302,6 +306,9 @@ agent-lifecycle benchmark evaluate \
   --artifact work/benchmark/submission.json \
   --out work/benchmark/evaluation.json
 ```
+
+Check `status` in the output of `benchmark evaluate`. An exit code of zero
+can accompany a `FAIL` verdict.
 
 Use `--scope tracked-release` for publication evidence and
 `--include-local-artifacts` when a local generated artifact is deliberately

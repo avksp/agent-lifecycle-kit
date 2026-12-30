@@ -253,7 +253,8 @@ agent-lifecycle project profile check
 ```
 agent-lifecycle report progress --state work/state.json --terminal
 agent-lifecycle report progress --state work/state.json --watch --terminal
-agent-lifecycle report status-view --project-root .
+agent-lifecycle report status-view --project-root . \
+  --artifact work/benchmark/evaluation.json
 agent-lifecycle context check \
   --profile profiles/small-context-profile.v1.json \
   --task-packet work/context/task-packet.json \
@@ -268,6 +269,9 @@ agent-lifecycle goal summarize \
 
 Эти команды только читают состояние и строят его представление. Модель они не
 вызывают.
+
+Для `status-view` укажите существующий JSON-отчёт. В примере используется результат
+`benchmark evaluate` из раздела ниже. Проверьте `status` и `statusCounts`.
 
 Для длинной сессии можно явно сохранить и восстановить ограниченный пакет
 продолжения:
@@ -313,6 +317,9 @@ agent-lifecycle benchmark evaluate \
   --artifact work/benchmark/submission.json \
   --out work/benchmark/evaluation.json
 ```
+
+Проверьте поле `status` в результате `benchmark evaluate`. При коде выхода 0
+оценка может быть `FAIL`.
 
 Используйте `--scope tracked-release` для доказательств публикации, а
 `--include-local-artifacts`, если локальный сгенерированный артефакт намеренно
