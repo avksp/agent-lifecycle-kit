@@ -375,9 +375,6 @@ def _missing_requirements(relative: str, text: str, required: tuple[str, ...]) -
                 links = manual_links(text)
             if item not in links:
                 missing.append(item)
-        elif relative in ADAPTER_DOCS:
-            if item not in text:
-                missing.append(item)
         elif field or inline or relative in PUBLIC_CONTRACT_PATHS or SCHEMA_NAME.fullmatch(name):
             if tokens is None:
                 tokens = public_contract_tokens(text)

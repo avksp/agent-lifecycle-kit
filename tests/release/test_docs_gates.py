@@ -373,8 +373,19 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             ):
                 self.assertIn(marker, text)
 
+    def test_adapter_start_requires_a_visible_command(self) -> None:
+        from validate_manuals import _missing_requirements
+
+        command = "agent-lifecycle start --adapter codex --file task.md"
+        example = f"```sh\n{command}\n```"
+        for page in ("docs/adapters/codex.md", "docs/ru/adapters/codex.md"):
+            with self.subTest(page=page):
+                self.assertEqual(_missing_requirements(page, example, (command,)), [])
+                for text in (command, f"<!--\n{example}\n-->", example.replace("task.md", "task.md --help")):
+                    self.assertEqual(_missing_requirements(page, text, (command,)), [command])
+
     def test_every_adapter_page_explains_inside_host_and_command_routes(self) -> None:
-        from validate_manuals import manual_links
+        from validate_manuals import _missing_requirements, manual_links
 
         descriptors = {
             payload["adapterId"]: payload
@@ -429,8 +440,11 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                 self.assertIn(f"`{adapter_id}`", russian_modes)
                 for links in navigation:
                     self.assertIn(f"[{name}]({adapter_id}.md)", links)
-                self.assertIn(command, english_page)
-                self.assertIn(command, russian_page)
+                for page, text in (
+                    (f"docs/adapters/{adapter_id}.md", english_page),
+                    (f"docs/ru/adapters/{adapter_id}.md", russian_page),
+                ):
+                    self.assertEqual(_missing_requirements(page, text, (command,)), [], page)
                 self.assertIn("usage-modes.md", manual_links(english_page))
                 self.assertIn("usage-modes.md", manual_links(russian_page))
                 if adapter_id in inside_session_adapters:
@@ -1286,7 +1300,7 @@ def _write_min_docs(root: Path, *, unsupported_verified_row: bool) -> None:
         _write_text(
             root / f"docs/adapters/{host}.md",
             adapter_doc
-            + f"agent-lifecycle start --adapter {host} --file task.md.\n"
+            + f"```sh\nagent-lifecycle start --adapter {host} --file task.md\n```\n"
             + "[Usage modes](usage-modes.md).\n"
             + (
                 "agent-workflow-orchestrator. Follow the full ALK lifecycle.\n"
