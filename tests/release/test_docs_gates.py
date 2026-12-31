@@ -213,7 +213,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             (root / "my guide.md").touch()
             (root.parent / "outside.md").touch()
             source.write_text(
-                "[manual](my%20guide.md?q=1#usage) [section](#usage) [site](https://example.org)",
+                "[manual](my%20guide.md?q=1#usage) [section](#usage) [site](https://example.org/)",
                 encoding="utf-8",
             )
             _assert_links_resolve(source, root)
