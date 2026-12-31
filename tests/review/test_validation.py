@@ -286,6 +286,14 @@ class BoundPlanReviewTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(self.validate(synthetic_case(Path(tmp), negative=False))["status"], "PASS")
 
+    def test_advisory_compositions_are_not_review_decisions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case = synthetic_case(Path(tmp))
+            for field in ("advisory", "advisoryOnly"):
+                envelope = {**case["composite"], field: True}
+                with self.subTest(field=field), self.assertRaises(LifecycleError):
+                    self.validate({**case, "composite": envelope})
+
     def test_missing_closure_and_applicability_refuse(self):
         for key in ("findingClosures", "currentApplicability"):
             with self.subTest(key=key), tempfile.TemporaryDirectory() as tmp:

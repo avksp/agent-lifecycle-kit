@@ -34,8 +34,10 @@ def prepare_review_packet(root: Path, request: ReviewPacketRequest) -> dict[str,
     if type(request.max_bytes) is not int or request.max_bytes < 1024:
         raise LifecycleError("review-packet-limit", "Invalid packet limit")
     subject: dict[str, Any] = {}
+    stage = "candidate"
     try:
-        manifest = load_json_object(read_review_artifact(root, request.manifest), label="review manifest")
+        manifest_bytes = read_review_artifact(root, request.manifest)
+        manifest = load_json_object(manifest_bytes, label="review manifest")
         subject = {"manifest": manifest}
         package = manifest.get("package")
         if not isinstance(package, dict):
@@ -45,8 +47,10 @@ def prepare_review_packet(root: Path, request: ReviewPacketRequest) -> dict[str,
             raise LifecycleError("review-input-incomplete", "Plan root needed")
         if request.manifest != expected + "/plan.manifest.json":
             raise LifecycleError("review-subject-mismatch", "Manifest location")
+        stage = "baseline"
         baseline, reports, sizes = _packet_baseline(root, request.baseline)
-        subject = dict(_packet_subject(root, manifest, reports))
+        stage = "candidate"
+        subject = dict(_packet_subject(root, manifest, manifest_bytes, reports))
         # A stable second read detects changes during inventory collection.
         bind_review_inputs(
             {
@@ -56,11 +60,13 @@ def prepare_review_packet(root: Path, request: ReviewPacketRequest) -> dict[str,
             root,
             {},
         )
+        stage = "runtime"
         verify_runtime_inventory(
             {**reports, "candidate": {"subject": subject}},
             root,
             require_current=True,
         )
+        stage = "comparison"
         payload = build_delta_review_packet(
             subject,
             baseline=baseline,
@@ -69,7 +75,7 @@ def prepare_review_packet(root: Path, request: ReviewPacketRequest) -> dict[str,
             max_bytes=request.max_bytes,
         )
     except LifecycleError as exc:
-        return build_review_input_refusal(subject, exc.code)
+        return build_review_input_refusal(subject, exc.code, stage=stage)
     if payload["mode"] == "FULL_REQUIRED":
         return payload
     outputs = [(request.out, payload, ".review-packet.json")]
@@ -117,6 +123,7 @@ def _packet_baseline(
 def _packet_subject(
     root: Path,
     manifest: dict[str, Any],
+    manifest_bytes: bytes,
     reports: dict[str, dict[str, Any]],
 ) -> ReviewSubject:
     subjects = [r["subject"] for r in reports.values()]
@@ -137,7 +144,11 @@ def _packet_subject(
         raise LifecycleError("review-input-incomplete", "Plan inventory needed")
     if len(files) > 4096:
         raise LifecycleError("review-input-limit", "Plan inventory cap")
-    digests = {p: sha256_hex(read_review_artifact(root, p)) for p in set(files) - review_output_paths(manifest)}
+    manifest_path = manifest["package"]["planArtifactRoot"] + "/plan.manifest.json"
+    digests = {
+        p: sha256_hex(manifest_bytes if p == manifest_path else read_review_artifact(root, p))
+        for p in set(files) - review_output_paths(manifest)
+    }
     bound = make_review_subject(manifest, digests, {p: entry["sha256"] for p, entry in blobs.items()})
     return ReviewSubject(
         manifest=bound["manifest"], fileDigests=bound["fileDigests"], runtimeInputs=bound["runtimeInputs"]

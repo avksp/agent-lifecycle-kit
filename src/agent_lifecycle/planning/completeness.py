@@ -14,6 +14,7 @@ from agent_lifecycle.contracts.ownership_paths import (
     require_manifest_authority_paths,
 )
 from agent_lifecycle.contracts.statistical_evidence_schemas import validate_statistical_evidence_requirement
+from agent_lifecycle.contracts.tier_policy import incompatible_tier_policy
 from agent_lifecycle.planning.scaffold import scaffold_placeholders
 from agent_lifecycle.planning.traceability import validate_plan_traceability
 from agent_lifecycle.quality.validation_ladder import validation_ladder_manifest_blockers
@@ -87,6 +88,8 @@ def validate_plan_completeness_profile(profile: dict[str, Any]) -> dict[str, Any
     blockers: list[dict[str, Any]] = []
     if profile.get("schemaVersion") != PROFILE_SCHEMA:
         blockers.append(_blocker("invalid-profile-schema", "profile schemaVersion is unsupported"))
+    if incompatible_tier_policy(profile):
+        blockers.append(_blocker("tier-policy-unsupported", "Unsupported completeness tier policy"))
     profiles = profile.get("profiles")
     if not isinstance(profiles, dict):
         blockers.append(_blocker("missing-tier-profiles", "profiles must contain S0, S1 and S2"))
@@ -139,6 +142,8 @@ def validate_plan_completeness(
         blockers.append(
             _blocker("scaffold-placeholders-unfilled", "Fill the named scaffold placeholders", {"names": placeholders})
         )
+    if incompatible_tier_policy(manifest):
+        blockers.append(_blocker("tier-policy-unsupported", "Unsupported plan tier policy"))
     tier = _tier(manifest)
     if tier not in SUPPORTED_TIERS:
         blockers.append(_blocker("invalid-plan-tier", "plan tier must be S0, S1 or S2", {"tier": tier}))

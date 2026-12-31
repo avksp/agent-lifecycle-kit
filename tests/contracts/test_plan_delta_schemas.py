@@ -31,6 +31,7 @@ class PlanDeltaSchemaTests(unittest.TestCase):
                 build_review_impact_graph(case["manifest"]),
                 derive_delta_selection(case["baseline"]["subject"], subject),
                 build_delta_review_packet(subject, baseline=case["baseline"]),
+                build_delta_review_packet(subject, baseline={"status": "PASS"}),
             ]
             for value in values:
                 with self.subTest(schema=value["schemaVersion"]):

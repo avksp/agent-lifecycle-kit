@@ -114,6 +114,22 @@ class SddServiceTests(unittest.TestCase):
         result = resolve_sdd_tier(_tier_request(capability_hints=["bounded-mechanical"]))
         self.assertEqual(result["tier"], "S0")
 
+    def test_tier_resolver_enforces_scalar_types_before_classification(self) -> None:
+        request = _tier_request(capability_hints=["bounded-mechanical"])
+        for change in (
+            {"taskCount": True},
+            {"requirementsBytes": False},
+            {"externalSpecification": 1},
+            {"riskFlags": {"architecture": "false"}},
+            {"riskFlags": {"extension": None}},
+        ):
+            with self.subTest(change=change):
+                with self.assertRaises(LifecycleError) as caught:
+                    resolve_sdd_tier({**request, **change})
+                self.assertEqual(caught.exception.code, "invalid-tier-request")
+        valid = {**request, "riskFlags": {"extension": False}, "requirementsBytes": 0}
+        self.assertEqual(resolve_sdd_tier(valid)["tier"], "S0")
+
     def test_tier_resolver_selects_s2_for_security_or_multi_owner_risk(self) -> None:
         result = resolve_sdd_tier(_tier_request(owners=["a", "b"], risk_flags={"security": True}))
         self.assertEqual(result["tier"], "S2")

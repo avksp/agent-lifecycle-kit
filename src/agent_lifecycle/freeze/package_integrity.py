@@ -23,6 +23,7 @@ from agent_lifecycle.contracts.reviewer_identity_schemas import (
     REVIEWER_REQUIRED_LOCK,
     require_reviewer_attestation_authority,
 )
+from agent_lifecycle.contracts.tier_policy import require_s_tier_policy
 from agent_lifecycle.review.provenance import reviewer_observed_at, verify_reviewer_decision
 from agent_lifecycle.review.validation import (
     review_policy,
@@ -53,6 +54,7 @@ def verify_plan_lock_envelope(manifest: dict[str, Any], lock: dict[str, Any]) ->
 
     if not isinstance(lock, dict):
         raise LifecycleError("invalid-plan-lock", "plan lock must be an object")
+    require_s_tier_policy(manifest, lock)
     schema = lock.get("schemaVersion")
     policy = require_reviewer_attestation_authority(manifest)
     required = policy is not None and policy["mode"] == "required"
@@ -537,24 +539,21 @@ def _bind_review_inputs(
     evidence: dict[str, dict[str, Any]],
 ) -> None:
     subject = report["subject"]
-    inventories = [subject["fileDigests"]]
     supporting = list(report["reviewAuthority"]["evidence"])
     for closure in report.get("findingClosures", []):
         supporting.extend(closure["evidence"])
     for item in supporting:
         data = _read_review_artifact(root, item["path"])
         _bind_evidence(item["path"], item["sha256"], data, evidence)
-    for inventory in inventories:
-        for path, digest in inventory.items():
-            data = _read_review_artifact(root, path)
-            _bind_evidence(path, digest, data, evidence)
     package = _object(subject["manifest"].get("package"))
     manifest_path = str(package.get("planArtifactRoot")) + "/plan.manifest.json"
     if manifest_path not in subject["fileDigests"]:
         raise LifecycleError("review-input-incomplete", "Manifest input not bound")
-    data = _read_review_artifact(root, manifest_path)
-    if load_json_object(data) != subject["manifest"]:
-        raise LifecycleError("review-subject-mismatch", "Historical manifest drift")
+    for path, digest in subject["fileDigests"].items():
+        data = _read_review_artifact(root, path)
+        _bind_evidence(path, digest, data, evidence)
+        if path == manifest_path and canonical_digest(load_json_object(data)) != canonical_digest(subject["manifest"]):
+            raise LifecycleError("review-subject-mismatch", "Historical manifest drift")
 
 
 def _bind_evidence(

@@ -4,6 +4,12 @@ Release 2.22 can reuse complete independent plan-review coverage while asking
 each required reviewer to assess the changes and confirm current applicability.
 It selects review scope; it does not launch a model or accept a plan.
 
+Review selection accepts native `agent-plan-manifest.v1` candidates from
+`freeze-prepare` and legacy `agent-plan.v1` inputs. Keep the original schema.
+Changing schemas requires full review. The packet binds the parsed manifest
+and the exact file bytes. Selection does not replace plan validation,
+independent review or freeze admission.
+
 ## Check outputs before reviewing a revision
 
 From the package root, run this before sending the draft for independent review.
@@ -60,6 +66,15 @@ evidence when the existing coverage remains applicable.
 Before handing the plan to a reviewer, run `plan verify` separately. A zero
 exit code from `plan review-packet` can also mean `FULL_REQUIRED`. In that
 mode the command writes no subject file.
+
+On `FULL_REQUIRED`, read `input`, `reasons` and `nextAction` together.
+For a legacy v1 baseline, `SUPPLY_BOUND_FULL_REVIEW` means to locate a complete
+bound review or request admission for a new one. Never relabel an old report.
+For a candidate, check its schema and status, restore missing inventory or
+repair requirement links as indicated. A runtime mismatch requires checking
+pinned source. A comparison refusal calls for assessing full review.
+For `REDUCE_SCOPE`, split the work without truncating evidence.
+These fields are advisory and covered by `packetDigest`.
 
 `candidateHash` identifies the canonical manifest. `packetDigest` covers the
 returned packet excluding the digest field itself. Both can stay the same

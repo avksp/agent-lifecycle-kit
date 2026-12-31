@@ -11,12 +11,83 @@ from pathlib import Path
 
 from agent_lifecycle.audit.review_packet import prepare_review_packet
 from agent_lifecycle.cli import main
-from agent_lifecycle.contracts import LifecycleError
+from agent_lifecycle.contracts import LifecycleError, canonical_digest
 from agent_lifecycle.contracts.review_input_types import ReviewPacketRequest
-from tests.review import synthetic_case
+from tests.review import synthetic_case, synthetic_full_case, write_json
 
 
 class ReviewPacketServiceTests(unittest.TestCase):
+    def test_legacy_and_unbound_baselines_refuse_without_promotion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            case = synthetic_case(root, git_repository=True, negative=False)
+            legacy = {**case["baseline"], "schemaVersion": "agent-plan-review.v1"}
+            for field in ("reviewAuthority", "subject", "reviewScope"):
+                legacy.pop(field)
+            for report, reason in (
+                (legacy, "review-scope-unavailable"),
+                ({"status": "PASS"}, "review-baseline-verdict-unavailable"),
+                ({"verdict": "ACCEPTED", "reviewer": {"independent": True}}, "review-baseline-verdict-unavailable"),
+                ({**legacy, "advisory": True}, "review-baseline-verdict-unavailable"),
+                ({**case["baseline"], "advisoryOnly": True}, "review-baseline-verdict-unavailable"),
+                ({"schemaVersion": "agent-plan-review.v1", "advisory": True}, "review-baseline-verdict-unavailable"),
+            ):
+                with self.subTest(reason=reason):
+                    write_json(root, "plans/r1/review.json", report)
+                    request = ReviewPacketRequest(
+                        manifest="plans/r2/plan.manifest.json", baseline="plans/r1/review.json"
+                    )
+                    packet = prepare_review_packet(root, request)
+                    self.assertEqual(packet["reasons"], [reason])
+                    self.assertEqual(packet["input"], "baseline")
+                    self.assertEqual(packet["nextAction"], "SUPPLY_BOUND_FULL_REVIEW")
+                    self.assertFalse(packet["modelCallsStarted"])
+                    self.assertEqual(packet["mode"], "FULL_REQUIRED")
+
+    def test_full_baseline_with_invalid_closures_requires_full_review(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            case = synthetic_case(root, git_repository=True, negative=False)
+            request = ReviewPacketRequest(
+                manifest="plans/r2/plan.manifest.json",
+                baseline="plans/r1/review.json",
+                subject_out="next.review-subject.json",
+            )
+            for closures in (None, [{}]):
+                with self.subTest(closures=closures):
+                    write_json(root, "plans/r1/review.json", {**case["baseline"], "findingClosures": closures})
+                    packet = prepare_review_packet(root, request)
+                    self.assertEqual(packet["mode"], "FULL_REQUIRED")
+                    self.assertEqual(packet["reasons"], ["review-closure-invalid"])
+                    self.assertFalse(packet["modelCallsStarted"])
+                    self.assertFalse((root / "next.review-subject.json").exists())
+
+    def test_candidate_refusal_distinguishes_links_from_inventory_and_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = synthetic_full_case(root)["manifest"]
+            path = "plans/r1/plan.manifest.json"
+            request = ReviewPacketRequest(
+                manifest=path, out="x.review-packet.json", subject_out="x.review-subject.json"
+            )
+            for change, action in (
+                ({"schemaVersion": "unknown"}, "CHECK_MANIFEST_SCHEMA_AND_STATUS"),
+                ({"planFiles": [*manifest["planFiles"], "plans/r1/missing.md"]}, "RESTORE_INVENTORY"),
+                ({"acceptance": {"criteria": [{"id": "A1", "evidenceIds": ["E1"]}]}}, "REPAIR_REQUIREMENT_LINKS"),
+            ):
+                with self.subTest(action=action):
+                    write_json(root, path, {**manifest, **change})
+                    packet = prepare_review_packet(root, request)
+                    self.assertEqual(packet["mode"], "FULL_REQUIRED")
+                    self.assertEqual(packet["input"], "candidate")
+                    self.assertEqual(packet["nextAction"], action)
+                    self.assertTrue(packet["readOnly"])
+                    self.assertFalse(packet["modelCallsStarted"])
+                    digest = packet.pop("packetDigest")
+                    self.assertEqual(digest, canonical_digest(packet))
+                    self.assertFalse((root / request.out).exists())
+                    self.assertFalse((root / request.subject_out).exists())
+
     def test_service_and_cli_have_identical_packets(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

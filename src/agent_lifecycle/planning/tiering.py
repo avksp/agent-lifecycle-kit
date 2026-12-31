@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest
+from agent_lifecycle.contracts.tier_policy import TIER_REQUEST_SCHEMA, require_s_tier_policy
 
 RISK_FLAGS = {
     "architecture",
@@ -18,11 +19,15 @@ S1_EMBEDDED_REQUIREMENTS_BYTES = 32768
 
 
 def resolve_sdd_tier(request: dict[str, Any]) -> dict[str, Any]:
+    if request.get("schemaVersion", TIER_REQUEST_SCHEMA) != TIER_REQUEST_SCHEMA:
+        raise LifecycleError("invalid-tier-request", "Unsupported tier request schema")
+    require_s_tier_policy(request)
     task_count = _positive_int(request.get("taskCount"), "taskCount")
     owners = _owners(request.get("executableOwners"))
     hints = set(_strings(request.get("capabilityHints", []), "capabilityHints"))
     risks = _risk_flags(request.get("riskFlags", {}))
     requirements_bytes = _nonnegative_int(request.get("requirementsBytes", 0), "requirementsBytes")
+    external_specification = _boolean(request.get("externalSpecification", False), "externalSpecification")
     reasons: list[str] = []
 
     if len(owners) > 1:
@@ -30,7 +35,7 @@ def resolve_sdd_tier(request: dict[str, Any]) -> dict[str, Any]:
     for name in sorted(RISK_FLAGS):
         if risks.get(name):
             reasons.append(f"{name}-risk")
-    if request.get("externalSpecification") is True:
+    if external_specification:
         reasons.append("external-specification-required")
     if requirements_bytes > S1_EMBEDDED_REQUIREMENTS_BYTES:
         reasons.append("embedded-requirements-byte-ceiling-exceeded")
@@ -57,14 +62,20 @@ def _result(tier: str, reasons: list[str], request: dict[str, Any]) -> dict[str,
 
 
 def _positive_int(value: Any, label: str) -> int:
-    if not isinstance(value, int) or value < 1:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise LifecycleError("invalid-tier-request", f"{label} must be a positive integer")
     return value
 
 
 def _nonnegative_int(value: Any, label: str) -> int:
-    if not isinstance(value, int) or value < 0:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise LifecycleError("invalid-tier-request", f"{label} must be a non-negative integer")
+    return value
+
+
+def _boolean(value: Any, label: str) -> bool:
+    if not isinstance(value, bool):
+        raise LifecycleError("invalid-tier-request", f"{label} must be a boolean")
     return value
 
 
@@ -84,4 +95,4 @@ def _strings(value: Any, label: str) -> list[str]:
 def _risk_flags(value: Any) -> dict[str, bool]:
     if not isinstance(value, dict):
         raise LifecycleError("invalid-tier-request", "riskFlags must be an object")
-    return {name: bool(value.get(name, False)) for name in RISK_FLAGS}
+    return {name: _boolean(flag, "risk flag") for name, flag in value.items()}

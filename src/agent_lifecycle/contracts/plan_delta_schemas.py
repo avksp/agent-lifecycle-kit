@@ -135,6 +135,19 @@ PLAN_DELTA_SCHEMAS: dict[str, dict[str, Any]] = {
         ],
         properties={
             "mode": {"enum": ["FULL", "DELTA_ELIGIBLE", "FULL_REQUIRED"]},
+            "input": {"enum": ["candidate", "baseline", "runtime", "comparison", "packet"]},
+            "nextAction": {
+                "enum": [
+                    "CHECK_INPUT",
+                    "SUPPLY_BOUND_FULL_REVIEW",
+                    "CHECK_MANIFEST_SCHEMA_AND_STATUS",
+                    "RESTORE_INVENTORY",
+                    "REPAIR_REQUIREMENT_LINKS",
+                    "CHECK_RUNTIME_INVENTORY",
+                    "ASSESS_FULL_REVIEW",
+                    "REDUCE_SCOPE",
+                ]
+            },
             "reasons": _BOUNDED_LIST,
             "baseHash": {"type": ["string", "null"]},
             "candidateHash": _DIGEST,

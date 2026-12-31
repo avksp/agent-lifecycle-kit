@@ -18,8 +18,11 @@ from agent_lifecycle.contracts.plan_delta_schemas import (
     PLAN_IMPACT_GRAPH_SCHEMA,
     REVIEW_SCOPE_SCHEMA,
 )
+from agent_lifecycle.contracts.plan_manifest_schemas import MANIFEST_SCHEMA
 from agent_lifecycle.contracts.review_verdict import open_blocking_finding_ids
 from agent_lifecycle.contracts.reviewer_identity_schemas import parse_reviewer_utc
+from agent_lifecycle.contracts.tier_policy import require_s_tier_policy
+from agent_lifecycle.review.manifest_contract import require_plan_manifest_contract
 from agent_lifecycle.review.provenance import validate_native_reviewer_provenance
 
 
@@ -242,7 +245,9 @@ def _impact_links(
     for identifier, criterion in criteria.items():
         key = "acceptance:" + identifier
         required = _impact_refs(criterion, "requirementIds")
-        if not required or not _impact_refs(criterion, "evidenceIds"):
+        if not required or any(item not in requirements for item in required):
+            raise LifecycleError("review-requirement-link-missing", "Criterion needs a known requirement")
+        if not _impact_refs(criterion, "evidenceIds"):
             raise LifecycleError("review-impact-incomplete", "Unlinked criterion")
         for requirement in required:
             _impact_edge(nodes, edges, "requirement:" + requirement, key)
@@ -384,15 +389,12 @@ def review_output_paths(manifest: dict[str, Any]) -> set[str]:
     return paths
 
 
-def make_review_subject(
-    manifest: dict[str, Any],
-    file_digests: dict[str, str],
-    runtime_inputs: dict[str, str],
-) -> dict[str, Any]:
-    """Capture explicit review inputs; this data grants no review authority."""
-    manifest = _impact_object(manifest)
+def _require_subject_manifest(manifest: dict[str, Any]) -> str:
     require_manifest_text(manifest)
-    if manifest.get("schemaVersion") != "agent-plan.v1":
+    if manifest.get("schemaVersion") == MANIFEST_SCHEMA:
+        require_plan_manifest_contract(manifest)
+        require_s_tier_policy(manifest)
+    elif manifest.get("schemaVersion") != "agent-plan.v1":
         raise LifecycleError("review-subject-unsupported", "Unsupported manifest schema")
     status = manifest.get("status")
     if not isinstance(status, str) or status not in {"DRAFT", "FROZEN"}:
@@ -411,10 +413,23 @@ def make_review_subject(
     root = package.get("planArtifactRoot")
     if not isinstance(root, str) or normalize_repo_path(root, label="plan artifact root") != root:
         raise LifecycleError("review-input-invalid", "Canonical package root needed")
+    return root
+
+
+def make_review_subject(
+    manifest: dict[str, Any],
+    file_digests: dict[str, str],
+    runtime_inputs: dict[str, str],
+) -> dict[str, Any]:
+    """Capture explicit review inputs; this data grants no review authority."""
+    manifest = _impact_object(manifest)
+    root = _require_subject_manifest(manifest)
     files = _impact_refs(manifest, "planFiles")
     if not isinstance(file_digests, dict) or not isinstance(runtime_inputs, dict):
         raise LifecycleError("review-input-invalid", "Expected input maps")
     expected = set(files) - review_output_paths(manifest)
+    if manifest.get("schemaVersion") == MANIFEST_SCHEMA and root + "/plan.manifest.json" not in expected:
+        raise LifecycleError("review-input-incomplete", "Manifest input not bound")
     if not expected or set(file_digests) != expected or not runtime_inputs:
         raise LifecycleError("review-input-incomplete", "Unbound review inputs")
     for inventory in (file_digests, runtime_inputs):
@@ -472,15 +487,28 @@ def make_review_scope(
     return body
 
 
-def validate_bound_plan_review(review: dict[str, Any]) -> dict[str, Any]:
-    """Validate complete input/scope bindings without promoting the verdict."""
+def _is_advisory(review: dict[str, Any]) -> bool:
+    return review.get("advisory") is True or review.get("advisoryOnly") is True
+
+
+def _require_bound_review_header(review: dict[str, Any]) -> None:
     verdict = review.get("verdict")
-    if not isinstance(verdict, str) or verdict not in {"READY_TO_FREEZE", "ACCEPTED", "CHANGES_REQUIRED"}:
+    if (
+        review.get("schemaVersion") not in ("agent-plan-review.v1", "agent-plan-review.v2")
+        or _is_advisory(review)
+        or not isinstance(verdict, str)
+        or verdict not in {"READY_TO_FREEZE", "ACCEPTED", "CHANGES_REQUIRED"}
+    ):
         raise LifecycleError("review-baseline-verdict-unavailable", "No complete review verdict")
     validate_independent_review(review)
-    _validate_review_identity_and_findings(review)
     if review.get("schemaVersion") != "agent-plan-review.v2":
         raise LifecycleError("review-scope-unavailable", "Bound v2 review needed")
+    _validate_review_identity_and_findings(review)
+
+
+def validate_bound_plan_review(review: dict[str, Any]) -> dict[str, Any]:
+    """Validate complete input/scope bindings without promoting the verdict."""
+    _require_bound_review_header(review)
     subject = _checked_review_subject(review.get("subject"))
     manifest = subject["manifest"]
     author = manifest.get("author")
@@ -506,6 +534,8 @@ def validate_bound_plan_review(review: dict[str, Any]) -> dict[str, Any]:
     if sorted(set(nodes)) != nodes:
         raise LifecycleError("review-scope-invalid", "Noncanonical coverage")
     if scope["kind"] == "FULL":
+        if review.get("findingClosures", []) != []:
+            raise LifecycleError("review-closure-invalid", "A full baseline has no prior findings to close")
         if review.get("fullReview") is not True or nodes != expected["coveredNodes"]:
             raise LifecycleError("review-incomplete", "Complete baseline required")
     elif review.get("fullReview") is not False:
@@ -559,6 +589,8 @@ def _review_digest(value: Any) -> bool:
 def _delta_refusal_reasons(before: dict[str, Any], after: dict[str, Any]) -> set[str]:
     left, right = before["manifest"], after["manifest"]
     reasons = set()
+    if left.get("schemaVersion") != right.get("schemaVersion"):
+        reasons.add("MANIFEST_SCHEMA_CHANGED")
     if left.get("package", {}).get("id") != right.get("package", {}).get("id"):
         reasons.add("PACKAGE_MISMATCH")
     old_revision, revision = left.get("planRevision"), right.get("planRevision")
@@ -752,6 +784,7 @@ def validate_review_composition(
     """
     if (
         envelope.get("schemaVersion") != COMPOSITE_REVIEW_SCHEMA
+        or _is_advisory(envelope)
         or envelope.get("fullReview") is not False
         or envelope.get("verdict") != "READY_TO_FREEZE"
         or envelope.get("reviewedPlanHash") != canonical_digest(manifest)

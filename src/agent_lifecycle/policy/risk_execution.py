@@ -8,6 +8,7 @@ from typing import cast as _validated_cast
 
 from agent_lifecycle.accounting.source_usage_context import SourceUsageContext, validate_source_usage_context
 from agent_lifecycle.contracts import LifecycleError, canonical_digest
+from agent_lifecycle.contracts.tier_policy import incompatible_tier_policy, require_s_tier_policy
 from agent_lifecycle.policy.quality_floor import resolve_quality_floor
 
 RISK_EXECUTION_POLICY_SCHEMA = "agent-risk-execution-policy.v1"
@@ -22,6 +23,8 @@ def validate_risk_execution_policy(policy: dict[str, Any]) -> dict[str, Any]:
     blockers: list[dict[str, Any]] = []
     if policy.get("schemaVersion") != RISK_EXECUTION_POLICY_SCHEMA:
         blockers.append({"code": "risk-policy-schema-unsupported"})
+    if incompatible_tier_policy(policy):
+        blockers.append({"code": "tier-policy-unsupported"})
     tiers = policy.get("tiers")
     if not isinstance(tiers, dict):
         blockers.append({"code": "risk-policy-tiers-missing"})
@@ -94,6 +97,7 @@ def derive_risk_execution_profile(
     )
 
     _require_frozen_manifest(manifest)
+    require_s_tier_policy(manifest)
     _require_state_lineage(manifest, state, source_revision=source_revision)
     _require_task(manifest, state, task_id)
     policy_validation = validate_risk_execution_policy(risk_policy)

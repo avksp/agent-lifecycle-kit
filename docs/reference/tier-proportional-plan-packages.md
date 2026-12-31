@@ -4,6 +4,12 @@ Release 2.23 provides compact authoring for explicit low-risk S0/S1 work. It
 creates a canonical DRAFT from caller facts; review, freeze, execution approval
 and completion proof remain separate. Existing full S2 packages keep their route.
 
+The 2.x policy keeps independent review for S0. Lock versions v1 through v4
+describe lock formats. None selects a tier policy. Keep existing profile and
+lock bytes unchanged. The S-tier validators reject T0, T1 and T2 in tier maps
+and reject explicit `policy_version` or `policyVersion` overrides. A future
+T-tier workflow requires a separate, explicitly selected v3 profile.
+
 | Tier | Eligibility | Authoring and review |
 | --- | --- | --- |
 | S0 | One explicit mechanical change, one executable owner, all risk flags false | Compact source; separate bounded independent review |
