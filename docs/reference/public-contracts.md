@@ -80,7 +80,8 @@ Stable schema ids:
 - `agent-finding-impact-scope.v1`
 - `agent-finding-impact-scope-validation.v1`
 - `agent-rework-delta-audit-receipt.v1`
-- `agent-rework-delta-audit-receipt-validation.v1`
+- `agent-rework-delta-audit-receipt-validation.v1` identifies the delta audit
+  validation result. The registry has no separate schema for this result.
 - `agent-implementation-audit-report.v1`
 - `agent-implementation-audit-report-validation.v1`
 - `agent-final-implementation-audit.v1`

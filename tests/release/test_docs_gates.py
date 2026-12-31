@@ -17,7 +17,7 @@ TARGET_VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf
 
 class ReleaseDocumentationGateTests(unittest.TestCase):
     def test_cookbook_requires_executable_import_example(self) -> None:
-        from validate_docs_compat import DOC_RULES, _missing_requirements
+        from validate_manuals import DOC_RULES, _missing_requirements
 
         relative = "docs/ru/guides/lifecycle-cookbook.md"
         required = dict(DOC_RULES)[relative]
@@ -27,8 +27,30 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         prose_only = text.replace(command, "other import plan") + "\n" + command
         self.assertEqual(_missing_requirements(relative, prose_only, required), [command])
 
+    def test_command_examples_and_inline_references_are_distinct(self) -> None:
+        from validate_manuals import DOC_RULES, _missing_requirements
+
+        for language in ("", "ru/"):
+            path = f"docs/{language}reference/project-workflow-profile.md"
+            command = "agent-lifecycle project profile check"
+            for example in (
+                f"`{command}`",
+                f"```sh\n{command} --help\n```",
+                f"```sh\n{command} --help;\n```",
+                f"```sh\n{command} -h|cat\n```",
+                f"```sh\n{command}-extra\n```",
+            ):
+                with self.subTest(path=path, example=example):
+                    self.assertIn(command, _missing_requirements(path, example, dict(DOC_RULES)[path]))
+            path = f"docs/{language}reference/local-host-launch.md"
+            warning = "`adapter session start --launch`"
+            for text in (f"<!-- {warning} -->", f"> {warning}", f"```sh\n{warning}\n```", warning[:-1] + " --help`"):
+                with self.subTest(path=path, text=text):
+                    self.assertIn(warning, _missing_requirements(path, text, dict(DOC_RULES)[path]))
+            self.assertNotIn(warning, _missing_requirements(path, warning, dict(DOC_RULES)[path]))
+
     def test_manual_registry_requires_canonical_russian_guides(self) -> None:
-        from validate_docs_compat import MANUAL_PAIRS
+        from validate_manuals import MANUAL_PAIRS
 
         for guide in ("lifecycle-cookbook", "review-mesh-workflow", "issue-to-spec"):
             self.assertEqual(dict(MANUAL_PAIRS)[f"docs/guides/{guide}.md"], (f"docs/ru/guides/{guide}.md",))
@@ -205,6 +227,41 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             with self.subTest(path=relative):
                 _assert_links_resolve(ROOT / relative)
 
+    def test_manual_links_require_visible_exact_destinations(self) -> None:
+        from validate_manuals import _missing_requirements
+
+        for path, target in (
+            ("README.md", "docs/reference/public-contracts.md"),
+            ("docs/reference/cli.md", "https://pypi.org/project/agent-lifecycle-kit/"),
+            ("docs/adapters/codex.md", "usage-modes.md"),
+        ):
+            link = f"[Open\nmanual]({target})"
+            self.assertEqual(_missing_requirements(path, link, (target,)), [])
+            for invalid in (
+                target,
+                f"<!-- {link} -->",
+                f"`{link}`",
+                f"```\n{link}\n```",
+                f"!{link}",
+                rf"\{link}",
+                f"> {link}",
+                f"[Open]({target}extra)",
+                rf"[Open\]({target})",
+                f"[]({target})",
+                f"[Open\n\nmanual]({target})",
+                f"[Open\n> hidden\nmanual]({target})",
+            ):
+                with self.subTest(path=path, invalid=invalid):
+                    self.assertEqual(_missing_requirements(path, invalid, (target,)), [target])
+
+        path = "docs/adapters/usage-modes.md"
+        wrapped = "[Qwen\nCode](qwen-code.md)"
+        self.assertEqual(_missing_requirements(path, wrapped, ("[Qwen Code](qwen-code.md)",)), [])
+        expected = "[Codex](codex.md)"
+        self.assertEqual(_missing_requirements(path, expected, (expected,)), [])
+        for text in ("[Other](codex.md)", f"<!-- {expected} -->"):
+            self.assertEqual(_missing_requirements(path, text, (expected,)), [expected])
+
     def test_local_link_targets_must_exist_inside_repository(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve() / "repo"
@@ -305,61 +362,38 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         ):
             self.assertIn(command, install)
 
-    def test_project_profile_docs_keep_the_defaults_boundary(self) -> None:
-        english = (ROOT / "docs/reference/project-workflow-profile.md").read_text(encoding="utf-8")
-        russian = (ROOT / "docs/ru/reference/project-workflow-profile.md").read_text(encoding="utf-8")
-        for text in (english, russian):
-            self.assertIn("agent-project-workflow-profile.v1", text)
-            self.assertIn("agent-effective-project-workflow-profile.v1", text)
-            self.assertIn("agent-guided-action-receipt.v1", text)
-            self.assertIn("project profile init", text)
-            self.assertIn("project profile check", text)
-            self.assertIn("--project-profile", text)
-            self.assertIn("--no-project-profile", text)
-        self.assertIn("зафиксированный план", russian)
-        self.assertIn("frozen plan", english)
-
-    def test_domain_language_docs_keep_optional_read_only_boundary(self) -> None:
-        english = (ROOT / "docs/reference/project-domain-language.md").read_text(encoding="utf-8")
-        russian = (ROOT / "docs/ru/reference/project-domain-language.md").read_text(encoding="utf-8")
-        for text in (english, russian):
-            self.assertIn("agent-project-domain-language.v1", text)
-            self.assertIn("project language check", text)
-            self.assertIn("project language audit", text)
-            self.assertIn("qualification", text)
-            self.assertIn("--language-before", text)
-        self.assertIn("read-only", english)
-        self.assertIn("только для чтения", russian)
-        self.assertIn("does not grant write authority", english)
-        self.assertIn("не выдаёт полномочия записи", russian)
-
-    def test_public_locator_docs_keep_offline_security_boundary(self) -> None:
-        english = (ROOT / "docs/reference/public-locators-and-redaction.md").read_text(encoding="utf-8")
-        russian = (ROOT / "docs/ru/reference/public-locators-and-redaction.md").read_text(encoding="utf-8")
-        for text in (english, russian):
-            self.assertIn("agent-public-evidence-locator.v1", text)
-            self.assertIn("HTTP(S)", text)
-            self.assertIn("Review Mesh", text)
-        self.assertIn("does not fetch the URL", english)
-        self.assertIn("не загружает URL", russian)
-
     def test_cli_docs_keep_fail_closed_task_evidence_boundary(self) -> None:
-        english = (ROOT / "docs/reference/cli.md").read_text(encoding="utf-8")
-        russian = (ROOT / "docs/ru/reference/cli.md").read_text(encoding="utf-8")
-        for text in (english, russian):
-            for marker in (
-                "actor",
-                "actorRunId",
-                "reviewId",
-                "task-result-invalid",
-                "task-review-invalid",
-                "task-review-self-certification",
+        from validate_manuals import DOC_RULES, _missing_requirements
+
+        for path in ("docs/reference/cli.md", "docs/ru/reference/cli.md"):
+            text = (ROOT / path).read_text(encoding="utf-8")
+            required = dict(DOC_RULES)[path]
+            self.assertEqual(_missing_requirements(path, text, required), [])
+            for token in (
+                "`actor`",
+                "`task-result-invalid`",
+                "`task-review-self-certification`",
+                "`plan-lock-exists`",
+                "`agent-lifecycle conformance`",
             ):
-                self.assertIn(marker, text)
-        self.assertIn("Historical evidence remains readable", english)
-        self.assertIn("Исторические подтверждения остаются", russian)
+                with self.subTest(page=path, token=token):
+                    hidden = text.replace(token, f"<!-- {token} -->")
+                    self.assertIn(token, _missing_requirements(path, hidden, required))
+
+    def test_adapter_start_requires_a_visible_command(self) -> None:
+        from validate_manuals import _missing_requirements
+
+        command = "agent-lifecycle start --adapter codex --file task.md"
+        example = f"```sh\n{command}\n```"
+        for page in ("docs/adapters/codex.md", "docs/ru/adapters/codex.md"):
+            with self.subTest(page=page):
+                self.assertEqual(_missing_requirements(page, example, (command,)), [])
+                for text in (command, f"<!--\n{example}\n-->", example.replace("task.md", "task.md --help")):
+                    self.assertEqual(_missing_requirements(page, text, (command,)), [command])
 
     def test_every_adapter_page_explains_inside_host_and_command_routes(self) -> None:
+        from validate_manuals import _missing_requirements, manual_links
+
         descriptors = {
             payload["adapterId"]: payload
             for path in sorted((ROOT / "adapters").glob("*/adapter.descriptor.json"))
@@ -369,8 +403,6 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         russian_modes = (ROOT / "docs/ru/adapters/usage-modes.md").read_text(encoding="utf-8")
         english_matrix = (ROOT / "docs/adapters/support-matrix.md").read_text(encoding="utf-8")
         russian_matrix = (ROOT / "docs/ru/adapters/support-matrix.md").read_text(encoding="utf-8")
-        english_launch = (ROOT / "docs/reference/qualified-host-launch.md").read_text(encoding="utf-8")
-        russian_launch = (ROOT / "docs/ru/reference/qualified-host-launch.md").read_text(encoding="utf-8")
         english_quickstart = (ROOT / "docs/guides/quickstart.md").read_text(encoding="utf-8")
         russian_quickstart = (ROOT / "docs/ru/quickstart.md").read_text(encoding="utf-8")
         display_names = {
@@ -398,13 +430,14 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             "pi",
         }
 
-        self.assertIn("../adapters/usage-modes.md", english_quickstart)
-        self.assertIn("adapters/usage-modes.md", russian_quickstart)
+        self.assertIn("../adapters/usage-modes.md", manual_links(english_quickstart))
+        self.assertIn("adapters/usage-modes.md", manual_links(russian_quickstart))
         for text in (english_modes, russian_modes):
             self.assertIn("agent-workflow-orchestrator", text)
             self.assertIn("PLANNING_ONLY_QUALIFIED", text)
 
-        for adapter_id, descriptor in descriptors.items():
+        navigation = [manual_links(page) for page in (english_modes, russian_modes, english_matrix, russian_matrix)]
+        for adapter_id in descriptors:
             with self.subTest(adapter=adapter_id):
                 command = f"agent-lifecycle start --adapter {adapter_id} --file task.md"
                 english_page = (ROOT / f"docs/adapters/{adapter_id}.md").read_text(encoding="utf-8")
@@ -412,16 +445,15 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                 name = display_names[adapter_id]
                 self.assertIn(f"`{adapter_id}`", english_modes)
                 self.assertIn(f"`{adapter_id}`", russian_modes)
-                self.assertIn(f"[{name}]({adapter_id}.md)", english_modes)
-                self.assertIn(f"[{name}]({adapter_id}.md)", russian_modes)
-                self.assertIn(f"[{name}]({adapter_id}.md)", english_matrix)
-                self.assertIn(f"[{name}]({adapter_id}.md)", russian_matrix)
-                self.assertIn(f"[{name}](../adapters/{adapter_id}.md)", english_launch)
-                self.assertIn(f"[{name}](../adapters/{adapter_id}.md)", russian_launch)
-                self.assertIn(command, english_page)
-                self.assertIn(command, russian_page)
-                self.assertIn("usage-modes.md", english_page)
-                self.assertIn("usage-modes.md", russian_page)
+                for links in navigation:
+                    self.assertIn(f"[{name}]({adapter_id}.md)", links)
+                for page, text in (
+                    (f"docs/adapters/{adapter_id}.md", english_page),
+                    (f"docs/ru/adapters/{adapter_id}.md", russian_page),
+                ):
+                    self.assertEqual(_missing_requirements(page, text, (command,)), [], page)
+                self.assertIn("usage-modes.md", manual_links(english_page))
+                self.assertIn("usage-modes.md", manual_links(russian_page))
                 if adapter_id in inside_session_adapters:
                     self.assertIn("agent-workflow-orchestrator", english_page)
                     self.assertIn("agent-workflow-orchestrator", russian_page)
@@ -430,9 +462,6 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                 else:
                     self.assertIn("command creates ALK intake", english_page)
                     self.assertIn("Команда создаёт входные артефакты ALK", russian_page)
-                version = descriptor["qualifiedLaunch"]["expectedHostVersion"]
-                self.assertIn(version, english_launch)
-                self.assertIn(version, russian_launch)
 
         self.assertEqual(len(descriptors), 12)
         self.assertIn(
@@ -441,6 +470,41 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         self.assertIn(
             "## Проверенные профили", (ROOT / "docs/ru/reference/qualified-host-launch.md").read_text(encoding="utf-8")
         )
+
+    def test_launch_versions_are_bound_to_visible_adapter_rows(self) -> None:
+        from validate_manuals import DOC_RULES, _check_doc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _copy_manual_inputs(root)
+            for language in ("", "ru/"):
+                for guide in ("qualified-host-launch", "planning-only-launch"):
+                    path = f"docs/{language}reference/{guide}.md"
+                    text = (ROOT / path).read_text(encoding="utf-8")
+                    codex, claude = (
+                        next(line for line in text.splitlines() if line.startswith("| ") and name in line)
+                        for name in ("Codex", "Claude Code")
+                    )
+                    version, other = (row.split("|")[2].strip() for row in (codex, claude))
+                    swapped = text.replace(codex, codex.replace(version, other)).replace(
+                        claude, claude.replace(other, version)
+                    )
+                    cases = {
+                        "swapped": swapped,
+                        "hidden": text.replace(codex, f"<!--\n{codex}\n-->"),
+                        "hidden cells": text.replace(codex, f"<!--\n{codex} --> | visible |"),
+                        "same label": text.replace(codex, f"<!--\n{codex} --> {codex.replace(version, '`stale`')}"),
+                        "wrong cell": text.replace(codex, codex.replace(version, f"<!-- --> | {version}")),
+                        "duplicate": text.replace(codex, f"{codex}\n{codex}"),
+                        "example": text.replace(codex, f"```\n{codex}\n```"),
+                    }
+                    for case, candidate in cases.items():
+                        with self.subTest(path=path, case=case):
+                            _write_text(root / path, candidate)
+                            blockers = []
+                            check = _check_doc(root, path, dict(DOC_RULES)[path], blockers, set())
+                            self.assertEqual(check["status"], "FAIL")
+                            self.assertIn("docs-launch-version", {b["code"] for b in blockers})
 
     def test_task_flow_docs_define_completion_and_cost_boundaries(self) -> None:
         english = (ROOT / "docs/guides/how-alk-works.md").read_text(encoding="utf-8")
@@ -451,12 +515,9 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         lifecycle_cost = (ROOT / "docs/reference/lifecycle-cost.md").read_text(encoding="utf-8")
         lifecycle_cost_ru = (ROOT / "docs/ru/reference/lifecycle-cost.md").read_text(encoding="utf-8")
 
-        self.assertIn("completion-control problem", english)
         self.assertIn("external coding agent", english)
-        self.assertIn("does not by itself prove", english)
         self.assertIn("задачу управления завершением", russian)
         self.assertIn("внешний кодовый агент", russian)
-        self.assertIn("не доказывает", russian)
         self.assertIn("coordinates coding-agent work", root_readme)
         self.assertIn("координирует работу кодового агента", russian_readme)
         self.assertIn("## Соразмерность процесса задаче", russian_architecture)
@@ -464,16 +525,26 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             self.assertIn("pipelineCompliance", text)
             self.assertIn("coordination", text)
 
+    def test_review_guidance_allows_soft_wraps_only_in_visible_prose(self) -> None:
+        from validate_manuals import _missing_requirements
+
+        for path, phrase in (
+            ("docs/guides/how-alk-works.md", "If no alternative model is available"),
+            ("docs/ru/reference/review-mesh.md", "не делают Review Mesh обязательным"),
+        ):
+            first, rest = phrase.split(" ", 1)
+            with self.subTest(path=path):
+                for separator in ("  \n", "\n\n", "\n> hidden\n", " `token` ", "\n```\nexample\n```\n"):
+                    self.assertEqual(_missing_requirements(path, first + separator + rest, (phrase,)), [phrase])
+                for hidden in (f"<!-- {phrase} -->", f"> {phrase}", f"```\n{phrase}\n```"):
+                    self.assertEqual(_missing_requirements(path, hidden, (phrase,)), [phrase])
+                self.assertEqual(_missing_requirements(path, f"{first}\n  {rest}", (phrase,)), [])
+
     def test_multi_model_review_is_explicit_and_host_started(self) -> None:
         english_quickstart = (ROOT / "docs/guides/quickstart.md").read_text(encoding="utf-8")
         russian_quickstart = (ROOT / "docs/ru/quickstart.md").read_text(encoding="utf-8")
         english_guide = (ROOT / "docs/guides/how-alk-works.md").read_text(encoding="utf-8")
         russian_guide = (ROOT / "docs/ru/guides/how-alk-works.md").read_text(encoding="utf-8")
-        english_workflow = (ROOT / "docs/guides/review-mesh-workflow.md").read_text(encoding="utf-8")
-        russian_workflow = (ROOT / "docs/ru/review-mesh-workflow.md").read_text(encoding="utf-8")
-        english_reference = (ROOT / "docs/reference/review-mesh.md").read_text(encoding="utf-8")
-        russian_reference = (ROOT / "docs/ru/reference/review-mesh.md").read_text(encoding="utf-8")
-
         self.assertIn("## Optional review with several AI models", english_quickstart)
         self.assertIn("## Дополнительная проверка несколькими моделями ИИ", russian_quickstart)
         for text in (english_quickstart, russian_quickstart):
@@ -482,75 +553,61 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             self.assertIn("reviewer-c", text)
         self.assertIn("## Review with several AI models", english_guide)
         self.assertIn("## Проверка несколькими моделями ИИ", russian_guide)
-        self.assertIn("Any available combination is valid", english_guide)
-        self.assertIn("Допустимы любые доступные сочетания", russian_guide)
-        self.assertIn("If no alternative model is available", english_guide)
-        self.assertIn("Если другой модели нет", russian_guide)
-        self.assertIn("ALK does not become a model broker", english_workflow)
-        self.assertIn("ALK не становится\nп\u043e\u0441\u0440\u0435дник\u043eм провайдера", russian_workflow)
-        self.assertIn("Review Mesh is optional and off by\ndefault", english_workflow)
-        self.assertIn("Review Mesh необязателен и по умолчанию\nвыключ\u0435н", russian_workflow)
-        self.assertIn("never mandatory by installation", english_reference)
-        self.assertIn("не делают Review Mesh обязательным", russian_reference)
+        for lang in ("", "ru/"):
+            self.assertTrue((ROOT / f"docs/{lang}reference/review-mesh.md").is_file())
 
-    def test_plugin_update_guidance_covers_pinned_codex_and_claude_flows(self) -> None:
-        for relative_path in (
-            "docs/adapters/install.md",
-            "docs/ru/adapters/install.md",
-            "docs/reference/plugin-publication.md",
-            "docs/ru/reference/plugin-publication.md",
-        ):
-            with self.subTest(path=relative_path):
-                text = (ROOT / relative_path).read_text(encoding="utf-8")
-                self.assertIn("codex plugin marketplace remove agent-lifecycle-kit", text)
-                self.assertIn("--ref vX.Y.Z", text)
-                self.assertIn("codex plugin marketplace upgrade", text)
-                self.assertIn("claude plugin marketplace update agent-lifecycle-kit", text)
-                self.assertIn("claude plugin update agent-lifecycle-kit@agent-lifecycle-kit", text)
+    def test_mesh_workflows_keep_review_optional_and_host_started(self) -> None:
+        from validate_manuals import manual_prose
 
-    def test_architecture_comparison_and_cli_cover_current_strategy_surface(self) -> None:
-        architecture = (ROOT / "docs/architecture/modular-controller.md").read_text(encoding="utf-8")
-        for required in (
-            "policy/execution_strategy.py",
-            "benchmarks/*",
-            "contracts/benchmark_schemas.py",
-            "cli/benchmarks.py",
-            "41 and 53 lines respectively",
-        ):
-            self.assertIn(required, architecture)
-
-        comparisons = (
-            ("docs/reference/project-comparison.md", "provider-neutral execution strategy", "false acceptances"),
+        for path, broker, default in (
             (
-                "docs/ru/reference/project-comparison.md",
-                "нейтральная к провайдеру стратегия выполнения",
-                "ложной приёмке",
+                "guides/review-mesh-workflow.md",
+                "ALK does not become a model broker",
+                "Review Mesh is optional and off by default",
             ),
-        )
-        for relative_path, strategy_text, quality_text in comparisons:
-            with self.subTest(path=relative_path):
-                text = (ROOT / relative_path).read_text(encoding="utf-8")
-                self.assertIn(strategy_text, text)
-                self.assertIn(quality_text, text)
+            (
+                "ru/review-mesh-workflow.md",
+                "ALK не становится посредником провайдера",
+                "Review Mesh необязателен и по умолчанию выключен",
+            ),
+            (
+                "ru/guides/review-mesh-workflow.md",
+                "ALK не становится посредником провайдеров",
+                "Review Mesh необязателен и выключен по умолчанию",
+            ),
+        ):
+            with self.subTest(path=path):
+                prose = manual_prose((ROOT / "docs" / path).read_text(encoding="utf-8"))
+                self.assertIn(broker, prose)
+                self.assertIn(default, prose)
 
+    def test_install_and_update_commands_require_exact_fenced_arguments(self) -> None:
+        from manual_contracts import DOC_RULES, INSTALL_COMMANDS, PLUGIN_UPDATE, UPDATE_COMMANDS
+        from validate_manuals import _missing_requirements
+
+        rules = dict(DOC_RULES)
+        for language in ("", "ru/"):
+            self.assertLessEqual(set(INSTALL_COMMANDS), set(rules[f"docs/{language}guides/install-and-first-run.md"]))
+            for path in ("adapters/install.md", "reference/plugin-publication.md"):
+                self.assertLessEqual(set(PLUGIN_UPDATE), set(rules[f"docs/{language}{path}"]))
+        for item in (*INSTALL_COMMANDS, *UPDATE_COMMANDS):
+            with self.subTest(command=item):
+                valid = f"```sh\n{item}  # user's note\n```"
+                self.assertEqual(_missing_requirements("manual.md", valid, (item,)), [])
+                for invalid in (
+                    item,
+                    f"```sh\n{item}-other\n```",
+                    f"```sh\n{item} --help\n```",
+                    f"```sh\n{item}#other\n```",
+                    f'```sh\n{item} "#other"\n```',
+                ):
+                    self.assertEqual(_missing_requirements("manual.md", invalid, (item,)), [item])
+
+    def test_cli_covers_conformance(self) -> None:
         for relative_path in ("docs/reference/cli.md", "docs/ru/reference/cli.md"):
             with self.subTest(path=relative_path):
                 text = (ROOT / relative_path).read_text(encoding="utf-8")
-                self.assertIn("agent-lifecycle tier resolve --request <request.json>", text)
                 self.assertIn("agent-lifecycle conformance", text)
-
-    def test_risk_aware_execution_docs_cover_profile_handoff_and_usage(self) -> None:
-        for relative_path in (
-            "docs/reference/risk-aware-execution.md",
-            "docs/ru/reference/risk-aware-execution.md",
-        ):
-            with self.subTest(path=relative_path):
-                text = (ROOT / relative_path).read_text(encoding="utf-8")
-                self.assertIn("--risk-profile-out", text)
-                self.assertIn("workflow task-start", text)
-                self.assertIn("--risk-profile", text)
-                self.assertIn("usage.invocations", text)
-                self.assertIn("agent-risk-execution-profile.v1", text)
 
     def test_reference_task_docs_cover_command_metrics_and_boundaries(self) -> None:
         for relative_path in (
@@ -562,20 +619,11 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             with self.subTest(path=relative_path):
                 text = (ROOT / relative_path).read_text(encoding="utf-8")
                 self.assertIn("agent-lifecycle benchmark evaluate", text)
-                self.assertIn("falseAcceptanceCount", text)
                 self.assertIn("benchmarks/reference-tasks/manifest.json", text)
 
-        english = (ROOT / "docs/reference/reference-task-evaluation.md").read_text(encoding="utf-8")
-        self.assertIn("`ATTESTED`, `ESTIMATED`, and `MISSING`", english)
-        self.assertIn("does not call a model", english)
-
-        russian = (ROOT / "docs/ru/reference/reference-task-evaluation.md").read_text(encoding="utf-8")
-        self.assertIn("`ATTESTED`, `ESTIMATED` и `MISSING`", russian)
-        self.assertIn("не вызывает модель", russian)
-
-        for text in (english, russian):
+        for lang in ("", "ru/"):
+            text = (ROOT / f"docs/{lang}reference/reference-task-evaluation.md").read_text(encoding="utf-8")
             self.assertIn("agent-lifecycle benchmark compare", text)
-            self.assertIn("agent-reference-task-comparison.v1", text)
 
     def test_structured_result_docs_preserve_qualification_boundaries(self) -> None:
         for relative_path in (
@@ -584,11 +632,6 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         ):
             with self.subTest(path=relative_path):
                 text = (ROOT / relative_path).read_text(encoding="utf-8")
-                self.assertIn("agent-structured-result-capability.v1", text)
-                self.assertIn("agent-structured-result-selection.v1", text)
-                self.assertIn("agent-structured-result-validation.v1", text)
-                self.assertIn("agent-structured-result-measurement.v1", text)
-                self.assertIn("NO_RECOMMENDATION", text)
                 self.assertIn("advisoryOnly", text)
                 self.assertNotIn("response_format", text)
 
@@ -600,19 +643,10 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             with self.subTest(path=relative_path):
                 text = (ROOT / relative_path).read_text(encoding="utf-8")
                 self.assertIn("agent-lifecycle start --adapter codex", text)
-                self.assertIn("agent-lifecycle strategy resolve", text)
-                self.assertIn("agent-lifecycle task compile-small", text)
-                self.assertIn("agent-lifecycle benchmark compare", text)
-                self.assertIn("DEFERRED_UNTIL_FREEZE", text)
-                self.assertIn("agent-execution-strategy.v1", text)
-                self.assertIn("automaticAdoptionEligible", text)
-                self.assertIn("--strategy-out", text)
-                self.assertIn("--strategy-descriptor", text)
-                self.assertIn("--strategy-capability-manifest", text)
-                self.assertIn("modelCallsStarted: false", text)
-                self.assertIn("RELEASE_FULL", text)
 
     def test_python_package_guidance_is_synchronized(self) -> None:
+        from validate_manuals import manual_links
+
         package_url = "https://pypi.org/project/agent-lifecycle-kit/"
         package_pins: list[str] = []
         for relative_path in (
@@ -626,151 +660,54 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         ):
             with self.subTest(path=relative_path):
                 text = (ROOT / relative_path).read_text(encoding="utf-8")
-                self.assertIn(package_url, text)
+                self.assertIn(package_url, manual_links(text))
                 self.assertIn("Python 3.11-3.15", text)
                 match = re.search(r"python -m pip install agent-lifecycle-kit==([0-9]+\.[0-9]+\.[0-9]+)", text)
                 self.assertIsNotNone(match)
                 package_pins.append(match.group(1))
         self.assertEqual(len(set(package_pins)), 1)
 
-    def test_external_verification_docs_preserve_trust_boundary(self) -> None:
-        english = (ROOT / "docs/reference/external-verification-checks.md").read_text(encoding="utf-8")
-        russian = (ROOT / "docs/ru/reference/external-verification-checks.md").read_text(encoding="utf-8")
-        for required in (
-            "agent-lifecycle quality external-check",
-            "import-boundaries",
-            "module-dependencies",
-            "declared-dependencies",
-            "UNAVAILABLE",
-            "authorityClaimed",
-            "Raw stdout and stderr are not persisted",
-            "source snapshot",
+    def test_reference_boundaries_outside_the_manual_registry(self) -> None:
+        # Mesh is optional in compatibility fixtures but mandatory in the source tree.
+        for language, disclaimer in (
+            ("", "not a task queue, daemon, model runtime or workflow controller"),
+            ("ru", "не является очередью задач, daemon, средой выполнения модели"),
         ):
-            self.assertIn(required, english)
-        for required in (
-            "agent-lifecycle quality external-check",
-            "import-boundaries",
-            "module-dependencies",
-            "declared-dependencies",
-            "UNAVAILABLE",
-            "authorityClaimed",
-            "Сырые stdout и stderr не сохраняются",
-            "снимок исходного дерева",
+            root = ROOT / "docs" / language / "reference"
+            for name in ("external-verification-checks", "external-tool-jobs", "security-analysis-profile"):
+                path = root / f"{name}.md"
+                with self.subTest(path=path):
+                    text = path.read_text(encoding="utf-8")
+                    self.assertNotIn("oracle", text.lower())
+                    if name == "external-tool-jobs":
+                        self.assertIn("CANCELLED", text)
+                        self.assertIn(disclaimer, text)
+            self.assertIn("CRITICAL", (root / "review-mesh.md").read_text(encoding="utf-8"))
+
+    def test_manual_fields_require_exact_inline_key_and_value(self) -> None:
+        from validate_manuals import _missing_requirements
+
+        for name, value in (
+            ("trusted", "false"),
+            ("qualityFloorPreserved", "true"),
+            ("usageNormalization.status", "FIXTURE_ONLY"),
+            ("status", "ATTESTED"),
+            ("source", "host"),
         ):
-            self.assertIn(required, russian)
-        self.assertNotIn("oracle", english.lower())
-        self.assertNotIn("oracle", russian.lower())
-
-    def test_external_tool_job_docs_preserve_optional_bounded_authority(self) -> None:
-        english = (ROOT / "docs/reference/external-tool-jobs.md").read_text(encoding="utf-8")
-        russian = (ROOT / "docs/ru/reference/external-tool-jobs.md").read_text(encoding="utf-8")
-        for text in (english, russian):
-            for marker in (
-                "agent-external-job-request.v1",
-                "adapter external-job run",
-                "CANCELLED",
-                "EXPIRED",
-                ".alk/external-jobs",
-                "0700",
-                "0600",
-                "NO_FINAL_VERDICT",
-                "authorityClaimed: false",
-                "productionPromotionClaimed: false",
-                "ALK_EXTERNAL_JOB_ARTIFACT_DIR",
-                "cancelGraceSeconds * 3",
-            ):
-                self.assertIn(marker, text)
-            self.assertNotIn("oracle", text.lower())
-        self.assertIn("not a task queue, daemon, model runtime or workflow controller", english)
-        self.assertIn(
-            "не является очередью задач, daemon, средой выполнения модели",
-            russian,
-        )
-
-    def test_security_analysis_docs_preserve_untrusted_and_independent_boundaries(self) -> None:
-        english = (ROOT / "docs/reference/security-analysis-profile.md").read_text(encoding="utf-8")
-        russian = (ROOT / "docs/ru/reference/security-analysis-profile.md").read_text(encoding="utf-8")
-        for text in (english, russian):
-            self.assertIn("trusted: false", text)
-            self.assertIn("authorityClaimed: false", text)
-            self.assertIn("security-analysis-verification-required", text)
-            self.assertNotIn("oracle", text.lower())
-        self.assertIn("host-process calls are disabled", english)
-        self.assertIn("вызовы модели, сети и процессов хоста по умолчанию запрещены", russian)
-
-    def test_review_efficiency_docs_preserve_quality_and_authority_boundaries(self) -> None:
-        efficiency = (
-            (ROOT / "docs/reference/review-efficiency.md").read_text(encoding="utf-8"),
-            (ROOT / "docs/ru/reference/review-efficiency.md").read_text(encoding="utf-8"),
-        )
-        independence = (
-            (ROOT / "docs/reference/evidence-independence.md").read_text(encoding="utf-8"),
-            (ROOT / "docs/ru/reference/evidence-independence.md").read_text(encoding="utf-8"),
-        )
-        review_mesh = (
-            (ROOT / "docs/reference/review-mesh.md").read_text(encoding="utf-8"),
-            (ROOT / "docs/ru/reference/review-mesh.md").read_text(encoding="utf-8"),
-        )
-        for text in efficiency:
-            for marker in (
-                "metrics audit-efficiency",
-                "qualityFloorPreserved: true",
-                "advisoryOnly: true",
-                "autoApply: false",
-                "UNAVAILABLE",
-                "NO_COMPARISON",
-                "FULL_AUDIT",
-            ):
-                self.assertIn(marker, text)
-
-        implementation_audit = (
-            (ROOT / "docs/reference/implementation-audit.md").read_text(encoding="utf-8"),
-            (ROOT / "docs/ru/reference/implementation-audit.md").read_text(encoding="utf-8"),
-        )
-        for text in implementation_audit:
-            for marker in (
-                "agent-lifecycle audit delta",
-                "agent-rework-delta-audit-receipt.v1",
-                "FULL_AUDIT_REQUIRED",
-            ):
-                self.assertIn(marker, text)
-        for text in independence:
-            for marker in ("statistical-check", "150", "300", "agent-statistical-evidence-set.v1"):
-                self.assertIn(marker, text)
-        for text in review_mesh:
-            for marker in (
-                "maxPlanReviewRounds",
-                "maxTaskAttempts",
-                "CRITICAL",
-                "agent-finding-disposition.v1",
-                "NO_FINAL_VERDICT",
-                "never becomes argv" if "# Review Mesh" in text else "никогда не становится argv",
-            ):
-                self.assertIn(marker, text)
-
-    def test_security_docs_describe_blocked_launch_and_fail_closed_receipts(self) -> None:
-        managed_sessions = [
-            ROOT / "docs/reference/managed-adapter-sessions.md",
-            ROOT / "docs/ru/reference/managed-adapter-sessions.md",
-        ]
-        for path in managed_sessions:
-            with self.subTest(path=path):
-                text = path.read_text(encoding="utf-8")
-                self.assertIn("adapter-generic-launch-disabled", text)
-                self.assertIn("WRAPPER_ONLY", text)
-                self.assertIn("шаблоны" if "/docs/ru/" in path.as_posix() else "wildcard", text)
-
-        for path in (
-            ROOT / "docs/security/neutrality-contract.md",
-            ROOT / "docs/ru/security/neutrality-contract.md",
-        ):
-            with self.subTest(path=path):
-                text = path.read_text(encoding="utf-8")
-                self.assertIn("readRaces", text)
-                self.assertIn("pathAliasConflicts", text)
-
-        readiness = (ROOT / "docs/reference/readiness-diagnostics.md").read_text(encoding="utf-8")
-        self.assertIn("schema-validated installation facts", readiness)
+            pair = f"{name}: {value}"
+            for item in (pair, f"`{pair}`"):
+                with self.subTest(item=item):
+                    required = (item,)
+                    valid = f"`{name} :  {value}`"
+                    self.assertEqual(_missing_requirements("manual.md", valid, required), [])
+                    for invalid in (
+                        f"`{pair}Extra`",
+                        f"`other.{pair}`",
+                        f"<!-- `{pair}` -->",
+                        f"```text\n`{pair}`\n```",
+                        "`source: core-estimate` and `status: ESTIMATED`",
+                    ):
+                        self.assertEqual(_missing_requirements("manual.md", invalid, required), [item])
 
     def test_russian_docs_link_to_russian_docs(self) -> None:
         for path in sorted((ROOT / "docs/ru").rglob("*.md")):
@@ -801,8 +738,27 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                 text = path.read_text(encoding="utf-8").casefold()
                 self.assertNotRegex(text, r"деф+ект")
 
+    def test_cli_reference_requires_all_options_in_one_example(self) -> None:
+        from validate_manuals import _missing_requirements
+
+        command = "agent-lifecycle plan lock-create"
+        options = "--review plan-review.json --repository-root . --manifest plan.manifest.json"
+        for lang in ("", "ru/"):
+            path = f"docs/{lang}reference/cli.md"
+            with self.subTest(path=path):
+                valid = f"```sh\n{command} {options}\n```"
+                self.assertEqual(_missing_requirements(path, valid, (command,)), [])
+                for invalid in (
+                    f"{command} {options}",
+                    valid.replace("--review", "--review-preflight"),
+                    valid.replace("--repository-root", "other"),
+                    valid.replace("--manifest", "\nagent-lifecycle plan check --manifest"),
+                    valid.replace("lock-create", "check"),
+                ):
+                    self.assertEqual(_missing_requirements(path, invalid, (command,)), [command])
+
     def test_required_examples_match_tokens_in_their_own_manual(self) -> None:
-        from validate_docs_compat import _missing_requirements
+        from validate_manuals import _missing_requirements
 
         progress = "agent-lifecycle report progress"
         start = "agent-lifecycle start --adapter <adapter-id> --file task.md"
@@ -819,6 +775,47 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                 self.assertEqual(_missing_requirements(path, valid, (start, progress)), [])
                 self.assertEqual(_missing_requirements(path, progress, (progress,)), [progress])
 
+    def test_required_flags_belong_to_the_documented_command(self) -> None:
+        from validate_manuals import DOC_RULES, _missing_requirements
+
+        for path, items in DOC_RULES:
+            for item in items:
+                if item.startswith("--"):
+                    with self.subTest(path=path, item=item):
+                        wrong = f"{item}\n```sh\nagent-lifecycle version {item}\n```"
+                        self.assertEqual(_missing_requirements(path, wrong, (item,)), [item])
+
+    def test_flag_examples_require_exact_arguments_in_one_invocation(self) -> None:
+        from validate_manuals import _missing_requirements
+
+        for item, command in (
+            ("--dialect spec-kit", "agent-lifecycle import plan --dialect spec-kitty"),
+            ("--risk-profile", "agent-lifecycle workflow task-start --risk-profile-out p"),
+            ("--watch", "agent-lifecycle report progress --watch-iterations 10"),
+            ("--terminal", "agent-lifecycle goal view --terminal"),
+            ("--terminal", "agent-lifecycle report progress --watch --terminal"),
+            ("--ref vX.Y.Z", "codex plugin marketplace add other/repo --ref vX.Y.Z"),
+            ("--compact", "agent-lifecycle plan verify # --compact"),
+            ("--compact", "agent-lifecycle plan verify && echo --compact"),
+            ("--compact", "agent-lifecycle plan verify -- --compact"),
+            ("--ref vX.Y.Z", "codex plugin marketplace remove example --ref vX.Y.Z"),
+            ("--include-local-artifacts", "agent-lifecycle-neutrality bootstrap --include-local-artifacts"),
+        ):
+            with self.subTest(command=command):
+                text = f"```sh\n{command}\n```"
+                self.assertEqual(_missing_requirements("manual.md", text, (item,)), [item])
+        for language in ("", "ru/"):
+            path = f"docs/{language}reference/planning-only-launch.md"
+            split = "```sh\nagent-lifecycle start --mode plan\nagent-lifecycle start --launch\n```"
+            self.assertTrue(_missing_requirements(path, split, ("--mode plan", "--launch")))
+            together = "```sh\nagent-lifecycle start --launch \\\n  --mode 'plan'\n```"
+            self.assertEqual(_missing_requirements(path, together, ("--mode plan", "--launch")), [])
+            for override in ("--mode review", "--mode=review"):
+                conflict = together.replace("'plan'", f"'plan' {override}")
+                self.assertEqual(
+                    _missing_requirements(path, conflict, ("--mode plan", "--launch")), ["--mode plan", "--launch"]
+                )
+
     def test_malformed_example_preserves_document_failure_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -831,7 +828,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                 )
             evidence = root / "invalid.json"
             result = _run_no_check(
-                "tools/release/validate_docs_compat.py", "--root", str(root), "--evidence", str(evidence)
+                "tools/release/validate_manuals.py", "--root", str(root), "--evidence", str(evidence)
             )
             self.assertNotEqual(result.returncode, 0)
             payload = json.loads(evidence.read_text(encoding="utf-8"))
@@ -848,11 +845,48 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                 ],
             )
 
+    def test_release_guides_require_fenced_validator_calls_in_both_languages(self) -> None:
+        from validate_manuals import DOC_RULES, _missing_requirements
+
+        for lang in ("", "ru/"):
+            for manual in ("adapters/live-promotion-runbook.md", "guides/verified-adapter-release-checklist.md"):
+                path = f"docs/{lang}{manual}"
+                requirements = dict(DOC_RULES)[path]
+                self.assertIn("validate_manuals.py", requirements)
+                if "runbook" in path:
+                    self.assertIn("validate_host_env_hygiene.py", requirements)
+                for script in requirements:
+                    if not script.endswith(".py"):
+                        continue
+                    with self.subTest(path=path, script=script):
+                        self.assertTrue((ROOT / "tools/release" / script).is_file())
+                        command = f"python tools/release/{script}"
+                        example = f"{command} --evidence report.json"
+                        for invalid in (example, f"```bash\n{command}\n```", f"```bash\n{example} --help\n```"):
+                            self.assertEqual(_missing_requirements(path, invalid, (script,)), [script])
+
+    def test_release_validator_cannot_borrow_another_commands_evidence(self) -> None:
+        from validate_manuals import _missing_requirements
+
+        path = "docs/adapters/live-promotion-runbook.md"
+        script = "validate_manuals.py"
+        for tail in (
+            " && echo --evidence report.json",
+            " --evidence && echo success",
+            ";echo --evidence report.json",
+            " --evidence|cat",
+            " -- --evidence report.json",
+            " --evidence report.json --evidence",
+        ):
+            with self.subTest(tail=tail):
+                text = f"```bash\npython tools/release/{script}{tail}\n```"
+                self.assertEqual(_missing_requirements(path, text, (script,)), [script])
+
     def test_docs_compat_evidence_passes_current_docs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             evidence = Path(tmp) / "docs-compat.json"
 
-            _run("tools/release/validate_docs_compat.py", "--evidence", str(evidence))
+            _run("tools/release/validate_manuals.py", "--evidence", str(evidence))
 
             payload = json.loads(evidence.read_text(encoding="utf-8"))
             self.assertEqual(payload["status"], "PASS")
@@ -865,7 +899,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             evidence = root / "docs-compat.json"
 
             result = _run_no_check(
-                "tools/release/validate_docs_compat.py",
+                "tools/release/validate_manuals.py",
                 "--root",
                 str(root),
                 "--evidence",
@@ -881,7 +915,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write_min_docs(root, unsupported_verified_row=False)
-            validator = "tools/release/validate_docs_compat.py"
+            validator = "tools/release/validate_manuals.py"
             baseline = root / "baseline.json"
             _run(validator, "--root", str(root), "--evidence", str(baseline))
             self.assertEqual(json.loads(baseline.read_text(encoding="utf-8"))["status"], "PASS")
@@ -924,13 +958,107 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                     }
                 ),
             )
-            _write_text(root / "adapters/goose/adapter.descriptor.json", '{"adapterId":"goose","host":"goose"}\n')
             evidence = root / "docs-compat.json"
 
-            _run("tools/release/validate_docs_compat.py", "--root", str(root), "--evidence", str(evidence))
+            _run("tools/release/validate_manuals.py", "--root", str(root), "--evidence", str(evidence))
 
             payload = json.loads(evidence.read_text(encoding="utf-8"))
             self.assertEqual(payload["status"], "PASS")
+
+    def test_mesh_contract_names_cannot_be_supplied_by_examples_or_longer_names(self) -> None:
+        from validate_manuals import DOC_RULES, _missing_requirements
+
+        for language in ("", "ru/"):
+            path = f"docs/{language}reference/review-mesh.md"
+            required = tuple(item for doc, items in DOC_RULES if doc == path for item in items)
+            text = (ROOT / path).read_text(encoding="utf-8")
+            for name in ("hostIdentityHash", "modelIdentityHash", "NO_FINAL_VERDICT", "contractDigest"):
+                with self.subTest(path=path, name=name):
+                    changed = text.replace(f"`{name}`", f"`{name}Extra`")
+                    changed += f"\n<!-- `{name}` -->\n```\n{name}\n```\n"
+                    self.assertEqual(_missing_requirements(path, changed, required), [f"`{name}`"])
+
+    def test_required_schema_names_have_a_runtime_source(self) -> None:
+        from validate_manuals import DOC_RULES, SCHEMA_NAME
+
+        from agent_lifecycle.benchmarks.contracts import STRUCTURED_RESULT_MEASUREMENT_SCHEMA
+        from agent_lifecycle.contracts.review_round_schemas import FINDING_DISPOSITION_SCHEMA
+        from agent_lifecycle.contracts.schemas import list_schemas
+        from agent_lifecycle.host_protocol.usage_normalizers import USAGE_NORMALIZER_CONTRACT
+        from agent_lifecycle.review_mesh.operator_templates import REVIEW_MESH_PREPARE_RECEIPT_SCHEMA
+
+        known = {row["id"] for row in list_schemas()["schemas"]}
+        known.update(
+            {
+                STRUCTURED_RESULT_MEASUREMENT_SCHEMA,
+                FINDING_DISPOSITION_SCHEMA,
+                USAGE_NORMALIZER_CONTRACT,
+                REVIEW_MESH_PREPARE_RECEIPT_SCHEMA,
+            }
+        )
+        for path, required in DOC_RULES:
+            for item in required:
+                name = item.strip("`")
+                if SCHEMA_NAME.fullmatch(name):
+                    self.assertIn(name, known, path)
+
+    def test_schema_names_must_be_declared_as_exact_inline_tokens(self) -> None:
+        from validate_manuals import _missing_requirements
+
+        for lang in ("", "ru/"):
+            path = f"docs/{lang}reference/project-workflow-profile.md"
+            name = "agent-project-workflow-profile.v1"
+            for item in (name, f"`{name}`"):
+                with self.subTest(path=path, requirement=item):
+                    check = (item,)
+                    self.assertEqual(_missing_requirements(path, f"Profile `{name}`.", check), [])
+                    for text in (
+                        f"`{name}0`",
+                        f"<!-- `{name}` -->",
+                        f"```json\n{item}\n```",
+                        f"    `{name}`",
+                        f"\t`{name}`",
+                        rf"\`{name}`",
+                        f"> ~~~text\n> `{name}`\n> ~~~",
+                    ):
+                        self.assertEqual(_missing_requirements(path, text, check), [item])
+
+    def test_public_contract_names_match_the_registry_or_delta_receipt(self) -> None:
+        from validate_manuals import public_contract_tokens
+
+        from agent_lifecycle.audit.delta import DELTA_AUDIT_VALIDATION_SCHEMA
+        from agent_lifecycle.contracts.schemas import list_schemas
+
+        registered = {row["id"] for row in list_schemas()["schemas"]}
+        for lang in ("", "ru/"):
+            path = ROOT / f"docs/{lang}reference/public-contracts.md"
+            with self.subTest(path=path):
+                tokens = public_contract_tokens(path.read_text(encoding="utf-8"))
+                documented = {item[1:-1] for item in tokens if item.startswith("`agent-")}
+                self.assertIn(DELTA_AUDIT_VALIDATION_SCHEMA, documented)
+                self.assertFalse(documented - registered - {DELTA_AUDIT_VALIDATION_SCHEMA})
+
+    def test_examples_and_comments_do_not_declare_public_contracts(self) -> None:
+        from validate_manuals import _missing_requirements
+
+        contract_id = "`agent-risk-execution-profile.v1`"
+        for lang in ("", "ru/"):
+            path = f"docs/{lang}reference/public-contracts.md"
+            for hidden in (
+                f"<!--\n{contract_id}\n-->",
+                f"``use {contract_id} for field``",
+                contract_id.replace("risk", "ri<!-- comment -->sk"),
+                f"~~~\n~~~<!-- comment -->\n{contract_id}\n~~~",
+                f"````\n```\n{contract_id}\n````",
+                f"``sample\n{contract_id}\n``",
+                f"```text\n{contract_id}\n```",
+                f"~~~~\n~~~\n{contract_id}\n~~~~",
+                f"```\n{contract_id}",
+                f"`prefix {contract_id[1:]}",
+            ):
+                with self.subTest(path=path, hidden=hidden):
+                    self.assertEqual(_missing_requirements(path, hidden, (contract_id,)), [contract_id])
+            self.assertEqual(_missing_requirements(path, f"- {contract_id} (API)", (contract_id,)), [])
 
     def test_docs_compat_rejects_missing_public_contract_id(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -944,7 +1072,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             evidence = root / "docs-compat.json"
 
             result = _run_no_check(
-                "tools/release/validate_docs_compat.py",
+                "tools/release/validate_manuals.py",
                 "--root",
                 str(root),
                 "--evidence",
@@ -965,7 +1093,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             evidence = root / "docs-compat.json"
 
             result = _run_no_check(
-                "tools/release/validate_docs_compat.py",
+                "tools/release/validate_manuals.py",
                 "--root",
                 str(root),
                 "--evidence",
@@ -978,7 +1106,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             self.assertIn("docs-compat-versioned-feature-prose", {item["code"] for item in payload["blockers"]})
 
     def test_required_manual_pairs_use_explicit_locations_and_refuse_missing_translation(self) -> None:
-        from validate_docs_compat import MANUAL_PAIRS, validate_manual_pairs
+        from validate_manuals import MANUAL_PAIRS, validate_manual_pairs
 
         self.assertEqual(len(MANUAL_PAIRS), 17)
         self.assertEqual(validate_manual_pairs(ROOT), [])
@@ -1001,7 +1129,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                     self.assertEqual(validate_manual_pairs(root), [])
 
     def test_qr09_exact_contradiction_refuses_despite_all_required_phrases(self) -> None:
-        from validate_docs_compat import KNOWN_INSTRUCTION_CONTRADICTIONS, _check_doc
+        from validate_manuals import KNOWN_INSTRUCTION_CONTRADICTIONS, _check_doc
 
         # Scope matches historical QR09: single document, not publication proof.
         with tempfile.TemporaryDirectory() as tmp:
@@ -1090,8 +1218,10 @@ def _assert_links_resolve(path: Path, root: Path = ROOT) -> None:
 
 
 def _copy_manual_inputs(root: Path) -> None:
-    from validate_docs_compat import DOC_RULES, MANUAL_PAIRS
+    from validate_manuals import DOC_RULES, MANUAL_PAIRS
 
+    for descriptor in (ROOT / "adapters").glob("*/adapter.descriptor.json"):
+        _write_text(root / descriptor.relative_to(ROOT), descriptor.read_text(encoding="utf-8"))
     declared = {path for path, _required in DOC_RULES}
     declared.update(english for english, _russian in MANUAL_PAIRS)
     declared.update(path for _english, paths in MANUAL_PAIRS for path in paths)
@@ -1120,7 +1250,7 @@ def _write_min_docs(root: Path, *, unsupported_verified_row: bool) -> None:
         "Cursor. Gemini CLI. Goose. Grok Build. Kimi Code. OpenInterpreter. Pi.\n"
         "`adapter-event-stream`.\n"
         "`agent-adapter-event-stream-receipt.v1`.\n"
-        "usageNormalization.status: FIXTURE_ONLY. Host-local token accounting.\n"
+        "`usageNormalization.status: FIXTURE_ONLY`. Host-local token accounting.\n"
         "| Codex | Projection | VERIFIED | Claim |\n"
         "| Claude Code | Projection | VERIFIED | Claim |\n"
         "| OpenCode | Projection | VERIFIED | Claim |\n"
@@ -1177,8 +1307,8 @@ def _write_min_docs(root: Path, *, unsupported_verified_row: bool) -> None:
         _write_text(
             root / f"docs/adapters/{host}.md",
             adapter_doc
-            + f"agent-lifecycle start --adapter {host} --file task.md.\n"
-            + "usage-modes.md.\n"
+            + f"```sh\nagent-lifecycle start --adapter {host} --file task.md\n```\n"
+            + "[Usage modes](usage-modes.md).\n"
             + (
                 "agent-workflow-orchestrator. Follow the full ALK lifecycle.\n"
                 if host in {"claude", "codex", "cursor", "gemini-cli", "hermes", "kimi-code", "opencode", "pi"}

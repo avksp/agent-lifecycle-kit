@@ -290,8 +290,8 @@ Authoritative `workflow task-result`, `task-accept`, `task-rework` and
 The reviewer id and reviewer run id must remain distinct from the worker
 identity. Invalid evidence returns a typed `task-result-invalid`,
 `task-review-invalid` or `task-review-self-certification` error before workflow
-state or event-log bytes change. Historical evidence remains readable but
-cannot bypass current acceptance.
+state or event-log bytes change. You can read older evidence, but it must
+meet current acceptance requirements.
 
 ## Error and resource contracts
 
@@ -416,9 +416,14 @@ publish `GUIDANCE_ONLY` and `NO_RECOMMENDATION`, while managed launch remains
 - `agent-lifecycle contract policy/check`: inspect public compatibility policy.
 - `agent-lifecycle tier resolve --request <request.json>`: resolve the SDD tier
   and deterministic request digest from a structured tier request.
-- `agent-lifecycle conformance`: reserved compatibility selector. It has no
-  executable conformance workflow; use `agent-lifecycle adapter validate`,
-  adapter inspection and the release conformance validators instead.
+
+  ```bash
+  agent-lifecycle tier resolve --request tier-request.json
+  ```
+
+- `agent-lifecycle conformance`: reserved for compatibility. This selector
+  does not run a conformance workflow. Instead, use `agent-lifecycle adapter validate`,
+  adapter inspection and the release conformance validators.
 
 ## Planning
 
@@ -430,8 +435,16 @@ publish `GUIDANCE_ONLY` and `NO_RECOMMENDATION`, while managed launch remains
   SDD tier.
 - `agent-lifecycle plan lock-create --manifest <path> --review <path>
   [--repository-root <path>]`: validate the reviewed final package and create
-  its canonical `agent-plan-lock.v2`. The command writes only after all package
-  checks pass and fails rather than replacing an existing `plan.lock.json`.
+  its canonical `agent-plan-lock.v2`. The command writes the lock only after
+  all package checks pass. If `plan.lock.json` exists, the command returns
+  `plan-lock-exists` and leaves the file unchanged.
+  After independent approval, create the lock. Use the optional
+  `--repository-root` flag to specify the project root.
+
+  ```bash
+  agent-lifecycle plan lock-create --manifest plans/release-test/plan.manifest.json --review plans/release-test/plan-review.json --repository-root .
+  ```
+
 - `agent-lifecycle plan verify`: compose a read-only verification receipt for a
   plan package, including manifest, traceability, lock and package integrity.
   It does not execute the plan's validation commands or authorize changes.
@@ -444,8 +457,9 @@ publish `GUIDANCE_ONLY` and `NO_RECOMMENDATION`, while managed launch remains
   advisory, check identities contain no executable command text, and evidence
   records read-only execution boundaries. See [Finding-to-check adoption](finding-check-adoption.md).
 - `agent-lifecycle import plan/check`: keep imported work draft-only until
-  reviewed. `import plan --source <file-or-folder> --dialect
-  openspec|spec-kit|bmad|spec-kitty` imports OpenSpec, Spec Kit, BMAD or Spec
+  reviewed.
+  `import plan --source <file-or-folder> --dialect openspec|spec-kit|bmad|spec-kitty`
+  imports OpenSpec, Spec Kit, BMAD or Spec
   Kitty Markdown planning material with deterministic provenance.
 - `issue-to-spec` skill: convert external issues into draft-only ALK
   specification input.
@@ -548,6 +562,12 @@ See [workflow completeness and recovery](workflow-completeness.md) for the full 
   bound `implement` call also supplies `--launch --host-launch-profile
   .alk/host-launch/<adapter>.json`; see [Local host
   launch](local-host-launch.md).
+  To prepare a plan without launching the host, set `ADAPTER_ID` to your adapter ID.
+
+  ```bash
+  agent-lifecycle start --adapter "$ADAPTER_ID" --mode plan --file task.md
+  ```
+
 - `agent-lifecycle start --adapter <id> --mode plan --file task.md --launch`:
   request one exact-version qualified planning-only host process. The outer
   start receipt remains `DRAFT_PLAN_REVIEW`; the nested planning receipt records

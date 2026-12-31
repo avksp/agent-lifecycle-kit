@@ -28,7 +28,6 @@ JSON; `task artifact-inspect` displays it read-only. Serialization and prepared
 Review Mesh packets grant no review, attestation or execution authority. See
 [safe artifact authoring](../../docs/reference/safe-artifact-authoring.md).
 
-Full contract SHA256: `f7d34afc28c907d002dd7fdef926309458403eeb6a017d46bd1360c5cf07f0d5`
 Contract origin: `ec59da9e956c67d34e823dcad362d66901ec3348`.
 
 Resource paths are relative to this installed skill root. The package supplies

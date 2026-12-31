@@ -75,6 +75,11 @@ jobs:
             --archive "release/candidate/agent-lifecycle-kit-agent-plugin-v${VERSION}.zip" \
             --version "$VERSION" \
             --evidence "$EVIDENCE_DIR"/agent-plugin.json
+          python tools/release/validate_skills.py \
+            --root . \
+            --package release/candidate/agent-plugin \
+            --archive "release/candidate/agent-lifecycle-kit-agent-plugin-v${VERSION}.zip" \
+            --evidence "$EVIDENCE_DIR"/skill-parity.json
       - name: Run tests
         run: python -m unittest discover -s tests -t . -v
       - name: Validate model profile

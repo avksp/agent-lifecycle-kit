@@ -23,9 +23,38 @@ class AgentPluginPublicationTests(unittest.TestCase):
 
         self.assertIn("tools/release/build_agent_plugin.py", workflow)
         self.assertIn("tools/release/validate_agent_plugin.py", workflow)
-        self.assertIn('print(tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])', workflow)
+        self.assertIn(
+            'print(tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])', workflow
+        )
         self.assertIn("release/candidate/agent-lifecycle-kit-agent-plugin-v${VERSION}.zip", workflow)
         self.assertIn('"$EVIDENCE_DIR"/agent-plugin.json', workflow)
+
+    def test_both_plugin_builds_compare_the_same_package_and_archive_before_delivery(self) -> None:
+        for name, package, archive, evidence in (
+            (
+                "release",
+                "release/candidate/agent-plugin",
+                '"release/candidate/agent-lifecycle-kit-agent-plugin-v${VERSION}.zip"',
+                '"$EVIDENCE_DIR"/skill-parity.json',
+            ),
+            ("publish", "/tmp/agent-lifecycle-kit-agent-plugin", '"$ARCHIVE"', "/tmp/agent-plugin-skill-parity.json"),
+        ):
+            with self.subTest(workflow=name):
+                workflow = (ROOT / f".github/workflows/{name}.yml").read_text(encoding="utf-8")
+                block = _job_block(workflow, "agent-plugin") if name == "publish" else workflow
+                commands = [" ".join(line.split()) for line in block.replace("\\\n", " ").splitlines()]
+                inputs = f"--root . --package {package} --archive {archive}"
+                prefix = "env -u GH_TOKEN " if name == "publish" else ""
+                validation = f"{prefix}python tools/release/validate_skills.py {inputs} --evidence {evidence}"
+                index = commands.index(validation)
+                self.assertTrue(
+                    commands[index - 1].startswith(
+                        f'python tools/release/validate_agent_plugin.py {inputs} --version "$VERSION" --evidence '
+                    )
+                )
+                if name == "publish":
+                    self.assertEqual(commands[index + 1], "python " + RECHECK)
+                    self.assertEqual(commands[index + 2], 'gh release upload "$RELEASE_TAG" "$ARCHIVE"')
 
     def test_published_workflow_uses_immutable_tag_and_separate_permissions(self) -> None:
         workflow = (ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")
@@ -63,7 +92,7 @@ class AgentPluginPublicationTests(unittest.TestCase):
         self.assertIn("contents: write", plugin_job)
         self.assertIn("GH_TOKEN: ${{ github.token }}", plugin_job)
         self.assertIn("github.event.release.tag_name", plugin_job)
-        self.assertIn("gh release upload \"$RELEASE_TAG\" \"$ARCHIVE\"", plugin_job)
+        self.assertIn('gh release upload "$RELEASE_TAG" "$ARCHIVE"', plugin_job)
         self.assertIn('re.fullmatch(r"v[0-9]+\\.[0-9]+\\.[0-9]+", tag)', plugin_job)
         self.assertNotIn("id-token: write", plugin_job)
 
@@ -100,7 +129,9 @@ class AgentPluginPublicationTests(unittest.TestCase):
 
 
 def _job_block(workflow: str, job_id: str) -> str:
-    match = re.search(rf"^  {re.escape(job_id)}:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow, re.MULTILINE | re.DOTALL)
+    match = re.search(
+        rf"^  {re.escape(job_id)}:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow, re.MULTILINE | re.DOTALL
+    )
     if match is None:
         raise AssertionError(f"workflow job not found: {job_id}")
     return match.group(0)

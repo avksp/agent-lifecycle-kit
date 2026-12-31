@@ -49,8 +49,8 @@ become an external trusted operator through an ALK declaration.
 
 Use [safe artifact authoring](../reference/safe-artifact-authoring.md) for bounded
 creation and preflight. Thin skills route to complete preserved contracts;
-`tools/release/validate_skill_parity.py` checks their references and actual built
-plugin bytes. Small entrypoints reduce mandatory initial text while retaining
+`tools/release/validate_skills.py` checks their references and records digests.
+With `--package` and `--archive` it also compares the built bytes to the sources. Small entrypoints reduce mandatory initial text while retaining
 the full instructions for the active stage. This is a byte comparison, not a
 claim of measured token, monetary or elapsed-time savings.
 

@@ -3352,9 +3352,9 @@
   "productionPromotionClaimed": false,
   "tooling": {
     "paths": [
-      "tools/release/validate_docs_compat.py",
+      "tools/release/validate_manuals.py",
       "tools/release/validate_python_quality.py",
-      "tools/release/docs_compat_rules.py",
+      "tools/release/manual_contracts.py",
       "tools/release/run_python_quality.py"
     ]
   },

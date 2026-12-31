@@ -128,7 +128,7 @@ jobs:
           "$CELL_VENV_PYTHON" tools/release/validate_ci_security.py --workflow-root .github/workflows
           --tests-root tests --evidence work/ci/ci-security.json
       - name: Validate skill parity
-        run: '"$CELL_VENV_PYTHON" tools/release/validate_skill_parity.py --root . --evidence work/ci/skill-parity.json'
+        run: '"$CELL_VENV_PYTHON" tools/release/validate_skills.py --root . --evidence work/ci/skill-parity.json'
       - name: Validate model routing profile
         run: >-
           "$CELL_VENV_PYTHON" -m agent_lifecycle model profile-check --profile profiles/model-routing-profile.v1.json

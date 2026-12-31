@@ -17,7 +17,7 @@ Fast feedback выполняется до mandatory acceptance checks и пол�
 
 ## Выбор сценария
 
-Читайте общий маршрут, таблицу, [правила безопасности](#правила-безопасности), выбранный recipe и его required links. Если stage неизвестен, проверьте durable state; меняйте recipe при смене stage. Полный hash-bound role contract, frozen plan, active packet и shared contracts обязательны. [Полный lifecycle contract orchestrator](https://github.com/avksp/agent-lifecycle-kit/blob/main/skills/agent-workflow-orchestrator/references/lifecycle-contract.md) остаётся обязательным. [Локальный профиль письма](controlled-technical-english.md) содержит термины, role suitability для assigning controller и границы измерения.
+Читайте общий маршрут, таблицу, [правила безопасности](#правила-безопасности), выбранный recipe и его required links. Если stage неизвестен, проверьте durable state; меняйте recipe при смене stage. Полный контракт роли, frozen plan, active packet и shared contracts обязательны. [Полный lifecycle contract orchestrator](https://github.com/avksp/agent-lifecycle-kit/blob/main/skills/agent-workflow-orchestrator/references/lifecycle-contract.md) остаётся обязательным. [Локальный профиль письма](controlled-technical-english.md) содержит термины, role suitability для assigning controller и границы измерения.
 
 | Задача | Сценарий |
 | --- | --- |

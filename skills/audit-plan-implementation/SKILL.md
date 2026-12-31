@@ -33,7 +33,6 @@ JSON; `task artifact-inspect` displays it read-only. Serialization and prepared
 Review Mesh packets grant no review, attestation or execution authority. See
 [safe artifact authoring](../../docs/reference/safe-artifact-authoring.md).
 
-Full contract SHA256: `de42b0282e75ce75bff1dd37f4c1e91a8f2ad354750db8596d116986018af526`
 Contract origin: `ec59da9e956c67d34e823dcad362d66901ec3348`.
 
 

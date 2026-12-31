@@ -75,3 +75,17 @@ if before != after:
 игнорируемый Git путь вне областей записи задач и выходных файлов контроллера.
 При завершении ALK проверит квитанцию и заново вычислит отпечаток. Функция
 не запускает проверки и не даёт разрешения на публикацию.
+
+После независимого итогового аудита передайте квитанцию при финализации. Подставьте актуальные ревизии и пути своего запуска. Пример предполагает, что план не требует дополнительных квитанций.
+
+```bash
+agent-lifecycle workflow finalize \
+  --state work/run.state.json \
+  --operation-id finalize-op \
+  --expected-revision 7 \
+  --source-revision "$(git rev-parse HEAD)" \
+  --final-audit work/final-audit.json \
+  --proof work/final-proof.json \
+  --release-full-receipt work/release-full.json \
+  --reason "accepted release evidence"
+```
