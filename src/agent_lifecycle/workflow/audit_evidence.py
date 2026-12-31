@@ -273,19 +273,15 @@ class _BoundEvidenceProduct(NamedTuple):
 
 
 def _tracked_evidence_paths(root: Path, *, linked: bool) -> set[str]:
+    prefix = ["git", "--git-dir=.git", "--work-tree=."] if linked else ["git"]
     try:
-        if linked:
-            command = run_bounded_command(
-                ["git", "--git-dir=.git", "--work-tree=.", "ls-files", "-z", "--cached"],
-                cwd=root,
-                max_stdout_bytes=8_388_608,
-                timeout_seconds=20,
-                isolate_git_environment=True,
-            )
-        else:
-            command = subprocess.run(
-                ["git", "ls-files", "-z", "--cached"], cwd=root, capture_output=True, check=False, timeout=20
-            )
+        command = run_bounded_command(
+            [*prefix, "ls-files", "-z", "--cached"],
+            cwd=root,
+            max_stdout_bytes=8_388_608,
+            timeout_seconds=20,
+            isolate_git_environment=True,
+        )
         tracked = {item.decode("utf-8") for item in command.stdout.split(b"\0") if item}
     except (OSError, LifecycleError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
         raise LifecycleError("evidence-subject-mismatch", "tracked source inventory is unavailable") from exc
@@ -365,11 +361,15 @@ def _evidence_source_entry(root: Path, path: str, product: _BoundEvidenceProduct
 
 def _current_git_commit(root: Path) -> str:
     try:
-        process = subprocess.run(
-            ["git", "rev-parse", "--verify", "HEAD"], cwd=root, capture_output=True, check=False, timeout=20
+        process = run_bounded_command(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=root,
+            max_stdout_bytes=128,
+            timeout_seconds=20,
+            isolate_git_environment=True,
         )
         value = process.stdout.decode("ascii").strip()
-    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
+    except (OSError, LifecycleError, subprocess.TimeoutExpired, UnicodeDecodeError):
         raise LifecycleError("evidence-subject-mismatch", "component commit is unavailable") from None
     if process.returncode or len(value) not in {40, 64}:
         raise LifecycleError("evidence-subject-mismatch", "component commit is unavailable")

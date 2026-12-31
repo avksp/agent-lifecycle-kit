@@ -127,6 +127,7 @@ def canonical_generic_run(root: Path) -> GenericFixture:
 
 
 def canonical_complete_task(f: GenericFixture, task_id: str, operation: str, *, probe: bool) -> dict:
+    from agent_lifecycle.adapter_sessions.session_store import session_path
     from agent_lifecycle.audit.implementation import build_implementation_audit_report
     from agent_lifecycle.changesets import capture_task_change_set
     from agent_lifecycle.workflow import apply_task_review_outcome, commit_task_result
@@ -214,6 +215,7 @@ def canonical_complete_task(f: GenericFixture, task_id: str, operation: str, *, 
         code, repeated = run_cli(f.root, argv)
         assert code != 0 and repeated["code"] == "model-probe-already-attempted", repeated
     else:
+        session_root = f.root / ".alk/adapter-sessions"
         launched = prepare(
             f.root,
             f.state_path,
@@ -225,8 +227,13 @@ def canonical_complete_task(f: GenericFixture, task_id: str, operation: str, *, 
             binding_id="primary",
             launch=True,
             strategy_out_path=None,
+            session_root=session_root,
         )
         assert launched["hostLaunchStarted"], launched
+        assert session_path(
+            launched["startReceipt"]["launchReceipt"]["sessionId"],
+            session_root=session_root,
+        ).is_file()
         assert canonical_digest("UNIT_ONLY managed response") in json.dumps(launched), launched
     frozen_task = next(row for row in f.manifest["workstreams"] if row["id"] == task_id)
     planned_item = frozen_task["plannedItems"][0]

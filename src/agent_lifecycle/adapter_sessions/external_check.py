@@ -264,6 +264,7 @@ def _source_paths(root: Path) -> list[str]:
             cwd=root,
             timeout_seconds=30,
             max_stdout_bytes=MAX_SOURCE_FILE_LIST_BYTES,
+            isolate_git_environment=True,
         )
     except (OSError, LifecycleError) as exc:
         raise LifecycleError("external-check-source-unavailable", "source file set could not be captured") from exc

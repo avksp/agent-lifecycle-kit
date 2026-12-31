@@ -28,6 +28,32 @@ class BoundedGitIOTests(unittest.TestCase):
     def command(source: str) -> list[str]:
         return [sys.executable, "-c", source]
 
+    def test_isolated_git_environment(self) -> None:
+        parent = {"HOME": "home", "GIT_DIR": "repo", "GIT_CONFIG_GLOBAL": "personal", "GIT_CONFIG_NOSYSTEM": "0"}
+        isolated = {"HOME": "home", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        flags = {"GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+        for program, isolate, expected in (
+            ("git", True, isolated | flags),
+            ("git.exe", True, isolated | flags),
+            ("git", False, parent | flags),
+            ("python", True, parent),
+        ):
+            with (
+                self.subTest(program=program, isolate=isolate),
+                patch.dict(os.environ, parent, clear=True),
+                patch.object(git_io, "_spawn", side_effect=OSError("stop")) as spawn,
+            ):
+                with self.assertRaisesRegex(OSError, "stop"):
+                    run_bounded_command(
+                        [program, "status"],
+                        cwd=self.root,
+                        timeout_seconds=3,
+                        max_stdout_bytes=100,
+                        isolate_git_environment=isolate,
+                    )
+                self.assertEqual(spawn.call_args.args[2], expected)
+                self.assertEqual(dict(os.environ), parent)
+
     def test_changed_files_keeps_only_valid_windows_group_diagnostics(self) -> None:
         group = "bounded-process-group-unavailable"
         for code, stage, number, visible in (

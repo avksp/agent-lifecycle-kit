@@ -142,6 +142,7 @@ def _run_git(root: Path, args: list[str]) -> str:
             cwd=root,
             timeout_seconds=30,
             max_stdout_bytes=16 * 1024 * 1024,
+            isolate_git_environment=True,
         )
     except (OSError, LifecycleError) as exc:
         raise LifecycleError("change-summary-git-failed", "Git summary transport failed closed") from exc
