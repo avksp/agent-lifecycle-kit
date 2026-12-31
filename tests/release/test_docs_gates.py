@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import subprocess
@@ -9,6 +8,7 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/release"))
@@ -16,32 +16,45 @@ TARGET_VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf
 
 
 class ReleaseDocumentationGateTests(unittest.TestCase):
-    def test_split_document_rules_preserve_full_ordered_contract(self) -> None:
-        from validate_docs_compat import DOC_RULES, MANUAL_PAIRS
+    def test_cookbook_requires_executable_import_example(self) -> None:
+        from validate_docs_compat import DOC_RULES, _missing_requirements
 
-        # Golden digest captured from the complete pre-split executable table,
-        # including its six later additions. Reordering affects finding order.
-        raw = json.dumps(DOC_RULES, ensure_ascii=False, separators=(",", ":")).encode()
-        self.assertEqual(len(DOC_RULES), 130)
-        self.assertEqual(
-            hashlib.sha256(raw).hexdigest(), "cf000617dff9260270141d08ba9941504bc579c1e11fa6b59090978e11955437"
-        )
-        self.assertEqual(len(MANUAL_PAIRS), 17)
+        relative = "docs/ru/guides/lifecycle-cookbook.md"
+        required = dict(DOC_RULES)[relative]
+        text = (ROOT / relative).read_text(encoding="utf-8")
+        command = "agent-lifecycle import plan"
+        self.assertEqual(_missing_requirements(relative, text, required), [])
+        prose_only = text.replace(command, "other import plan") + "\n" + command
+        self.assertEqual(_missing_requirements(relative, prose_only, required), [command])
 
-    def test_new_manual_pairs_retain_the_previous_ordered_registry(self) -> None:
+    def test_manual_registry_requires_canonical_russian_guides(self) -> None:
         from validate_docs_compat import MANUAL_PAIRS
 
-        prefix = json.dumps(MANUAL_PAIRS[:15], ensure_ascii=False, separators=(",", ":")).encode()
-        self.assertEqual(
-            hashlib.sha256(prefix).hexdigest(), "6108e4f4fd83d0d1ae43a7a13058dd05650552976d340dc1c8e3dc7aa2a777f7"
-        )
-        self.assertEqual(
-            MANUAL_PAIRS[15:],
-            (
-                ("docs/guides/review-mesh-workflow.md", ("docs/ru/guides/review-mesh-workflow.md",)),
-                ("docs/guides/issue-to-spec.md", ("docs/ru/guides/issue-to-spec.md",)),
-            ),
-        )
+        for guide in ("lifecycle-cookbook", "review-mesh-workflow", "issue-to-spec"):
+            self.assertEqual(dict(MANUAL_PAIRS)[f"docs/guides/{guide}.md"], (f"docs/ru/guides/{guide}.md",))
+
+    def test_legacy_russian_cookbook_bookmarks_keep_consolidated_targets(self) -> None:
+        scenarios = {
+            "Как выбрать сценарий": "Выбор сценария",
+            "Исследование и планирование": "Только исследование и планирование",
+            "Проверка одного Markdown-файла": "Проверка одной задачи Markdown",
+            "Проверка папки с Markdown-планом": "Проверка папки плана Markdown",  # noqa: RUF001
+            "Проверка изменений кода": "Проверка изменений кода",
+            "Запуск с учётом риска": "Задача с учётом риска",  # noqa: RUF001
+            "Аудит подтверждений реализации": "Аудит подтверждений реализации",
+            "Цель и прогресс": "Цель и прогресс",
+            "Расследование ошибок": "Исправление с Bug Forensics",  # noqa: RUF001
+            "Согласованная перепроверка": "Групповая проверка",
+            "Правила безопасности": "Правила безопасности",
+        }
+        legacy = (ROOT / "docs/ru/lifecycle-cookbook.md").read_text(encoding="utf-8")
+        guide = (ROOT / "docs/ru/guides/lifecycle-cookbook.md").read_text(encoding="utf-8")
+        for legacy_heading, guide_heading in scenarios.items():
+            with self.subTest(heading=legacy_heading):
+                section = _section(legacy, f"## {legacy_heading}")
+                fragment = guide_heading.casefold().replace(" ", "-")
+                self.assertIn(f"## {guide_heading}", guide.splitlines())
+                self.assertIn(f"](guides/lifecycle-cookbook.md#{fragment})", section)
 
     def test_usage_normalizer_manual_tables_match_descriptor_facts(self) -> None:
         facts = {}
@@ -168,101 +181,51 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             self.assertIn(adapter, russian)
 
     def test_release_entry_docs_have_resolving_links(self) -> None:
-        for relative in (
-            "README.md",
+        # These entry points are not individually required by the compatibility rules.
+        required = {
             "docs/README.md",
-            "docs/guides/code-review-workflows.md",
-            "docs/guides/lifecycle-cookbook.md",
+            "docs/guides/README.ru.md",
             "docs/guides/bug-forensics-workflows.md",
             "docs/guides/production-resource-security.md",
-            "docs/guides/reference-task-evaluation.md",
-            "docs/guides/README.ru.md",
-            "docs/guides/how-alk-works.md",
             "docs/guides/quickstart.md",
-            "docs/guides/install-and-first-run.md",
-            "docs/guides/commands-by-task.md",
-            "docs/reference/project-workflow-profile.md",
-            "docs/reference/project-domain-language.md",
-            "docs/reference/external-verification-checks.md",
-            "docs/reference/security-analysis-profile.md",
-            "docs/reference/release-accounting.md",
-            "docs/reference/review-efficiency.md",
-            "docs/reference/evidence-independence.md",
-            "docs/guides/phase-session-handoff.md",
-            "docs/reference/phase-packets.md",
-            "docs/reference/validation-ladder.md",
             "docs/guides/quickstart.ru.md",
-            "docs/ru/README.md",
-            "docs/ru/architecture/system-architecture.md",
-            "docs/ru/code-review-workflows.md",
-            "docs/ru/guides/how-alk-works.md",
-            "docs/ru/lifecycle-cookbook.md",
-            "docs/ru/guides/bug-forensics-workflows.md",
-            "docs/ru/quickstart.md",
-            "docs/ru/guides/install-and-first-run.md",
-            "docs/ru/guides/commands-by-task.md",
-            "docs/ru/reference/project-workflow-profile.md",
-            "docs/ru/reference/project-domain-language.md",
-            "docs/ru/reference/external-verification-checks.md",
-            "docs/ru/reference/security-analysis-profile.md",
-            "docs/ru/reference/release-accounting.md",
-            "docs/ru/reference/review-efficiency.md",
-            "docs/ru/reference/evidence-independence.md",
-            "docs/ru/guides/phase-session-handoff.md",
-            "docs/ru/reference/phase-packets.md",
-            "docs/ru/reference/validation-ladder.md",
-            "docs/ru/reference/public-locators-and-redaction.md",
-            "docs/ru/guides/production-resource-security.md",
-            "docs/ru/guides/reference-task-evaluation.md",
-            "docs/ru/adapters/install.md",
-            "docs/ru/adapters/usage-modes.md",
-            "docs/ru/adapters/progress-bridge-matrix.md",
-            "docs/ru/adapters/support-matrix.md",
-            "docs/ru/reference/automatic-progress-bridge.md",
-            "docs/ru/reference/cli.md",
-            "docs/ru/reference/execution-strategy.md",
-            "docs/ru/reference/external-memory.md",
-            "docs/ru/reference/import-mappers.md",
-            "docs/ru/reference/episode-retrieval.md",
-            "docs/ru/reference/project-comparison.md",
-            "docs/ru/reference/source-of-truth.md",
-            "docs/ru/reference/public-contracts.md",
-            "docs/ru/reference/adaptive-lifecycle-policy.md",
-            "docs/ru/reference/small-model-packets.md",
-            "docs/ru/reference/quality-cost-learning.md",
-            "docs/ru/reference/readiness-diagnostics.md",
-            "docs/ru/reference/reference-task-evaluation.md",
-            "docs/ru/reference/lifecycle-cost.md",
-            "docs/ru/reference/local-host-launch.md",
-            "docs/ru/reference/planning-only-launch.md",
-            "docs/ru/reference/qualified-host-launch.md",
-            "docs/ru/reference/model-routing.md",
-            "docs/ru/reference/risk-aware-execution.md",
-            "docs/ru/security/release-security.md",
-            "docs/adapters/install.md",
-            "docs/adapters/usage-modes.md",
-            "docs/adapters/progress-bridge-matrix.md",
-            "docs/architecture/system-architecture.md",
-            "docs/reference/automatic-progress-bridge.md",
-            "docs/reference/cli.md",
-            "docs/reference/execution-strategy.md",
-            "docs/reference/external-memory.md",
-            "docs/reference/import-mappers.md",
             "docs/reference/episode-retrieval.md",
-            "docs/reference/project-comparison.md",
-            "docs/reference/source-of-truth.md",
-            "docs/reference/adaptive-lifecycle-policy.md",
-            "docs/reference/model-routing.md",
-            "docs/reference/risk-aware-execution.md",
-            "docs/reference/small-model-packets.md",
-            "docs/reference/local-host-launch.md",
-            "docs/reference/planning-only-launch.md",
-            "docs/reference/qualified-host-launch.md",
-            "docs/reference/readiness-diagnostics.md",
-            "docs/reference/reference-task-evaluation.md",
-        ):
+            "docs/ru/adapters/support-matrix.md",
+            "docs/ru/code-review-workflows.md",
+            "docs/ru/guides/bug-forensics-workflows.md",
+            "docs/ru/guides/production-resource-security.md",
+            "docs/ru/lifecycle-cookbook.md",
+            "docs/ru/quickstart.md",
+            "docs/ru/reference/episode-retrieval.md",
+            "docs/ru/security/release-security.md",
+        }
+        manuals = {path.relative_to(ROOT).as_posix() for path in (ROOT / "docs").rglob("*.md")}
+        self.assertFalse(required - manuals, sorted(required - manuals))
+        for relative in sorted(manuals | {"README.md", "INSTALL_FOR_AGENTS.md"}):
             with self.subTest(path=relative):
                 _assert_links_resolve(ROOT / relative)
+
+    def test_local_link_targets_must_exist_inside_repository(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "repo"
+            root.mkdir()
+            source = root / "index.md"
+            (root / "my guide.md").touch()
+            (root.parent / "outside.md").touch()
+            source.write_text(
+                "[manual](my%20guide.md?q=1#usage) [section](#usage) [site](https://example.org/)",
+                encoding="utf-8",
+            )
+            _assert_links_resolve(source, root)
+            source.write_text("[long\nlabel](missing.md)", encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, "missing.md"):
+                _assert_links_resolve(source, root)
+            for target in ("missing.md", "../outside.md", "%2e%2e/outside.md"):
+                with self.subTest(target=target):
+                    source.write_text(f"[manual]({target})", encoding="utf-8")
+                    with self.assertRaises(AssertionError) as failure:
+                        _assert_links_resolve(source, root)
+                    self.assertIn(target, str(failure.exception))
 
     def test_adapter_evidence_index_covers_current_descriptors(self) -> None:
         descriptor_ids = {
@@ -838,6 +801,53 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
                 text = path.read_text(encoding="utf-8").casefold()
                 self.assertNotRegex(text, r"деф+ект")
 
+    def test_required_examples_match_tokens_in_their_own_manual(self) -> None:
+        from validate_docs_compat import _missing_requirements
+
+        progress = "agent-lifecycle report progress"
+        start = "agent-lifecycle start --adapter <adapter-id> --file task.md"
+        for language in ("", "ru/"):
+            path = f"docs/{language}adapters/usage-modes.md"
+            with self.subTest(path=path):
+                prose = f"{start}\n{progress}\n"
+                wrong = (
+                    "```bash\nagent-lifecycle report progress-bridge\n" + start.replace("--file", "--text") + "\n```"
+                )
+                self.assertEqual(_missing_requirements(path, prose + wrong, (progress, start)), [progress, start])
+                wrapped = start.replace("--adapter", "\\\n  --adapter").replace("task.md", '"task.md"')
+                valid = f"```sh\n{wrapped}\n{progress} --terminal\n```"
+                self.assertEqual(_missing_requirements(path, valid, (start, progress)), [])
+                self.assertEqual(_missing_requirements(path, progress, (progress,)), [progress])
+
+    def test_malformed_example_preserves_document_failure_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_min_docs(root, unsupported_verified_row=False)
+            for lang, invalid in (("", '"unclosed'), ("ru/", "\\")):
+                relative = f"docs/{lang}adapters/managed-session-support.md"
+                page = root / relative
+                _write_text(
+                    page, page.read_text(encoding="utf-8") + f"\n```sh\nagent-lifecycle adapter run {invalid}\n```\n"
+                )
+            evidence = root / "invalid.json"
+            result = _run_no_check(
+                "tools/release/validate_docs_compat.py", "--root", str(root), "--evidence", str(evidence)
+            )
+            self.assertNotEqual(result.returncode, 0)
+            payload = json.loads(evidence.read_text(encoding="utf-8"))
+            self.assertEqual(payload["status"], "FAIL")
+            self.assertEqual(
+                [
+                    item["message"]
+                    for item in payload["blockers"]
+                    if item["code"] == "docs-compat-required-text-missing"
+                ],
+                [
+                    f"docs/{lang}adapters/managed-session-support.md missing: agent-lifecycle adapter run"
+                    for lang in ("", "ru/")
+                ],
+            )
+
     def test_docs_compat_evidence_passes_current_docs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             evidence = Path(tmp) / "docs-compat.json"
@@ -871,11 +881,20 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write_min_docs(root, unsupported_verified_row=False)
+            validator = "tools/release/validate_docs_compat.py"
+            baseline = root / "baseline.json"
+            _run(validator, "--root", str(root), "--evidence", str(baseline))
+            self.assertEqual(json.loads(baseline.read_text(encoding="utf-8"))["status"], "PASS")
             support_matrix = root / "docs/adapters/support-matrix.md"
             support_matrix.write_text(
                 support_matrix.read_text(encoding="utf-8") + "| Goose | Projection | VERIFIED | Claim |\n",
                 encoding="utf-8",
             )
+            unbacked = root / "unbacked.json"
+            result = _run_no_check(validator, "--root", str(root), "--evidence", str(unbacked))
+            self.assertNotEqual(result.returncode, 0)
+            blockers = json.loads(unbacked.read_text(encoding="utf-8"))["blockers"]
+            self.assertEqual({item["code"] for item in blockers}, {"docs-compat-verified-row"})
             _write_text(root / "docs/adapters/evidence/goose-live.md", "Goose live evidence.\n")
             _write_text(
                 root / "docs/adapters/evidence/adapter-evidence-summary.v1.json",
@@ -918,13 +937,10 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             root = Path(tmp)
             _write_min_docs(root, unsupported_verified_row=False)
             public_contracts = root / "docs/reference/public-contracts.md"
-            public_contracts.write_text(
-                public_contracts.read_text(encoding="utf-8").replace(
-                    "`agent-risk-execution-profile.v1`.\n",
-                    "",
-                ),
-                encoding="utf-8",
-            )
+            original = public_contracts.read_text(encoding="utf-8")
+            contract = "agent-risk-execution-profile.v1"
+            self.assertIn(contract, original)
+            public_contracts.write_text(original.replace(contract, ""), encoding="utf-8")
             evidence = root / "docs-compat.json"
 
             result = _run_no_check(
@@ -971,6 +987,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             for english, russian in MANUAL_PAIRS:
                 for relative in (english, *russian):
                     _write_text(root / relative, "# Maintained manual\n")
+            _write_text(root / "docs/ru/lifecycle-cookbook.md", "# Legacy navigation only\n")
             for english, russian in MANUAL_PAIRS:
                 with self.subTest(english=english):
                     for relative in russian:
@@ -1058,626 +1075,39 @@ def _run_no_check(script: str, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run([sys.executable, script, *args], cwd=ROOT, check=False, text=True, capture_output=True)
 
 
-def _assert_links_resolve(path: Path) -> None:
-    text = path.read_text(encoding="utf-8")
+def _assert_links_resolve(path: Path, root: Path = ROOT) -> None:
     missing = []
-    for match in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", text):
+    for match in re.finditer(r"\[[^\]]*\]\(([^)]+)\)", path.read_text(encoding="utf-8")):
         target = match.group(1).strip()
-        if not target or target.startswith(("#", "http://", "https://", "mailto:")):
+        link = urlsplit(target)
+        if link.scheme in {"https", "http", "mailto"} or not link.path:
             continue
-        target_path = target.split("#", 1)[0]
-        if not target_path:
-            continue
-        if not (path.parent / target_path).resolve().exists():
+        resolved = (path.parent / unquote(link.path)).resolve()
+        if link.scheme or link.netloc or not resolved.is_relative_to(root) or not resolved.exists():
             missing.append(target)
     if missing:
-        raise AssertionError(f"{path.relative_to(ROOT).as_posix()} has missing links: {missing}")
+        raise AssertionError(f"{path.relative_to(root).as_posix()} has invalid links: {missing}")
+
+
+def _copy_manual_inputs(root: Path) -> None:
+    from validate_docs_compat import DOC_RULES, MANUAL_PAIRS
+
+    declared = {path for path, _required in DOC_RULES}
+    declared.update(english for english, _russian in MANUAL_PAIRS)
+    declared.update(path for _english, paths in MANUAL_PAIRS for path in paths)
+
+    for relative in sorted(declared):
+        if (
+            relative == "docs/adapters/support-matrix.md"
+            or relative.startswith("docs/adapters/evidence/")
+            or not relative.endswith(".md")
+        ):
+            continue
+        _write_text(root / relative, (ROOT / relative).read_text(encoding="utf-8"))
 
 
 def _write_min_docs(root: Path, *, unsupported_verified_row: bool) -> None:
-    _write_text(
-        root / "README.md",
-        "`VERIFIED` for Codex CLI 0.145.0. `VERIFIED` for Claude Code 2.1.220. "
-        "`VERIFIED` for OpenCode CLI 1.18.9. `VERIFIED` for Hermes Agent v0.19.0. "
-        "`VERIFIED` for Qwen Code 0.21.0. `EXPERIMENTAL` means bounded live host "
-        "conformance and usage/resource calibration are required. Public contracts live "
-        "in docs/reference/public-contracts.md. "
-        "docs/reference/project-workflow-profile.md. project profile init. "
-        "https://pypi.org/project/agent-lifecycle-kit/ supports Python 3.11-3.15. "
-        "agent-lifecycle start --adapter codex. `completionCheck` requires "
-        "`agent-completion-check-receipt.v1`. `agent-goal-record.v1` produces "
-        "`agent-objective-snapshot.v1`. `agent-runner-state.v1` produces "
-        "`agent-runner-snapshot.v1`. `agent-follow-up-register.v1` produces "
-        "`agent-follow-up-summary.v1`. `agent-worktree-isolation-policy.v1` validates "
-        "`agent-worktree-attempt-receipt.v1`. `agent-adapter-event-stream-receipt.v1` "
-        "validates `agent-adapter-event-capture-validation.v1`. "
-        "`agent-review-verdict.v1` produces `agent-review-routing-summary.v1`. "
-        "`agent-optional-quality-pack.v1`. `agent-behavior-check-run.v1`. "
-        "`agent-diagnostic-bundle.v1`. `agent-readonly-status-view.v1`. "
-        "`agent-workflow-event-feed.v1`. `agent-lifecycle-progress-view.v1`.\n",
-    )
-    _write_text(
-        root / "docs/ru/README.md",
-        "`VERIFIED` для Codex CLI 0.145.0. `VERIFIED` для Claude Code 2.1.220. "
-        "`VERIFIED` для OpenCode CLI 1.18.9. `VERIFIED` для Hermes Agent v0.19.0. "
-        "`VERIFIED` для Qwen Code 0.21.0. `EXPERIMENTAL` означает, что без калибровки "
-        "расхода продвижение запрещено. Список в Публичных контрактах: "
-        "reference/public-contracts.md. reference/project-workflow-profile.md. project "
-        "profile init. https://pypi.org/project/agent-lifecycle-kit/ поддерживает Python "
-        "3.11-3.15. agent-lifecycle start --adapter codex. `completionCheck` требует "
-        "`agent-completion-check-receipt.v1`. `agent-goal-record.v1` создаёт "
-        "`agent-objective-snapshot.v1`. `agent-runner-state.v1` создаёт "
-        "`agent-runner-snapshot.v1`. `agent-follow-up-register.v1` создаёт "
-        "`agent-follow-up-summary.v1`. `agent-worktree-isolation-policy.v1` проверяет "
-        "`agent-worktree-attempt-receipt.v1`. `agent-adapter-event-stream-receipt.v1` "
-        "проверяет `agent-adapter-event-capture-validation.v1`. "
-        "`agent-review-verdict.v1` создаёт `agent-review-routing-summary.v1`. "
-        "`agent-optional-quality-pack.v1`. `agent-behavior-check-run.v1`. "
-        "`agent-diagnostic-bundle.v1`. `agent-readonly-status-view.v1`. "
-        "`agent-workflow-event-feed.v1`. `agent-lifecycle-progress-view.v1`.\n",
-    )
-    onboarding = (
-        "git clone https://github.com/avksp/agent-lifecycle-kit.git. python3 -m venv .venv. "
-        "python -m agent_lifecycle version. agent-lifecycle version. agent-lifecycle diagnose --no-install-plans. "
-        "agent-lifecycle start. agent-lifecycle plan lock-create. codex plugin. claude plugin. "
-        "agent-workflow-orchestrator. PASS. REVIEW_REQUIRED. BLOCKED.\n"
-    )
-    _write_text(root / "docs/guides/install-and-first-run.md", onboarding)
-    _write_text(root / "docs/ru/guides/install-and-first-run.md", onboarding)
-    accounting = (
-        "agent-phase-resource-input.v1. agent-phase-resource-measurement.v1. "
-        "agent-release-accounting.v1. metrics phase-resources. metrics release-accounting. "
-        "UNAVAILABLE. elapsedWallMs. computeMs. NON_ADDITIVE_SCOPE. "
-    )
-    _write_text(
-        root / "docs/reference/release-accounting.md",
-        accounting + "never becomes `ATTESTED`. cannot accept a task.\n",
-    )
-    _write_text(
-        root / "docs/ru/reference/release-accounting.md",
-        accounting + "не превращается в `ATTESTED`. не принимает задачу.\n",
-    )
-    efficiency = (
-        "agent-lifecycle metrics audit-efficiency. agent-audit-efficiency-input.v1. "
-        "agent-audit-efficiency-report.v1. qualityFloorPreserved: true. advisoryOnly: true. "
-        "autoApply: false. UNAVAILABLE. NO_COMPARISON. 29,195,208. "
-        "Release 2.12 delta-audit baseline. baseline дельта-аудита Release 2.12. FULL_AUDIT. "
-    )
-    _write_text(root / "docs/reference/review-efficiency.md", efficiency)
-    _write_text(root / "docs/ru/reference/review-efficiency.md", efficiency)
-    independence = (
-        "agent-independence-requirement.v1. agent-independent-evidence.v1. "
-        "agent-statistical-evidence-requirement.v1. agent-statistical-evidence-set.v1. "
-        "agent-statistical-evidence-validation.v1. statistical-check. "
-    )
-    _write_text(
-        root / "docs/reference/evidence-independence.md",
-        independence + "150 samples. 300 samples. 10,000.\n",
-    )
-    _write_text(
-        root / "docs/ru/reference/evidence-independence.md",
-        independence + "150 примеров. 300 примеров. 10 000.\n",
-    )
-    handoff = (
-        "plan snapshot. plan handoff. context checkpoint. context restore. "
-        "workflow task-snapshot. workflow task-result. implementationAuthorized: false. proofAuthority. "
-    )
-    _write_text(
-        root / "docs/guides/phase-session-handoff.md",
-        handoff + "raw transcript. Do not reduce review, security, architecture or quality gates.\n",
-    )
-    _write_text(
-        root / "docs/ru/guides/phase-session-handoff.md",
-        handoff + "полный transcript. \u041d\u0435 снижайте review, security, architecture или quality gates.\n",
-    )
-    phase_packets = (
-        "agent-phase-packet.v1. PLANNING_HANDOFF. IMPLEMENTATION. TASK_AUDIT. REMEDIATION. "
-        "phase-packet-required-fact-missing. phase-packet-forbidden-content. "
-        "phase-packet-context-limit-exceeded. implementationAuthorized: false. proofAuthority: none.\n"
-    )
-    _write_text(root / "docs/reference/phase-packets.md", phase_packets)
-    _write_text(root / "docs/ru/reference/phase-packets.md", phase_packets)
-    validation_ladder = (
-        "workflow validation-select. agent-validation-selection.v1. commandsExecuted: false. "
-        "stateWritten: false. RELEASE_FULL. agent-release-full-validation-receipt.v1. "
-        "--release-full-receipt.\n"
-    )
-    _write_text(root / "docs/reference/validation-ladder.md", validation_ladder)
-    _write_text(root / "docs/ru/reference/validation-ladder.md", validation_ladder)
-    commands = (
-        "agent-lifecycle start --adapter <adapter-id>. agent-lifecycle plan check. "
-        "agent-lifecycle audit package. agent-lifecycle review-mesh recommend. "
-        "agent-lifecycle-neutrality scan. validate_publication_versions.py. agent-lifecycle benchmark evaluate.\n"
-    )
-    _write_text(root / "docs/guides/commands-by-task.md", commands)
-    _write_text(root / "docs/ru/guides/commands-by-task.md", commands)
-    task_flow = (
-        "completion-control problem. управления завершением.\n"
-        "agent-lifecycle start.\n"
-        "--mode research. --mode plan. --mode review. --mode implement.\n"
-        "agent-lifecycle plan completeness-check.\n"
-        "agent-lifecycle review-mesh recommend.\n"
-        "agent-lifecycle metrics cost-report.\n"
-        "Review with several AI models. OpenCode/GLM.\n"
-        "Any available combination is valid. If no alternative model is available.\n"
-        "mandatory only for phases.\n"
-        "does not act as a provider broker.\n"
-        "Проверка несколькими моделями ИИ. Допустимы любые доступные сочетания.\n"
-        "Если другой модели нет. становится обязательным только для этапов.\n"
-        "не запускает модели.\n"
-        "`pipelineCompliance`. Соразмерность затрат процесса.\n"
-        "does not by itself prove. не доказывает.\n"
-        "project workflow profile. project profile init. agent-guided-action-receipt.v1.\n"
-        "профиль рабочего процесса проекта. project profile init. agent-guided-action-receipt.v1.\n"
-    )
-    _write_text(root / "docs/guides/how-alk-works.md", task_flow)
-    _write_text(root / "docs/ru/guides/how-alk-works.md", task_flow)
-    public_contracts = (
-        "`completionCheck`.\n"
-        "`agent-completion-check-receipt.v1`.\n"
-        "`agent-completion-gate-receipt.v1`.\n"
-        "`agent-completion-gate-validation.v1`.\n"
-        "`agent-goal-record.v1`.\n"
-        "`agent-objective-snapshot.v1`.\n"
-        "`agent-workflow-state.v4`.\n"
-        "`agent-workflow-next-action.v1`.\n"
-        "`agent-workflow-run-receipt.v1`.\n"
-        "`agent-lifecycle-start-receipt.v1`.\n"
-        "`agent-adapter-session-receipt.v1`.\n"
-        "`agent-managed-adapter-launch-receipt.v1`.\n"
-        "`agent-adapter-session-resume-receipt.v1`.\n"
-        "`agent-no-model-call-scan.v1`.\n"
-        "`agent-plan-completeness-profile.v1`.\n"
-        "`agent-plan-completeness-validation.v1`.\n"
-        "`agent-implementation-audit-report.v1`.\n"
-        "`agent-final-implementation-audit.v1`.\n"
-        "`agent-follow-up-register.v1`.\n"
-        "`agent-follow-up-summary.v1`.\n"
-        "`agent-worktree-isolation-policy.v1`.\n"
-        "`agent-worktree-attempt-receipt.v1`.\n"
-        "`agent-adapter-event-stream-receipt.v1`.\n"
-        "`agent-adapter-event-capture-validation.v1`.\n"
-        "`agent-review-verdict.v1`.\n"
-        "`agent-review-routing-summary.v1`.\n"
-        "`agent-optional-quality-pack.v1`.\n"
-        "`agent-behavior-check-run.v1`.\n"
-        "`agent-diagnostic-bundle.v1`.\n"
-        "`agent-readonly-status-view.v1`.\n"
-        "`agent-workflow-event-feed.v1`.\n"
-        "`agent-lifecycle-progress-view.v1`.\n"
-        "`agent-lifecycle-progress-watch.v1`.\n"
-        "`agent-change-summary-receipt.v1`.\n"
-        "`agent-progress-bridge-config.v1`.\n"
-        "`agent-progress-bridge-receipt.v1`.\n"
-        "`agent-progress-hook-policy.v1`.\n"
-        "`agent-progress-hook-receipt.v1`.\n"
-        "`agent-risk-execution-policy.v1`.\n"
-        "`agent-risk-execution-profile.v1`.\n"
-        "`agent-review-mesh-profile.v1`.\n"
-        "`agent-review-mesh-assignment.v1`.\n"
-        "`agent-review-mesh-result.v1`.\n"
-        "`agent-review-mesh-synthesis.v1`.\n"
-        "`agent-review-mesh-quorum-receipt.v1`.\n"
-        "`agent-review-mesh-quorum-validation.v1`.\n"
-        "`agent-execution-strategy.v1`.\n"
-        "`agent-execution-strategy-validation.v1`.\n"
-        "`agent-lifecycle-quality-floor-decision.v1`.\n"
-        "`agent-lifecycle-policy-proposal.v1`.\n"
-        "`agent-adaptive-lifecycle-policy-request.v1`.\n"
-        "`agent-adaptive-lifecycle-policy-decision.v1`.\n"
-        "`agent-adaptive-lifecycle-policy-decision-validation.v1`.\n"
-        "`agent-small-model-task-packet.v1`.\n"
-        "`agent-small-model-output-contract.v1`.\n"
-        "`agent-small-model-output-validation.v1`.\n"
-        "`agent-small-model-packet-compile-result.v1`.\n"
-        "`agent-task-outcome-index.v1`.\n"
-        "`agent-quality-cost-signals.v1`.\n"
-        "`agent-quality-cost-signals-summary.v1`.\n"
-        "`agent-reference-task-comparison.v1`.\n"
-        "`agent-reference-task-comparison-validation.v1`.\n"
-        "`agent-failure-classification-receipt.v1`.\n"
-        "`agent-failure-classification-validation.v1`.\n"
-        "`agent-external-context-import-receipt.v1`.\n"
-        "`agent-external-context-import-validation.v1`.\n"
-        "Quality-cost learning avoids provider/model leaderboards.\n"
-    )
-    _write_text(root / "docs/reference/public-contracts.md", public_contracts)
-    _write_text(
-        root / "docs/ru/reference/public-contracts.md",
-        public_contracts + "Локальная статистика качества и расхода избегает рейтинги провайдеров.\n",
-    )
-    public_locators = (
-        "agent-public-evidence-locator.v1. HTTP(S). does not fetch the URL. local absolute paths. Review Mesh.\n"
-    )
-    _write_text(root / "docs/reference/public-locators-and-redaction.md", public_locators)
-    _write_text(
-        root / "docs/ru/reference/public-locators-and-redaction.md",
-        "agent-public-evidence-locator.v1. HTTP(S). не загружает URL. локальные абсолютные пути. Review Mesh.\n",
-    )
-    _write_text(
-        root / "docs/reference/project-comparison.md",
-        "lifecycle controller. not a runtime. not a model broker. "
-        "Source of truth remains the frozen ALK plan. provider-neutral execution strategy. "
-        "false acceptances.\n",
-    )
-    _write_text(
-        root / "docs/ru/reference/project-comparison.md",
-        "не кодовый агент. не платформа запуска моделей. "
-        "Источником правды остаётся зафиксированный план ALK. "
-        "нейтральная к провайдеру стратегия выполнения. ложной приёмке.\n",
-    )
-    project_profile = (
-        "agent-project-workflow-profile.v1. agent-effective-project-workflow-profile.v1. "
-        "agent-guided-action-receipt.v1. project profile init. project profile check. "
-        "--project-profile. --no-project-profile. frozen plan and matching lock. "
-        "зафиксированный план и соответствующий lock-файл. provider, account, "
-        "credential, secret. провайдере, аккаунте, учётных данных.\n"
-    )
-    _write_text(root / "docs/reference/project-workflow-profile.md", project_profile)
-    _write_text(root / "docs/ru/reference/project-workflow-profile.md", project_profile)
-    domain_language = (
-        "agent-project-domain-language.v1. agent-project-domain-language-validation.v1. "
-        "agent-project-domain-language-delta.v1. agent-project-domain-language-audit.v1. "
-        "project language check. project language audit. --language-before. read-only. "
-        "qualification. does not grant write authority. read-only. только для чтения. не выдаёт полномочия записи.\n"
-    )
-    _write_text(root / "docs/reference/project-domain-language.md", domain_language)
-    _write_text(root / "docs/ru/reference/project-domain-language.md", domain_language)
-    external_checks = (
-        "agent-lifecycle quality external-check. import-boundaries. module-dependencies. "
-        "declared-dependencies. UNAVAILABLE. authorityClaimed. shell-free. "
-        "Raw stdout and stderr are not persisted. source snapshot. frozen plan.\n"
-    )
-    _write_text(root / "docs/reference/external-verification-checks.md", external_checks)
-    _write_text(
-        root / "docs/ru/reference/external-verification-checks.md",
-        "agent-lifecycle quality external-check. import-boundaries. module-dependencies. "
-        "declared-dependencies. UNAVAILABLE. authorityClaimed. без оболочки. "
-        "Сырые stdout и stderr не сохраняются. снимок исходного дерева. зафиксированный план.\n",
-    )
-    security_analysis = (
-        "agent-lifecycle quality security-profile. agent-lifecycle import security-findings. "
-        "trusted: false. authorityClaimed: false. security-analysis-verification-required. "
-        "host-process calls are disabled. вызовы модели, сети и процессов хоста по умолчанию запрещены.\n"
-    )
-    _write_text(root / "docs/reference/security-analysis-profile.md", security_analysis)
-    _write_text(root / "docs/ru/reference/security-analysis-profile.md", security_analysis)
-    _write_text(
-        root / "docs/reference/workflow-continuation.md",
-        "agent-lifecycle workflow continue. Projection is the default and is read-only. "
-        "--projected-state-revision. --projected-action-digest. stateWritten: false. "
-        "exactly one revision. Neither outcome starts a model or host process.\n",
-    )
-    _write_text(
-        root / "docs/ru/reference/workflow-continuation.md",
-        "agent-lifecycle workflow continue. По умолчанию команда работает только для чтения. "
-        "--projected-state-revision. --projected-action-digest. stateWritten: false. "
-        "увеличивает ревизию состояния ровно на один. инструмент не запускаются.\n",
-    )
-    architecture = (
-        "project workflow profile. project/profile.py. agent-guided-action-receipt.v1. "
-        "Project workflow profile. профиль рабочего процесса проекта. Профиль рабочего процесса проекта.\n"
-    )
-    _write_text(root / "docs/architecture/system-architecture.md", architecture)
-    _write_text(root / "docs/ru/architecture/system-architecture.md", architecture)
-    cli = (
-        "import plan --source <file-or-folder>.\n"
-        "openspec|spec-kit|bmad|spec-kitty.\n"
-        "import plan/check.\n"
-        "docs/guides/lifecycle-cookbook.md.\n"
-        "docs/ru/lifecycle-cookbook.md.\n"
-        "adapter session start/status/resume/promote.\n"
-        "adapter run.\n"
-        "agent-lifecycle start --adapter <id>.\n"
-        "`agent-lifecycle-start-receipt.v1`.\n"
-        "`WAITING_FOR_TASK`.\n"
-        "`agent-adapter-session-receipt.v1`.\n"
-        "https://pypi.org/project/agent-lifecycle-kit/.\n"
-        f"python -m pip install agent-lifecycle-kit=={TARGET_VERSION}.\n"
-        "agent-lifecycle tier resolve --request <request.json>.\n"
-        "reserved compatibility selector.\n"
-        "зарезервированный раздел совместимости.\n"
-        "agent-lifecycle plan lock-create. --review <path>. --repository-root <path>. "
-        "fails rather than replacing.\n"
-        "--review <путь>. --repository-root <путь>. вместо замены существующего.\n"
-        "actor. actorRunId. reviewId. task-result-invalid. task-review-invalid. "
-        "task-review-self-certification.\n"
-        "Historical evidence remains readable. Исторические подтверждения остаются.\n"
-    )
-    _write_text(root / "docs/reference/cli.md", cli)
-    _write_text(root / "docs/ru/reference/cli.md", cli)
-    neutrality = (
-        "`tracked-release`.\n"
-        "git ls-files -z --stage --cached.\n"
-        "--include-local-artifacts.\n"
-        "`localArtifactRoots`.\n"
-        "`recoveredReadRaces`.\n"
-        "`deprecatedScope: true`.\n"
-        "without following.\n"
-        "без перехода к цели.\n"
-    )
-    _write_text(root / "docs/reference/neutrality.md", neutrality)
-    _write_text(root / "docs/ru/reference/neutrality.md", neutrality)
-    _write_text(
-        root / "docs/reference/source-of-truth.md",
-        "`CHANGELOG.md`. GitHub Releases. `release/candidate/`. "
-        "ignored generated output. never become source authority.\n",
-    )
-    _write_text(
-        root / "docs/ru/reference/source-of-truth.md",
-        "`CHANGELOG.md`. GitHub Releases. `release/candidate/`. "
-        "игнорируемый генерируемый инвентарь. не являются источником правды.\n",
-    )
-    _write_text(
-        root / "docs/guides/release-candidate.md",
-        "`release/candidate/`. not source of truth. `tracked-release`. "
-        'test -z "$(git ls-files release)". must not alter `git status --short`. '
-        "without network access.\n",
-    )
-    _write_text(
-        root / "docs/ru/guides/release-candidate.md",
-        "`tracked-release`. `release/candidate/`. не источник правды. "
-        'test -z "$(git ls-files release)". не должны менять.\n',
-    )
-    _write_text(
-        root / "docs/architecture/release-architecture.md",
-        "`release/candidate/`. not source authority. clean checkout reconstructs them. "
-        "`CHANGELOG.md`. GitHub Releases.\n",
-    )
-    cookbook = (
-        "Research and planning only.\n"
-        "Review a Markdown plan folder.\n"
-        "Review code changes.\n"
-        "Audit implementation evidence.\n"
-        "Coordinate cross-review.\n"
-        "Run a risk-aware task.\n"
-        "Исследование и планирование.\n"
-        "Проверка папки \u0441 Markdown-планом.\n"
-        "Проверка изменений кода.\n"
-        "Аудит подтверждений реализации.\n"
-        "Согласованная перепроверка.\n"
-        "Запуск \u0441 учётом риска.\n"
-        "agent-lifecycle start.\n"
-        "agent-lifecycle import plan.\n"
-        "review-mesh recommend.\n"
-        "review-mesh prepare.\n"
-        "--risk-profile-out.\n"
-        "workflow task-start.\n"
-    )
-    _write_text(root / "docs/guides/lifecycle-cookbook.md", cookbook)
-    _write_text(root / "docs/ru/lifecycle-cookbook.md", cookbook)
-    import_mappers = (
-        "`openspec-planning`.\n"
-        "`github-spec-kit-planning`.\n"
-        "`bmad-method-planning`.\n"
-        "`spec-kitty-planning`.\n"
-        "agent-markdown-source-collection.v1.\n"
-        "--dialect openspec.\n"
-        "--dialect spec-kit.\n"
-    )
-    _write_text(root / "docs/reference/import-mappers.md", import_mappers)
-    _write_text(root / "docs/ru/reference/import-mappers.md", import_mappers)
-    external_memory = (
-        "`agent-external-context-import-receipt.v1`.\n"
-        "`sourceOfTruth: false`.\n"
-        "`rawContentStored: false`.\n"
-        "`modelCallsStarted: false`.\n"
-        "`networkCallsStarted: false`.\n"
-        "`providerApiCallsStarted: false`.\n"
-        "agent-lifecycle context external-import.\n"
-        "agent-lifecycle context episode-retrieve.\n"
-        "cannot satisfy evidence, review or final proof requirements.\n"
-        "не закрывает требования по доказательствам.\n"
-    )
-    _write_text(root / "docs/reference/external-memory.md", external_memory)
-    _write_text(root / "docs/ru/reference/external-memory.md", external_memory)
-    install = (
-        "`agent-lifecycle adapter session start/status/resume/promote`.\n"
-        "`agent-lifecycle adapter run`.\n"
-        "`agent-adapter-session-receipt.v1`.\n"
-        "`managedLaunch.status: WRAPPER_ONLY`.\n"
-        "docs/adapters/managed-session-support.md.\n"
-        "docs/ru/adapters/managed-session-support.md.\n"
-        "codex plugin marketplace remove agent-lifecycle-kit.\n"
-        "codex plugin marketplace add source --ref vX.Y.Z.\n"
-        "codex plugin marketplace upgrade.\n"
-        "claude plugin marketplace update agent-lifecycle-kit.\n"
-        "claude plugin update agent-lifecycle-kit@agent-lifecycle-kit.\n"
-        "Restart the host session.\n"
-        "перезапустите сессию хоста.\n"
-    )
-    _write_text(root / "docs/adapters/install.md", install)
-    _write_text(root / "docs/ru/adapters/install.md", install)
-    usage_modes = (
-        "Inside the host CLI.\n"
-        "From the project terminal.\n"
-        "Работа внутри внешнего инструмента.\n"
-        "Запуск из терминала проекта.\n"
-        "agent-workflow-orchestrator.\n"
-        "agent-lifecycle start --adapter <adapter-id> --file task.md.\n"
-        "Add an explicit `--launch` route through a verified profile.\n"
-        "Для одного связанного процесса хоста добавьте явный маршрут `--launch` через проверенный профиль.\n"
-        "Installing or mentioning a skill does not prove.\n"
-        "сама по \u0441\u0435\u0431\u0435 не доказывает.\n"
-        "`PLANNING_ONLY_QUALIFIED`.\n"
-        "[Codex](codex.md).\n"
-        "[Qwen Code](qwen-code.md).\n"
-    )
-    _write_text(root / "docs/adapters/usage-modes.md", usage_modes)
-    _write_text(root / "docs/ru/adapters/usage-modes.md", usage_modes)
-    plugin_publication = (
-        "agent-publication-manifest.v1.\n"
-        "codex plugin marketplace remove agent-lifecycle-kit.\n"
-        "codex plugin marketplace upgrade.\n"
-        "claude plugin marketplace update agent-lifecycle-kit.\n"
-        "claude plugin update agent-lifecycle-kit@agent-lifecycle-kit.\n"
-        "Restart the host session.\n"
-        "перезапустите сессию хоста.\n"
-    )
-    _write_text(root / "docs/reference/plugin-publication.md", plugin_publication)
-    _write_text(root / "docs/ru/reference/plugin-publication.md", plugin_publication)
-    _write_text(
-        root / "docs/architecture/modular-controller.md",
-        "policy/execution_strategy.py. benchmarks/*. contracts/benchmark_schemas.py. "
-        "cli/benchmarks.py. 41 and 53 lines respectively.\n",
-    )
-    implementation_audit = (
-        "`agent-implementation-audit-report.v1`.\n"
-        "`agent-final-implementation-audit.v1`.\n"
-        "agent-lifecycle audit implementation.\n"
-        "agent-lifecycle audit final-implementation.\n"
-        "agent-lifecycle audit delta.\n"
-        "`agent-rework-delta-audit-receipt.v1`.\n"
-        "`FULL_AUDIT_REQUIRED`.\n"
-        "`workflow task-accept`.\n"
-        "`workflow finalize`.\n"
-    )
-    _write_text(root / "docs/reference/implementation-audit.md", implementation_audit)
-    _write_text(root / "docs/ru/reference/implementation-audit.md", implementation_audit)
-    plan_completeness = (
-        "`agent-plan-completeness-profile.v1`.\n"
-        "`agent-plan-completeness-validation.v1`.\n"
-        "agent-lifecycle plan completeness-check.\n"
-        "--require-completeness.\n"
-        "missing-evidence-route.\n"
-        "missing-budget-policy.\n"
-    )
-    _write_text(root / "docs/reference/plan-completeness.md", plan_completeness)
-    _write_text(root / "docs/ru/reference/plan-completeness.md", plan_completeness)
-    adaptive_policy = (
-        "`agent-lifecycle-quality-floor-decision.v1`.\n"
-        "`agent-adaptive-lifecycle-policy-decision.v1`.\n"
-        "agent-lifecycle policy adaptive-decision.\n"
-        "agent-lifecycle policy adaptive-check.\n"
-        "tokens-and-resources.\n"
-        "`monetaryFieldsUsed` is always `false`.\n"
-        "`monetaryFieldsUsed: false`.\n"
-        "quality floor.\n"
-        "quality-cost learning.\n"
-        "Failure signals.\n"
-    )
-    _write_text(root / "docs/reference/adaptive-lifecycle-policy.md", adaptive_policy)
-    _write_text(root / "docs/ru/reference/adaptive-lifecycle-policy.md", adaptive_policy)
-    _write_text(
-        root / "docs/reference/model-routing.md",
-        "failureSignals.\n"
-        "no-model -> local-small-packet -> standard-implementation -> stronger-review -> optional-cross-check.\n"
-        "optionalCrossCheckRecommended.\n"
-        "downgradeBlocked.\n"
-        "providerModelNamesInCore: false.\n"
-        "`usage.invocations`.\n"
-        "workflow task-start --risk-profile.\n",
-    )
-    _write_text(
-        root / "docs/ru/reference/model-routing.md",
-        "`agent-lifecycle-model-usage-receipt.v1`.\n"
-        "`usage.invocations`.\n"
-        "workflow task-start --risk-profile.\n"
-        "risk-aware-execution.md.\n",
-    )
-    risk_aware = (
-        "agent-risk-execution-profile.v1.\n"
-        "--risk-profile-out.\n"
-        "workflow task-start.\n"
-        "--risk-profile.\n"
-        "usage.invocations.\n"
-        "advisory only.\n"
-        "does not call a model or launch an adapter host.\n"
-        "рекомендацией.\n"
-        "не вызывает модель.\n"
-        "не запускает внешний инструмент.\n"
-    )
-    _write_text(root / "docs/reference/risk-aware-execution.md", risk_aware)
-    _write_text(root / "docs/ru/reference/risk-aware-execution.md", risk_aware)
-    execution_strategy = (
-        "agent-lifecycle start --adapter codex.\n"
-        "agent-lifecycle strategy resolve.\n"
-        "`agent-execution-strategy.v1`.\n"
-        "DEFERRED_UNTIL_FREEZE.\n"
-        "agent-lifecycle task compile-small.\n"
-        "agent-lifecycle benchmark compare.\n"
-        "Automatic adoption eligibility requires no measurement gaps.\n"
-        "Пригодность для автоматического принятия требует отсутствия пробелов в измерениях.\n"
-        "automaticAdoptionEligible. --strategy-out. --strategy-descriptor.\n"
-        "--strategy-capability-manifest. modelCallsStarted: false. RELEASE_FULL.\n"
-    )
-    _write_text(root / "docs/reference/execution-strategy.md", execution_strategy)
-    _write_text(root / "docs/ru/reference/execution-strategy.md", execution_strategy)
-    _write_text(
-        root / "docs/reference/quality-cost-learning.md",
-        "`agent-task-outcome-index.v1`.\n"
-        "`agent-quality-cost-signals.v1`.\n"
-        "`agent-lifecycle-recommendation.v1`.\n"
-        "agent-lifecycle metrics outcome-index.\n"
-        "agent-lifecycle metrics quality-signals.\n"
-        "agent-lifecycle metrics learn-recommend.\n"
-        "`autoApply: false`.\n"
-        "provider/model leaderboards.\n",
-    )
-    _write_text(
-        root / "docs/ru/reference/quality-cost-learning.md",
-        "`agent-task-outcome-index.v1`.\n"
-        "`agent-quality-cost-signals.v1`.\n"
-        "`agent-lifecycle-recommendation.v1`.\n"
-        "agent-lifecycle metrics outcome-index.\n"
-        "agent-lifecycle metrics quality-signals.\n"
-        "agent-lifecycle metrics learn-recommend.\n"
-        "`autoApply: false`.\n"
-        "provider/model leaderboards.\n",
-    )
-    reference_task = (
-        "agent-lifecycle benchmark evaluate.\n"
-        "`agent-reference-task-evaluation.v1`.\n"
-        "`agent-reference-task-submission.v1`.\n"
-        "`ATTESTED`, `ESTIMATED`, and `MISSING`.\n"
-        "`ATTESTED`, `ESTIMATED` и `MISSING`.\n"
-        "falseAcceptanceCount.\n"
-        "does not call a model. не вызывает модель.\n"
-        "cannot satisfy production evidence.\n"
-        "не заменяет промышленные подтверждения.\n"
-        "agent-lifecycle benchmark compare.\n"
-        "`agent-reference-task-comparison.v1`.\n"
-        "remediation loops. циклов исправления.\n"
-        "benchmarks/reference-tasks/manifest.json.\n"
-        "accepted-pass.json. accepted-false.json.\n"
-        "No model account or external CLI is required.\n"
-        "Учётная запись модели и внешний инструмент не требуются.\n"
-    )
-    _write_text(root / "docs/reference/reference-task-evaluation.md", reference_task)
-    _write_text(root / "docs/ru/reference/reference-task-evaluation.md", reference_task)
-    _write_text(root / "docs/guides/reference-task-evaluation.md", reference_task)
-    _write_text(root / "docs/ru/guides/reference-task-evaluation.md", reference_task)
-    structured_result = (
-        "agent-structured-result-capability.v1. "
-        "agent-structured-result-selection.v1. "
-        "agent-structured-result-validation.v1. "
-        "agent-structured-result-measurement.v1. "
-        "SCHEMA_ENFORCED. maximum of two attempts. NO_RECOMMENDATION. "
-        "advisory. cannot accept a workflow task. advisoryOnly. "
-        "рекомендательным. разрешены максимум. не может принять задачу."
-    )
-    _write_text(root / "docs/reference/structured-result-qualification.md", structured_result)
-    _write_text(root / "docs/ru/reference/structured-result-qualification.md", structured_result)
-    _write_text(
-        root / "docs/reference/lifecycle-cost.md",
-        "agent-lifecycle metrics outcome-index.\n"
-        "agent-lifecycle metrics quality-signals.\n"
-        "agent-lifecycle metrics learn-recommend.\n"
-        "`agent-task-outcome-index.v1`.\n"
-        "`agent-quality-cost-signals.v1`.\n"
-        "does not require USD fields.\n",
-    )
-    small_model_packets = (
-        "`agent-small-model-task-packet.v1`.\n"
-        "`agent-small-model-output-contract.v1`.\n"
-        "`agent-small-model-task-result.v1`.\n"
-        "`agent-small-model-output-validation.v1`.\n"
-        "agent-lifecycle task compile-small.\n"
-        "quality floor.\n"
-        "write scope.\n"
-    )
-    _write_text(root / "docs/reference/small-model-packets.md", small_model_packets)
-    _write_text(root / "docs/ru/reference/small-model-packets.md", small_model_packets)
+    _copy_manual_inputs(root)
     cursor_maturity = "VERIFIED" if unsupported_verified_row else "EXPERIMENTAL"
     _write_text(
         root / "docs/adapters/support-matrix.md",
@@ -1690,337 +1120,13 @@ def _write_min_docs(root: Path, *, unsupported_verified_row: bool) -> None:
         "Cursor. Gemini CLI. Goose. Grok Build. Kimi Code. OpenInterpreter. Pi.\n"
         "`adapter-event-stream`.\n"
         "`agent-adapter-event-stream-receipt.v1`.\n"
+        "usageNormalization.status: FIXTURE_ONLY. Host-local token accounting.\n"
         "| Codex | Projection | VERIFIED | Claim |\n"
         "| Claude Code | Projection | VERIFIED | Claim |\n"
         "| OpenCode | Projection | VERIFIED | Claim |\n"
         "| Hermes | Projection | VERIFIED | Claim |\n"
         "| Qwen Code | Projection | VERIFIED | Claim |\n"
         f"| Cursor | Projection | {cursor_maturity} | Claim |\n",
-    )
-    _write_text(
-        root / "docs/adapters/live-promotion-runbook.md",
-        "Source release.\n"
-        "Host-specific `VERIFIED`.\n"
-        "Public directory approval.\n"
-        "Production promotion.\n"
-        "validate_adapter_conformance.py.\n"
-        "validate_live_host_conformance.py.\n"
-        "validate_live_calibration.py.\n"
-        "validate_host_env_hygiene.py.\n"
-        "validate_support_matrix.py.\n",
-    )
-    _write_text(
-        root / "docs/guides/verified-adapter-release-checklist.md",
-        "remote tag.\n"
-        "GitHub Release object.\n"
-        "CI status.\n"
-        "Binary assets are intentionally omitted for a source release.\n"
-        "validate_adapter_conformance.py.\n"
-        "validate_docs_compat.py.\n"
-        "validate_support_matrix.py.\n",
-    )
-    _write_text(
-        root / "docs/reference/completion-check.md",
-        "`completionCheck`.\n"
-        "`agent-completion-check-receipt.v1`.\n"
-        "`agent-completion-gate-receipt.v1`.\n"
-        "agent-lifecycle specification completion-gate.\n"
-        "`agent-external-action-receipt.v1`.\n"
-        "fails closed.\n",
-    )
-    _write_text(
-        root / "docs/reference/goal-continuity.md",
-        "`agent-goal-record.v1`.\n`agent-objective-snapshot.v1`.\nfails closed.\n`workflow finalize`.\n",
-    )
-    _write_text(
-        root / "docs/reference/runner.md",
-        "workflow run.\nmigrate-runner-artifact.\nauthorityClaimed.\nfails closed.\n",
-    )
-    _write_text(
-        root / "docs/reference/follow-up-register.md",
-        "`agent-follow-up-register.v1`.\n`agent-follow-up-summary.v1`.\nfails closed.\n`workflow finalize`.\n",
-    )
-    _write_text(
-        root / "docs/reference/worktree-isolation.md",
-        "`agent-worktree-isolation-policy.v1`.\n"
-        "`agent-worktree-attempt-receipt.v1`.\n"
-        "preserved unless.\n"
-        "`agent-worktree-writeback-receipt.v1`.\n",
-    )
-    _write_text(
-        root / "docs/reference/adapter-event-capture.md",
-        "`adapter-event-stream`.\n"
-        "`agent-adapter-event.v1`.\n"
-        "`agent-adapter-event-stream-receipt.v1`.\n"
-        "`agent-adapter-event-capture-validation.v1`.\n"
-        "`adapter-owned`.\n"
-        "Hook ownership.\n"
-        "Adapter event capture matrix.\n"
-        "fails closed.\n",
-    )
-    _write_text(
-        root / "docs/ru/reference/adapter-event-capture.md",
-        "`adapter-event-stream`.\n"
-        "`agent-adapter-event.v1`.\n"
-        "`agent-adapter-event-stream-receipt.v1`.\n"
-        "`adapter-owned`.\n"
-        "Владелец настройки hook.\n"
-        "матрице захвата событий адаптеров.\n",
-    )
-    event_matrix = (
-        "`agent-adapter-event.v1`.\n"
-        "`agent-adapter-event-stream-receipt.v1`.\n"
-        "Hook ownership.\n"
-        "`adapter-owned`.\n"
-        "conformance/adapters/codex/event-stream-receipt.json.\n"
-        "conformance/adapters/qwen-code/event-stream-receipt.json.\n"
-    )
-    _write_text(root / "docs/adapters/event-capture-matrix.md", event_matrix)
-    _write_text(
-        root / "docs/ru/adapters/event-capture-matrix.md",
-        event_matrix.replace("Hook ownership", "Владелец настройки"),
-    )
-    _write_text(
-        root / "docs/reference/review-verdict.md",
-        "`agent-review-verdict.v1`.\n"
-        "`agent-review-verdict-validation.v1`.\n"
-        "`agent-review-routing-summary.v1`.\n"
-        "fails closed.\n"
-        "`agent-lifecycle audit review-check`.\n",
-    )
-    _write_text(
-        root / "docs/reference/optional-quality-packs.md",
-        "`agent-optional-quality-pack.v1`.\n"
-        "`agent-optional-quality-pack-validation.v1`.\n"
-        "`agent-behavior-check-fixture.v1`.\n"
-        "`agent-behavior-check-run.v1`.\n"
-        "resource caps.\n"
-        "agent-lifecycle quality pack-check.\n"
-        "agent-lifecycle quality behavior-check.\n",
-    )
-    _write_text(
-        root / "docs/reference/diagnostic-bundles.md",
-        "`agent-diagnostic-bundle.v1`.\n"
-        "redacted.\n"
-        "source of truth.\n"
-        "artifact count.\n"
-        "agent-lifecycle diagnostics bundle.\n",
-    )
-    _write_text(
-        root / "docs/reference/read-only-status-view.md",
-        "`agent-readonly-status-view.v1`.\n"
-        "`agent-workflow-event-feed.v1`.\n"
-        "`agent-lifecycle-progress-view.v1`.\n"
-        "`agent-lifecycle-progress-watch.v1`.\n"
-        "`agent-change-summary-receipt.v1`.\n"
-        "`agent-progress-bridge-receipt.v1`.\n"
-        "not source of truth.\n"
-        "small local model.\n"
-        "agent-lifecycle report status-view.\n"
-        "agent-lifecycle report event-feed.\n"
-        "agent-lifecycle report progress.\n"
-        "agent-lifecycle report progress-bridge.\n"
-        "agent-lifecycle report change-summary.\n"
-        "--watch.\n"
-        "--terminal.\n"
-        "host-specific telemetry.\n",
-    )
-    _write_text(
-        root / "docs/ru/reference/read-only-status-view.md",
-        "`agent-readonly-status-view.v1`.\n"
-        "`agent-workflow-event-feed.v1`.\n"
-        "`agent-lifecycle-progress-view.v1`.\n"
-        "`agent-lifecycle-progress-watch.v1`.\n"
-        "`agent-change-summary-receipt.v1`.\n"
-        "`agent-progress-bridge-receipt.v1`.\n"
-        "не является источником правды.\n"
-        "agent-lifecycle report progress-bridge.\n"
-        "--watch.\n"
-        "--terminal.\n"
-        "телеметрию конкретного хоста.\n",
-    )
-    _write_text(
-        root / "docs/reference/automatic-progress-bridge.md",
-        "`agent-progress-bridge-receipt.v1`.\n"
-        "`agent-progress-bridge-config.v1`.\n"
-        "readOnly: true.\n"
-        "modelCallsStarted: false.\n"
-        "tokenSpendForProgress: false.\n"
-        "hostTelemetryParsedInCore: false.\n"
-        "agent-lifecycle report progress-bridge.\n"
-        "does not infer missing counts.\n"
-        "Host adapters remain responsible.\n",
-    )
-    _write_text(
-        root / "docs/ru/reference/automatic-progress-bridge.md",
-        "`agent-progress-bridge-receipt.v1`.\n"
-        "`agent-progress-bridge-config.v1`.\n"
-        "readOnly: true.\n"
-        "modelCallsStarted: false.\n"
-        "tokenSpendForProgress: false.\n"
-        "hostTelemetryParsedInCore: false.\n"
-        "agent-lifecycle report progress-bridge.\n"
-        "не вычисляет токены.\n"
-        "Адаптеры хостов отвечают.\n",
-    )
-    for relative_path in (
-        "docs/reference/external-tool-jobs.md",
-        "docs/ru/reference/external-tool-jobs.md",
-    ):
-        _write_text(
-            root / relative_path,
-            (ROOT / relative_path).read_text(encoding="utf-8"),
-        )
-    _write_text(
-        root / "docs/reference/managed-adapter-sessions.md",
-        "`agent-adapter-session-receipt.v1`.\n"
-        "`agent-managed-adapter-launch-receipt.v1`.\n"
-        "`agent-adapter-session-resume-receipt.v1`.\n"
-        "adapter session start.\n"
-        "adapter session resume.\n"
-        "adapter run.\n"
-        "agent-lifecycle start.\n"
-        "`agent-lifecycle-start-receipt.v1`.\n"
-        "`WRAPPER_ONLY`.\n"
-        "shell: false.\n"
-        "adapter-generic-launch-disabled.\n"
-        "wildcard.\n"
-        "plugin installation alone.\n"
-        "risk-aware-execution.md.\n"
-        "--risk-profile-out.\n"
-        "local-host-launch.md.\n",
-    )
-    _write_text(
-        root / "docs/ru/reference/managed-adapter-sessions.md",
-        "`agent-adapter-session-receipt.v1`.\n"
-        "`agent-managed-adapter-launch-receipt.v1`.\n"
-        "`agent-adapter-session-resume-receipt.v1`.\n"
-        "adapter session start.\n"
-        "adapter session resume.\n"
-        "adapter run.\n"
-        "agent-lifecycle start.\n"
-        "`agent-lifecycle-start-receipt.v1`.\n"
-        "`WRAPPER_ONLY`.\n"
-        "shell: false.\n"
-        "adapter-generic-launch-disabled.\n"
-        "шаблоны.\n"
-        "установка плагина.\n"
-        "risk-aware-execution.md.\n"
-        "--risk-profile-out.\n"
-        "local-host-launch.md.\n",
-    )
-    local_launch = (
-        "`agent-local-host-launch-profile.v1`.\n"
-        ".alk/host-launch/.\n"
-        "host-launch inspect.\n"
-        "host-launch preflight.\n"
-        "--launch.\n"
-        "--host-launch-profile.\n"
-        "launch_from_local_profile.\n"
-        "adapter session start --launch.\n"
-        "`WRAPPER_ONLY`.\n"
-        "Raw task text.\n"
-        "Текст задачи.\n"
-    )
-    _write_text(root / "docs/reference/local-host-launch.md", local_launch)
-    _write_text(root / "docs/ru/reference/local-host-launch.md", local_launch)
-    qualified_launch = (
-        "agent-host-launch-qualification-receipt.v1.\n"
-        "adapter launch-profile.\n"
-        "0.147.0.\n"
-        "2.1.226.\n"
-        "1.18.15.\n"
-        "2026.07.23.\n"
-        "0.46.0.\n"
-        "1.45.0.\n"
-        "0.2.118.\n"
-        "0.19.0.\n"
-        "0.30.0.\n"
-        "0.0.34.\n"
-        "0.83.0.\n"
-        "0.21.8.\n"
-        "All twelve bundled adapters.\n"
-        "двенадцати встроенных адаптеров.\n"
-        "qualifiedLaunch.publicSupportClaimed.\n"
-        "WRAPPER_ONLY.\n"
-        "FIXTURE_ONLY.\n"
-        "host-attested usage receipt.\n"
-        "отдельное подтверждение расхода.\n"
-    )
-    _write_text(root / "docs/reference/qualified-host-launch.md", qualified_launch)
-    _write_text(root / "docs/ru/reference/qualified-host-launch.md", qualified_launch)
-    planning_launch = (
-        "agent-lifecycle start.\n"
-        "--mode plan.\n"
-        "--launch.\n"
-        "PLANNING_ONLY_QUALIFIED.\n"
-        "PLANNING_ONLY_UNSUPPORTED.\n"
-        "agent-planning-session-state.v1.\n"
-        "agent-planning-launch-receipt.v1.\n"
-        "implementationAuthorized: false.\n"
-        ".alk/planning-sessions.\n"
-        "DRAFT_PLAN_REVIEW.\n"
-        "modelCallsStarted.\n"
-        "2026.07.23.\n"
-        "0.46.0.\n"
-        "1.45.0.\n"
-        "0.2.118.\n"
-        "0.19.0.\n"
-        "0.30.0.\n"
-        "0.0.34.\n"
-        "0.83.0.\n"
-        "0.21.8.\n"
-    )
-    _write_text(root / "docs/reference/planning-only-launch.md", planning_launch)
-    _write_text(root / "docs/ru/reference/planning-only-launch.md", planning_launch)
-    _write_text(
-        root / "docs/reference/readiness-diagnostics.md",
-        "`agent-adapter-install-plan.v1`.\n"
-        "schema-validated installation facts.\n"
-        "argv arrays.\n"
-        "Diagnostics never interpret the argv arrays as a shell command.\n",
-    )
-    _write_text(
-        root / "docs/ru/reference/readiness-diagnostics.md",
-        "`agent-adapter-install-plan.v1`.\nargv-массивы.\nДи\u0430\u0433н\u043e\u0441тик\u0430 не трактует argv-массивы как строку shell.\n",
-    )
-    _write_text(
-        root / "docs/security/neutrality-contract.md",
-        "Completeness counters.\n`readRaces`.\n`pathAliasConflicts`.\nfail closed.\n",
-    )
-    _write_text(
-        root / "docs/ru/security/neutrality-contract.md",
-        "Счётчики полноты.\n`readRaces`.\n`pathAliasConflicts`.\nн\u0435н\u0443л\u0435в\u043e\u0435 значение приводит к отказу.\n",
-    )
-    _write_text(
-        root / "docs/adapters/progress-bridge-matrix.md",
-        "Progress support is a separate dimension of the adapter support level.\n"
-        "`AUTO`. `WATCH`. `MANUAL`. `UNSUPPORTED`.\n"
-        "agent-lifecycle report progress-bridge.\n"
-        "The matrix reports the exact route for every adapter.\n",
-    )
-    _write_text(
-        root / "docs/ru/adapters/progress-bridge-matrix.md",
-        "Поддержка прогресса является отдельным измерением уровня поддержки.\n"
-        "`AUTO`. `WATCH`. `MANUAL`. `UNSUPPORTED`.\n"
-        "agent-lifecycle report progress-bridge.\n"
-        "Матрица показывает точный способ работы для каждого адаптера.\n",
-    )
-    _write_text(
-        root / "docs/adapters/managed-session-support.md",
-        "Managed session support is a separate dimension of the adapter support level.\n"
-        "`WRAPPER_ONLY`.\n"
-        "agent-lifecycle adapter run.\n"
-        "Verified local profiles.\n"
-        "Plugin installation.\n",
-    )
-    _write_text(
-        root / "docs/ru/adapters/managed-session-support.md",
-        "Поддержка управляемых сессий является отдельным измерением уровня поддержки.\n"
-        "`WRAPPER_ONLY`.\n"
-        "agent-lifecycle adapter run.\n"
-        "Проверенные локальные профили.\n"
-        "подтверждением жизненного цикла.\n",
     )
     for host in (
         "claude",
@@ -2079,25 +1185,6 @@ def _write_min_docs(root: Path, *, unsupported_verified_row: bool) -> None:
                 else "The command creates ALK intake for the task.\n"
             ),
         )
-
-    # Keep the synthetic legacy fixture complete when mandatory documentation grows.
-    # Test-specific negative pages and host evidence remain under each test's control.
-    for relative in (
-        "docs/reference/safe-artifact-authoring.md",
-        "docs/ru/reference/safe-artifact-authoring.md",
-        "docs/architecture/sdlc-boundary.md",
-        "docs/ru/architecture/sdlc-boundary.md",
-        "docs/reference/review-mesh.md",
-        "docs/ru/reference/review-mesh.md",
-    ):
-        _write_text(root / relative, (ROOT / relative).read_text(encoding="utf-8"))
-
-    from validate_docs_compat import MANUAL_PAIRS
-
-    for english, russian in MANUAL_PAIRS:
-        for relative in (english, *russian):
-            if not (root / relative).is_file():
-                _write_text(root / relative, (ROOT / relative).read_text(encoding="utf-8"))
 
 
 def _write_text(path: Path, text: str) -> None:

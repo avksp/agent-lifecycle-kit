@@ -1,4 +1,28 @@
-"""Finite later documentation rules, in their original validation order."""
+"""Documentation rule data and shared Markdown command extraction."""
+
+import re
+import shlex
+from collections.abc import Iterator
+
+
+def paired_rules(path: str, requirements: tuple[str, ...]) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    return ((f"docs/{path}", requirements), (f"docs/ru/{path}", requirements))
+
+
+def documented_commands(text: str) -> Iterator[tuple[int, list[str]]]:
+    # Consume all fence languages, including indented and unlabelled blocks.
+    for block in re.finditer(r"^ *```[^`\n]*\n(.*?)^ *```[ \t]*$", text, re.M | re.S):
+        lines = iter(enumerate(block[1].splitlines(), text.count("\n", 0, block.start(1)) + 1))
+        for number, line in lines:
+            if not line.lstrip().startswith("agent-lifecycle "):
+                continue
+            while line.endswith("\\"):
+                continuation = next(lines, None)
+                if continuation is None:
+                    raise ValueError(f"Dangling continuation on line {number}")
+                line = line[:-1] + continuation[1]
+            yield number, shlex.split(line, comments=True)[1:]
+
 
 DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
@@ -15,20 +39,8 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "не закрывает требования по доказательствам",
         ),
     ),
-    (
-        "docs/reference/small-model-packets.md",
-        (
-            "`agent-small-model-task-packet.v1`",
-            "`agent-small-model-output-contract.v1`",
-            "`agent-small-model-task-result.v1`",
-            "`agent-small-model-output-validation.v1`",
-            "agent-lifecycle task compile-small",
-            "quality floor",
-            "write scope",
-        ),
-    ),
-    (
-        "docs/ru/reference/small-model-packets.md",
+    *paired_rules(
+        "reference/small-model-packets.md",
         (
             "`agent-small-model-task-packet.v1`",
             "`agent-small-model-output-contract.v1`",
@@ -153,8 +165,8 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "fails closed",
         ),
     ),
-    (
-        "docs/reference/implementation-audit.md",
+    *paired_rules(
+        "reference/implementation-audit.md",
         (
             "`agent-implementation-audit-report.v1`",
             "`agent-final-implementation-audit.v1`",
@@ -167,33 +179,8 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "`workflow finalize`",
         ),
     ),
-    (
-        "docs/ru/reference/implementation-audit.md",
-        (
-            "`agent-implementation-audit-report.v1`",
-            "`agent-final-implementation-audit.v1`",
-            "agent-lifecycle audit implementation",
-            "agent-lifecycle audit final-implementation",
-            "agent-lifecycle audit delta",
-            "`agent-rework-delta-audit-receipt.v1`",
-            "`FULL_AUDIT_REQUIRED`",
-            "`workflow task-accept`",
-            "`workflow finalize`",
-        ),
-    ),
-    (
-        "docs/reference/plan-completeness.md",
-        (
-            "`agent-plan-completeness-profile.v1`",
-            "`agent-plan-completeness-validation.v1`",
-            "agent-lifecycle plan completeness-check",
-            "--require-completeness",
-            "missing-evidence-route",
-            "missing-budget-policy",
-        ),
-    ),
-    (
-        "docs/ru/reference/plan-completeness.md",
+    *paired_rules(
+        "reference/plan-completeness.md",
         (
             "`agent-plan-completeness-profile.v1`",
             "`agent-plan-completeness-validation.v1`",
@@ -367,7 +354,7 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             "import plan/check",
             "openspec|spec-kit|bmad|spec-kitty",
-            "docs/ru/lifecycle-cookbook.md",
+            "docs/ru/guides/lifecycle-cookbook.md",
             "adapter session start/status/resume/promote",
             "adapter run",
             "agent-lifecycle start --adapter <id>",
@@ -475,35 +462,19 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     (
-        "docs/ru/lifecycle-cookbook.md",
+        "docs/ru/guides/lifecycle-cookbook.md",
         (
-            "Исследование и планирование",
-            "Проверка папки \u0441 Markdown-планом",
-            "Проверка изменений кода",
-            "Аудит подтверждений реализации",
-            "Согласованная перепроверка",
-            "Запуск \u0441 учётом риска",
             "agent-lifecycle start",
             "agent-lifecycle import plan",
-            "review-mesh recommend",
+            "agent-lifecycle review-mesh recommend",
+            "agent-lifecycle workflow task-start",
+            "agent-lifecycle audit implementation",
+            "agent-lifecycle goal view",
             "--risk-profile-out",
-            "workflow task-start",
         ),
     ),
-    (
-        "docs/reference/import-mappers.md",
-        (
-            "`openspec-planning`",
-            "`github-spec-kit-planning`",
-            "`bmad-method-planning`",
-            "`spec-kitty-planning`",
-            "agent-markdown-source-collection.v1",
-            "--dialect openspec",
-            "--dialect spec-kit",
-        ),
-    ),
-    (
-        "docs/ru/reference/import-mappers.md",
+    *paired_rules(
+        "reference/import-mappers.md",
         (
             "`openspec-planning`",
             "`github-spec-kit-planning`",
@@ -1144,8 +1115,8 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "review",
         ),
     ),
-    (
-        "docs/architecture/sdlc-boundary.md",
+    *paired_rules(
+        "architecture/sdlc-boundary.md",
         (
             "Designed",
             "Enforced locally",
@@ -1156,31 +1127,8 @@ DOC_RULES_REMAINDER: tuple[tuple[str, tuple[str, ...]], ...] = (
             "VERIFIED",
         ),
     ),
-    (
-        "docs/ru/architecture/sdlc-boundary.md",
-        (
-            "Designed",
-            "Enforced locally",
-            "Declared",
-            "Externally attested",
-            "Production/Stable",
-            "EXPERIMENTAL",
-            "VERIFIED",
-        ),
-    ),
-    (
-        "docs/reference/review-mesh.md",
-        (
-            "--review-input",
-            "reading-index.json",
-            "reviewer-output.v1",
-            "contractDigest",
-            "remoteDeliveryObserved: false",
-            "LOCAL_ONLY",
-        ),
-    ),
-    (
-        "docs/ru/reference/review-mesh.md",
+    *paired_rules(
+        "reference/review-mesh.md",
         (
             "--review-input",
             "reading-index.json",

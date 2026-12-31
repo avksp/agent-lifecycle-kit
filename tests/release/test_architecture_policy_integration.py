@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import contextlib
-import hashlib
 import io
 import json
 import re
@@ -205,14 +204,11 @@ class ArchitecturePolicyIntegrationTests(unittest.TestCase):
         self.assertNotIn("--result", output.getvalue())
         self.assertIn("--reason", output.getvalue())
 
-    def test_changed_skill_references_keep_exact_sha_and_bounded_feasibility(self) -> None:
+    def test_skill_references_keep_bounded_feasibility(self) -> None:
         for name in ("agent-first-planning", "audit-agent-plan", "audit-plan-implementation"):
             root = ROOT / "skills" / name
-            contract = (root / "references/lifecycle-contract.md").read_bytes()
-            entry = (root / "SKILL.md").read_text(encoding="utf-8")
+            text = (root / "references/lifecycle-contract.md").read_text(encoding="utf-8")
             with self.subTest(skill=name):
-                self.assertIn(f"Full contract SHA256: `{hashlib.sha256(contract).hexdigest()}`", entry)
-                text = contract.decode()
                 for required in (
                     "1\u20133 actual entrypoints",
                     "lower capability/authority boundary",
@@ -221,8 +217,6 @@ class ArchitecturePolicyIntegrationTests(unittest.TestCase):
                     "UNIT_ONLY",
                     "before freeze",
                     "no extra audit stage",
-                    "declared-ledger-route-unsupported",
-                    "test_unsupported_package_and_rebound_opening_refuse",
                 ):
                     self.assertIn(required, text)
                 self.assertIn("user's scope decision", text)

@@ -192,6 +192,26 @@ _SKILL_CLAUSES = {
 }
 
 
+def _valid_frontmatter(text: str, name: str) -> bool:
+    """ALK headers have two plain, single-line fields. Descriptions start with a letter."""
+    lines = text.replace("\r\n", "\n").split("\n", 4)
+    if len(lines) < 4 or lines[0] != "---" or lines[3] != "---":
+        return False
+    fields = {}
+    for line in lines[1:3]:
+        key, sep, value = line.partition(":")
+        if not sep or not value.startswith(" "):
+            return False
+        fields[key] = value.strip(" ")
+    description = fields.get("description", "")
+    return (
+        fields.get("name") == name
+        and description[:1].isalpha()
+        and description.casefold() not in {"true", "false", "null", "on", "off", "yes", "no"}
+        and not re.search(r":(?:\s|$)|\s#|[\x00-\x1f]", description)
+    )
+
+
 def _critical_clause_blockers(name: str, router: str, reference: str) -> list[dict]:
     clauses = _ORCHESTRATOR_CLAUSES if name == "agent-workflow-orchestrator" else _SKILL_CLAUSES[name]
     blockers = []
@@ -236,8 +256,6 @@ def validate_skill_parity(
             blockers.append({"code": "skill-routing-size-invalid", "skill": name})
         if "(references/lifecycle-contract.md)" not in text or f"Full contract SHA256: `{digest}`" not in text:
             blockers.append({"code": "skill-reference-drift", "skill": name})
-        if not full.startswith(b"---\n") or f"name: {name}\n" not in full.decode("utf-8"):
-            blockers.append({"code": "skill-reference-identity-invalid", "skill": name})
         for marker in (*_RULES[name], "Do not bypass", "budgets", "unknown telemetry stays null"):
             if marker not in " ".join(text.split()):
                 blockers.append({"code": "skill-invariant-missing", "skill": name, "marker": marker})
@@ -245,6 +263,8 @@ def validate_skill_parity(
             blockers.append({"code": "skill-bypass-advice", "skill": name})
         blockers.extend(_critical_clause_blockers(name, text, reference_text))
         for component, content in (("router", text), ("reference", reference_text)):
+            if not _valid_frontmatter(content, name):
+                blockers.append({"code": "skill-frontmatter-invalid", "skill": name, "component": component})
             for clause in instruction_contradictions(content):
                 blockers.append(
                     {

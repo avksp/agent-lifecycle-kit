@@ -3,10 +3,11 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 from pathlib import Path
 from typing import Any
 
-from docs_compat_rules import DOC_RULES_REMAINDER
+from docs_compat_rules import DOC_RULES_REMAINDER, documented_commands, paired_rules
 from release_common import file_identity, write_json
 
 # Maintained manuals only; historical receipts and release evidence are not manuals.
@@ -24,7 +25,7 @@ MANUAL_PAIRS = (
     ),
     ("docs/guides/controlled-technical-english.md", ("docs/ru/guides/controlled-technical-english.md",)),
     ("docs/guides/how-alk-works.md", ("docs/ru/guides/how-alk-works.md",)),
-    ("docs/guides/lifecycle-cookbook.md", ("docs/ru/guides/lifecycle-cookbook.md", "docs/ru/lifecycle-cookbook.md")),
+    ("docs/guides/lifecycle-cookbook.md", ("docs/ru/guides/lifecycle-cookbook.md",)),
     ("docs/guides/verified-adapter-release-checklist.md", ("docs/ru/guides/verified-adapter-release-checklist.md",)),
     ("docs/operations/retention-maintenance.md", ("docs/ru/operations/retention-maintenance.md",)),
     ("docs/reference/lifecycle-cost.md", ("docs/ru/reference/lifecycle-cost.md",)),
@@ -262,8 +263,8 @@ DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "Не снижайте review, security, architecture или quality gates",  # noqa: RUF001
         ),
     ),
-    (
-        "docs/reference/phase-packets.md",
+    *paired_rules(
+        "reference/phase-packets.md",
         (
             "agent-phase-packet.v1",
             "PLANNING_HANDOFF",
@@ -277,23 +278,8 @@ DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "proofAuthority: none",
         ),
     ),
-    (
-        "docs/ru/reference/phase-packets.md",
-        (
-            "agent-phase-packet.v1",
-            "PLANNING_HANDOFF",
-            "IMPLEMENTATION",
-            "TASK_AUDIT",
-            "REMEDIATION",
-            "phase-packet-required-fact-missing",
-            "phase-packet-forbidden-content",
-            "phase-packet-context-limit-exceeded",
-            "implementationAuthorized: false",
-            "proofAuthority: none",
-        ),
-    ),
-    (
-        "docs/reference/validation-ladder.md",
+    *paired_rules(
+        "reference/validation-ladder.md",
         (
             "workflow validation-select",
             "agent-validation-selection.v1",
@@ -304,20 +290,8 @@ DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "--release-full-receipt",
         ),
     ),
-    (
-        "docs/ru/reference/validation-ladder.md",
-        (
-            "workflow validation-select",
-            "agent-validation-selection.v1",
-            "commandsExecuted: false",
-            "stateWritten: false",
-            "RELEASE_FULL",
-            "agent-release-full-validation-receipt.v1",
-            "--release-full-receipt",
-        ),
-    ),
-    (
-        "docs/guides/install-and-first-run.md",
+    *paired_rules(
+        "guides/install-and-first-run.md",
         (
             "git clone https://github.com/avksp/agent-lifecycle-kit.git",
             "python3 -m venv .venv",
@@ -333,37 +307,8 @@ DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "BLOCKED",
         ),
     ),
-    (
-        "docs/ru/guides/install-and-first-run.md",
-        (
-            "git clone https://github.com/avksp/agent-lifecycle-kit.git",
-            "python3 -m venv .venv",
-            "python -m agent_lifecycle version",
-            "agent-lifecycle version",
-            "agent-lifecycle diagnose --no-install-plans",
-            "agent-lifecycle start",
-            "codex plugin",
-            "claude plugin",
-            "agent-workflow-orchestrator",
-            "PASS",
-            "REVIEW_REQUIRED",
-            "BLOCKED",
-        ),
-    ),
-    (
-        "docs/guides/commands-by-task.md",
-        (
-            "agent-lifecycle start --adapter <adapter-id>",
-            "agent-lifecycle plan check",
-            "agent-lifecycle audit package",
-            "agent-lifecycle review-mesh recommend",
-            "agent-lifecycle-neutrality scan",
-            "validate_publication_versions.py",
-            "agent-lifecycle benchmark evaluate",
-        ),
-    ),
-    (
-        "docs/ru/guides/commands-by-task.md",
+    *paired_rules(
+        "guides/commands-by-task.md",
         (
             "agent-lifecycle start --adapter <adapter-id>",
             "agent-lifecycle plan check",
@@ -778,21 +723,8 @@ DOC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "RELEASE_FULL",
         ),
     ),
-    (
-        "docs/reference/quality-cost-learning.md",
-        (
-            "`agent-task-outcome-index.v1`",
-            "`agent-quality-cost-signals.v1`",
-            "`agent-lifecycle-recommendation.v1`",
-            "agent-lifecycle metrics outcome-index",
-            "agent-lifecycle metrics quality-signals",
-            "agent-lifecycle metrics learn-recommend",
-            "`autoApply: false`",
-            "provider/model leaderboards",
-        ),
-    ),
-    (
-        "docs/ru/reference/quality-cost-learning.md",
+    *paired_rules(
+        "reference/quality-cost-learning.md",
         (
             "`agent-task-outcome-index.v1`",
             "`agent-quality-cost-signals.v1`",
@@ -929,6 +861,31 @@ def main() -> int:
     return 0 if not blockers else 1
 
 
+def _missing_requirements(relative: str, text: str, required: tuple[str, ...]) -> list[str]:
+    inline_paths = {"docs/reference/cli.md", "docs/ru/reference/cli.md"}
+    inline_phrases = {
+        "agent-lifecycle plan lock-create",
+        "agent-lifecycle start --adapter <id>",
+        "agent-lifecycle tier resolve --request <request.json>",
+    }
+    commands: list[list[str]] | None = None
+    missing = []
+    for item in required:
+        literal = relative in inline_paths and item in inline_phrases
+        if item.startswith("agent-lifecycle ") and not literal:
+            if commands is None:
+                try:
+                    commands = [argv for _, argv in documented_commands(text)]
+                except ValueError:
+                    commands = []
+            argv = shlex.split(item)[1:]
+            if not any(cmd[: len(argv)] == argv for cmd in commands):
+                missing.append(item)
+        elif item not in text:
+            missing.append(item)
+    return missing
+
+
 def _check_doc(
     root: Path,
     relative: str,
@@ -944,7 +901,11 @@ def _check_doc(
         return check
     text = path.read_text(encoding="utf-8")
     check["identity"] = file_identity(path)
-    missing = [phrase for phrase in required if phrase not in text]
+    missing = (
+        [phrase for phrase in required if phrase not in text]
+        if relative in ADAPTER_DOCS
+        else _missing_requirements(relative, text, required)
+    )
     if missing:
         blockers.append(
             {"code": "docs-compat-required-text-missing", "message": f"{relative} missing: {', '.join(missing)}"}
