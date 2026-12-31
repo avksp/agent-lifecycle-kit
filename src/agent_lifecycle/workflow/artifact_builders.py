@@ -14,6 +14,7 @@ from agent_lifecycle.contracts import (
 )
 from agent_lifecycle.contracts.artifact_authoring_schemas import (
     AUTHORING_REQUEST,
+    obligation_coverage,
     validate_authoring_request,
 )
 from agent_lifecycle.contracts.canonical import load_json_object, prepare_json_object
@@ -47,10 +48,12 @@ def build_authored_artifact(
     )
     # Copy through the shared JSON boundary; never mutate caller-owned values.
     result = load_json_object(prepare_json_object(request["value"]))
-    if _contains_secret(result) and (
-        kind != "json" or not redact_advisory or result.get("authorityClaimed") is not False
-    ):
-        raise LifecycleError("artifact-sensitive-input", "Sensitive bound input must not be rewritten")
+    coverage = obligation_coverage(result) if kind == "json" and not redact_advisory else None
+    location = _sensitive_location(result, "$", coverage)
+    if location and (kind != "json" or not redact_advisory or result.get("authorityClaimed") is not False):
+        raise LifecycleError(
+            "artifact-sensitive-input", "Sensitive bound input must not be rewritten", {"fieldPath": location}
+        )
     if kind == "json" and redact_advisory:
         if result.get("authorityClaimed") is not False:
             raise LifecycleError("artifact-sensitive-input", "Redaction requires explicit advisory input")
@@ -71,15 +74,23 @@ def build_authored_artifact(
     return result
 
 
-def _contains_secret(value: Any) -> bool:
-    """Keep local identity/argv paths; portable exports have a separate boundary."""
+def _sensitive_location(value: Any, path: str, coverage: dict | None) -> str | None:
+    """Only expose fixed structural labels and zero-based canonical ordinals."""
     if isinstance(value, dict):
-        return any(is_sensitive_key(key) or _contains_secret(item) for key, item in value.items())
-    if isinstance(value, list):
-        return any(_contains_secret(item) for item in value)
-    if isinstance(value, str):
-        return bool(redact_text_with_stats(value)[2]["secretLikeMarkersRedacted"])
-    return False
+        for index, (key, item) in enumerate(value.items()):
+            segment = "." + key if key in {"terminalEvidence", "coverage", "findings", "evidence"} else f"{{{index}}}"
+            child = path + segment
+            if is_sensitive_key(key) and not (value is coverage and key.endswith("-KEY")):
+                return child
+            if found := _sensitive_location(item, child, coverage):
+                return found
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            if found := _sensitive_location(item, f"{path}[{index}]", coverage):
+                return found
+    elif isinstance(value, str) and redact_text_with_stats(value)[2]["secretLikeMarkersRedacted"]:
+        return path
+    return None
 
 
 def _bind(value: dict[str, Any], field: str, expected: Any) -> None:
