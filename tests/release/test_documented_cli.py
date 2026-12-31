@@ -90,6 +90,21 @@ class DocumentedCliTests(unittest.TestCase):
                 with self.subTest(path=path, line=line):
                     self.assertEqual(parser.parse_args(args).command, "scan")
 
+    def test_only_visible_fenced_examples_count(self):
+        from validate_manuals import _missing_requirements
+
+        relative = "docs/reference/cli.md"
+        required = ("agent-lifecycle tier resolve",)
+        example = "```sh\nagent-lifecycle tier resolve --request request.json\n```\n"
+        hidden = f"<!--\n{example}-->\n"
+        self.assertEqual(_missing_requirements(relative, hidden, required), list(required))
+        self.assertEqual(_missing_requirements(relative, hidden + example, required), [])
+        self.assertEqual(
+            list(documented_commands(hidden + example)), [(7, ["tier", "resolve", "--request", "request.json"])]
+        )
+        literal = "Use `<!--` and ``<!--`` as text.\n```sh\necho '<!--'\n```\n"
+        self.assertEqual(_missing_requirements(relative, literal + example, required), [])
+
     def test_incomplete_examples_are_rejected(self):
         sample = "   ```bash\n   agent-lifecycle adapter run \\\n     --adapter codex\n   ```\n"
         self.assertEqual(list(documented_commands(sample)), [(2, ["adapter", "run", "--adapter", "codex"])])

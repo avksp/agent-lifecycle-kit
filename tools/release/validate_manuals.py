@@ -181,9 +181,17 @@ SCHEMA_NAME = re.compile(r"(?:agent|adapter)-[a-z0-9-]+\.v[0-9]+")
 
 
 def documented_commands(text: str, executable: str = "agent-lifecycle") -> Iterator[tuple[int, list[str]]]:
-    # Consume all fence languages, including indented and unlabelled blocks.
-    for block in re.finditer(r"^ *```[^`\n]*\n(.*?)^ *```[ \t]*$", text, re.M | re.S):
-        lines = iter(enumerate(block[1].splitlines(), text.count("\n", 0, block.start(1)) + 1))
+    # Consume comments and inline code in source order. Comment markers inside
+    # a fenced example are literal text and must not hide later examples.
+    blocks = re.finditer(
+        r"^ *```[^`\n]*\n(?P<body>.*?)^ *```[ \t]*$|<!--.*?(?:-->|\Z)|(?P<ticks>`+)[^\n]*?(?P=ticks)",
+        text,
+        re.M | re.S,
+    )
+    for block in blocks:
+        if block["body"] is None:
+            continue
+        lines = iter(enumerate(block["body"].splitlines(), text.count("\n", 0, block.start("body")) + 1))
         for number, line in lines:
             if not line.lstrip().startswith(executable + " "):
                 continue
