@@ -363,15 +363,22 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             self.assertIn(command, install)
 
     def test_cli_docs_keep_fail_closed_task_evidence_boundary(self) -> None:
-        english = (ROOT / "docs/reference/cli.md").read_text(encoding="utf-8")
-        russian = (ROOT / "docs/ru/reference/cli.md").read_text(encoding="utf-8")
-        for text in (english, russian):
-            for marker in (
-                "actor",
-                "task-result-invalid",
-                "task-review-self-certification",
+        from validate_manuals import DOC_RULES, _missing_requirements
+
+        for path in ("docs/reference/cli.md", "docs/ru/reference/cli.md"):
+            text = (ROOT / path).read_text(encoding="utf-8")
+            required = dict(DOC_RULES)[path]
+            self.assertEqual(_missing_requirements(path, text, required), [])
+            for token in (
+                "`actor`",
+                "`task-result-invalid`",
+                "`task-review-self-certification`",
+                "`plan-lock-exists`",
+                "`agent-lifecycle conformance`",
             ):
-                self.assertIn(marker, text)
+                with self.subTest(page=path, token=token):
+                    hidden = text.replace(token, f"<!-- {token} -->")
+                    self.assertIn(token, _missing_requirements(path, hidden, required))
 
     def test_adapter_start_requires_a_visible_command(self) -> None:
         from validate_manuals import _missing_requirements
