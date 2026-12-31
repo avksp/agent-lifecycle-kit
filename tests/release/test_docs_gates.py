@@ -1041,24 +1041,24 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
     def test_examples_and_comments_do_not_declare_public_contracts(self) -> None:
         from validate_manuals import _missing_requirements
 
-        token = "`agent-risk-execution-profile.v1`"
+        contract_id = "`agent-risk-execution-profile.v1`"
         for lang in ("", "ru/"):
             path = f"docs/{lang}reference/public-contracts.md"
             for hidden in (
-                f"<!--\n{token}\n-->",
-                f"``use {token} for field``",
-                token.replace("risk", "ri<!-- comment -->sk"),
-                f"~~~\n~~~<!-- comment -->\n{token}\n~~~",
-                f"````\n```\n{token}\n````",
-                f"``sample\n{token}\n``",
-                f"```text\n{token}\n```",
-                f"~~~~\n~~~\n{token}\n~~~~",
-                f"```\n{token}",
-                f"`prefix {token[1:]}",
+                f"<!--\n{contract_id}\n-->",
+                f"``use {contract_id} for field``",
+                contract_id.replace("risk", "ri<!-- comment -->sk"),
+                f"~~~\n~~~<!-- comment -->\n{contract_id}\n~~~",
+                f"````\n```\n{contract_id}\n````",
+                f"``sample\n{contract_id}\n``",
+                f"```text\n{contract_id}\n```",
+                f"~~~~\n~~~\n{contract_id}\n~~~~",
+                f"```\n{contract_id}",
+                f"`prefix {contract_id[1:]}",
             ):
                 with self.subTest(path=path, hidden=hidden):
-                    self.assertEqual(_missing_requirements(path, hidden, (token,)), [token])
-            self.assertEqual(_missing_requirements(path, f"- {token} (API)", (token,)), [])
+                    self.assertEqual(_missing_requirements(path, hidden, (contract_id,)), [contract_id])
+            self.assertEqual(_missing_requirements(path, f"- {contract_id} (API)", (contract_id,)), [])
 
     def test_docs_compat_rejects_missing_public_contract_id(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
