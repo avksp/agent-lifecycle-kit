@@ -44,6 +44,24 @@ class ReviewPacketServiceTests(unittest.TestCase):
                     self.assertFalse(packet["modelCallsStarted"])
                     self.assertEqual(packet["mode"], "FULL_REQUIRED")
 
+    def test_full_baseline_with_invalid_closures_requires_full_review(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            case = synthetic_case(root, git_repository=True, negative=False)
+            request = ReviewPacketRequest(
+                manifest="plans/r2/plan.manifest.json",
+                baseline="plans/r1/review.json",
+                subject_out="next.review-subject.json",
+            )
+            for closures in (None, [{}]):
+                with self.subTest(closures=closures):
+                    write_json(root, "plans/r1/review.json", {**case["baseline"], "findingClosures": closures})
+                    packet = prepare_review_packet(root, request)
+                    self.assertEqual(packet["mode"], "FULL_REQUIRED")
+                    self.assertEqual(packet["reasons"], ["review-closure-invalid"])
+                    self.assertFalse(packet["modelCallsStarted"])
+                    self.assertFalse((root / "next.review-subject.json").exists())
+
     def test_candidate_refusal_distinguishes_links_from_inventory_and_schema(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

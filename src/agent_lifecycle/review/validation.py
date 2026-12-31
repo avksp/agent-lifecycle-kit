@@ -487,12 +487,15 @@ def make_review_scope(
     return body
 
 
+def _is_advisory(review: dict[str, Any]) -> bool:
+    return review.get("advisory") is True or review.get("advisoryOnly") is True
+
+
 def _require_bound_review_header(review: dict[str, Any]) -> None:
     verdict = review.get("verdict")
     if (
         review.get("schemaVersion") not in ("agent-plan-review.v1", "agent-plan-review.v2")
-        or review.get("advisory") is True
-        or review.get("advisoryOnly") is True
+        or _is_advisory(review)
         or not isinstance(verdict, str)
         or verdict not in {"READY_TO_FREEZE", "ACCEPTED", "CHANGES_REQUIRED"}
     ):
@@ -531,6 +534,8 @@ def validate_bound_plan_review(review: dict[str, Any]) -> dict[str, Any]:
     if sorted(set(nodes)) != nodes:
         raise LifecycleError("review-scope-invalid", "Noncanonical coverage")
     if scope["kind"] == "FULL":
+        if review.get("findingClosures", []) != []:
+            raise LifecycleError("review-closure-invalid", "A full baseline has no prior findings to close")
         if review.get("fullReview") is not True or nodes != expected["coveredNodes"]:
             raise LifecycleError("review-incomplete", "Complete baseline required")
     elif review.get("fullReview") is not False:
@@ -779,6 +784,7 @@ def validate_review_composition(
     """
     if (
         envelope.get("schemaVersion") != COMPOSITE_REVIEW_SCHEMA
+        or _is_advisory(envelope)
         or envelope.get("fullReview") is not False
         or envelope.get("verdict") != "READY_TO_FREEZE"
         or envelope.get("reviewedPlanHash") != canonical_digest(manifest)
