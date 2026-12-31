@@ -84,6 +84,34 @@ class TierCompatibilityTests(unittest.TestCase):
         plan["profileDigest"] = canonical_digest(plan)
         self.assertEqual(validate_plan_completeness_profile(plan)["status"], "FAIL")
 
+    def test_direct_and_nested_requests_apply_the_same_tier_map_rules(self):
+        for fields in (
+            {"tiers": {"T0": {}}},
+            {"profiles": {"S0": {"policyVersion": 3}}},
+            {"tierResolution": {"rules": {"T1": {}}}},
+        ):
+            plan = _compile(_source())
+            plan.pop("packageIntegrity")
+            plan["status"] = "FROZEN"
+            request = plan["specification"]["tierResolutionRequest"]
+            request.update(fields)
+            lock = {
+                "schemaVersion": "agent-plan-lock.v1",
+                "planRevision": plan["planRevision"],
+                "manifestHash": canonical_digest(plan),
+            }
+            with self.subTest(fields=fields, consumer="resolution"):
+                with self.assertRaises(LifecycleError) as direct:
+                    resolve_sdd_tier(request)
+                self.assertEqual(direct.exception.code, "tier-policy-unsupported")
+            with self.subTest(fields=fields, consumer="completeness"):
+                blockers = validate_plan_completeness(plan)["blockers"]
+                self.assertIn("tier-policy-unsupported", {item["code"] for item in blockers})
+            with self.subTest(fields=fields, consumer="lock"):
+                with self.assertRaises(LifecycleError) as nested:
+                    verify_plan_lock(plan, lock)
+                self.assertEqual(nested.exception.code, "tier-policy-unsupported")
+
     def test_mixed_profiles_refuse_even_with_current_digest(self):
         for marker in ({"policy_version": 3}, {"policyVersion": 3}, {"policy_version": None}, {}):
             risk = json.loads((ROOT / "profiles/risk-execution-policy.v1.json").read_bytes())

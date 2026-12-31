@@ -22,9 +22,13 @@ def incompatible_tier_policy(value: dict[str, Any]) -> bool:
     request = specification.get("tierResolutionRequest") if isinstance(specification, dict) else None
     if isinstance(request, dict) and request.get("schemaVersion", TIER_REQUEST_SCHEMA) != TIER_REQUEST_SCHEMA:
         return True
+    return _mixed(specification) or _mixed_request(value) or (isinstance(request, dict) and _mixed_request(request))
+
+
+def _mixed_request(value: dict[str, Any]) -> bool:
     resolution = value.get("tierResolution")
     rules = resolution.get("rules") if isinstance(resolution, dict) else None
-    inputs = (value, specification, request, resolution, value.get("modelRoute"), value.get("qualityFloorDecision"))
+    inputs = (value, resolution, value.get("modelRoute"), value.get("qualityFloorDecision"))
     if any(_mixed(item) for item in inputs):
         return True
     for tiers in (value.get("profiles"), value.get("tiers"), rules):
