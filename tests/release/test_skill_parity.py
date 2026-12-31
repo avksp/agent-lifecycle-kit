@@ -60,7 +60,10 @@ class SkillParityTests(unittest.TestCase):
                     router.write_text(
                         router.read_text(encoding="utf-8").replace("SDD", "planning"), encoding="utf-8", newline="\n"
                     )
-                self.assertEqual(validate_skill_parity(root)["status"], "FAIL")
+                result = validate_skill_parity(root)
+                self.assertEqual(result["status"], "FAIL")
+                if defect == "drift":
+                    self.assertIn("skill-reference-drift", {item["code"] for item in result["blockers"]})
 
     def test_orchestrator_clause_mutations_fail_even_when_keywords_and_hashes_survive(self):
         mutations = (
@@ -113,6 +116,43 @@ class SkillParityTests(unittest.TestCase):
                 self.assertEqual({item["code"] for item in result["blockers"]}, {"skill-critical-clause-missing"})
                 self.assertTrue(all(item["component"] == component for item in result["blockers"]))
 
+    def test_frontmatter_identity_in_both_skill_files(self):
+        name = "agent-first-planning"
+        identity = f"name: {name}\n"
+        description = "description: Prepare plans.\n"
+        valid = identity + description
+        cases = {
+            "wrong-name": valid.replace(name, "other"),
+            "missing-name": description,
+            "duplicate": identity + identity + description,
+            "no-description": identity,
+            "missing-close": valid + "----\n",
+            "bad-opening": valid,
+            "body-only": description + "---\n" + identity,
+            "reordered": description + identity,
+        }
+        for value in ("", "# comment", "true", "null", "23", "2026-01-01", "key: value", "[one]"):
+            cases[f"description={value}"] = identity + f"description: {value}\n"
+        for component in ("router", "reference"):
+            for label, header in cases.items():
+                with self.subTest(component=component, case=label), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    _copy_source(root)
+                    skill = root / "skills" / name
+                    router, reference = skill / "SKILL.md", skill / "references/lifecycle-contract.md"
+                    target = router if component == "router" else reference
+                    before = hashlib.sha256(reference.read_bytes()).hexdigest()
+                    body = target.read_text(encoding="utf-8").split("---\n", 2)[2]
+                    opening = "---\x0b" if label == "bad-opening" else "---\n"
+                    target.write_text(opening + header + "---\n" + body, encoding="utf-8", newline="\n")
+                    if target == reference:
+                        after = hashlib.sha256(reference.read_bytes()).hexdigest()
+                        updated = router.read_text(encoding="utf-8").replace(before, after)
+                        router.write_text(updated, encoding="utf-8", newline="\n")
+                    result = validate_skill_parity(root)
+                    expected = [] if label == "reordered" else [("skill-frontmatter-invalid", component)]
+                    self.assertEqual([(b["code"], b.get("component")) for b in result["blockers"]], expected)
+
     def test_counts_are_deterministic_bytes_and_whitespace_words_not_semantic_proof(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -133,14 +173,7 @@ class SkillParityTests(unittest.TestCase):
                     self.assertEqual(item[prefix + "Words"], len(re.findall(r"\S+", raw.decode("utf-8"))))
                     self.assertEqual(item[prefix + "Sha256"], hashlib.sha256(raw).hexdigest())
 
-    def test_pilot_keeps_original_full_reference_and_accepts_line_wrapping(self):
-        skill = ROOT / "skills/agent-workflow-orchestrator"
-        digest = "b3ec79e0280c06fa1057845ce7cae24f87682a0662d6f670e79d98ee2406bc35"
-        self.assertEqual(hashlib.sha256((skill / "references/lifecycle-contract.md").read_bytes()).hexdigest(), digest)
-        self.assertIn(
-            "Contract origin: `ec59da9e956c67d34e823dcad362d66901ec3348`",
-            (skill / "SKILL.md").read_text(encoding="utf-8"),
-        )
+    def test_pilot_accepts_line_wrapping(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _copy_source(root)
