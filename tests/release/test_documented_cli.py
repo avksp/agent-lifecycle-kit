@@ -105,6 +105,16 @@ class DocumentedCliTests(unittest.TestCase):
         literal = "Use `<!--` and ``<!--`` as text.\n```sh\necho '<!--'\n```\n"
         self.assertEqual(_missing_requirements(relative, literal + example, required), [])
 
+    def test_manual_prose_and_commands_resume_after_html_comments(self):
+        from validate_manuals import public_contract_tokens
+
+        example = "```sh\nagent-lifecycle version\n```\n"
+        for closing in ("-->", "--!>"):
+            with self.subTest(closing=closing):
+                text = f"<!-- `note`\n{closing}\n`field`\n{example}"
+                self.assertEqual(public_contract_tokens(text), {"`field`"})
+                self.assertEqual(list(documented_commands(text)), [(5, ["version"])])
+
     def test_incomplete_examples_are_rejected(self):
         sample = "   ```bash\n   agent-lifecycle adapter run \\\n     --adapter codex\n   ```\n"
         self.assertEqual(list(documented_commands(sample)), [(2, ["adapter", "run", "--adapter", "codex"])])

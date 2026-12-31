@@ -184,7 +184,7 @@ def documented_commands(text: str, executable: str = "agent-lifecycle") -> Itera
     # Consume comments and inline code in source order. Comment markers inside
     # a fenced example are literal text and must not hide later examples.
     blocks = re.finditer(
-        r"^ *```[^`\n]*\n(?P<body>.*?)^ *```[ \t]*$|<!--.*?(?:-->|\Z)|(?P<ticks>`+)[^\n]*?(?P=ticks)",
+        r"^ *```[^`\n]*\n(?P<body>.*?)^ *```[ \t]*$|<!--.*?(?:--!?>|\Z)|(?P<ticks>`+)[^\n]*?(?P=ticks)",
         text,
         re.M | re.S,
     )
@@ -243,9 +243,9 @@ def manual_lines(text: str, *, keep_inline: bool = False) -> Iterator[tuple[str,
         visible = []
         cursor = 0
         start = None
-        for marker in re.finditer(r"\\[\\`]|<!--|-->|`+", line):
+        for marker in re.finditer(r"\\[\\`]|<!--|--!?>|`+", line):
             if delimiter:
-                if marker[0] == delimiter:
+                if marker[0] == delimiter or (delimiter == "-->" and marker[0] == "--!>"):
                     if delimiter == "`" and start is not None:
                         tokens.append(line[start : marker.end()])
                         if keep_inline:
