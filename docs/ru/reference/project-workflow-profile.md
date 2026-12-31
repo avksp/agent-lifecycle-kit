@@ -120,7 +120,7 @@ agent-lifecycle start \
 `maxWallSeconds`. В профиле нет сведений о провайдере, аккаунте, учётных данных,
 секретах и системных инструкциях модели.
 
-Пример:
+Пример профиля `agent-project-workflow-profile.v1`.
 
 ```json
 {

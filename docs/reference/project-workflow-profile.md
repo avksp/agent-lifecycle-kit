@@ -120,7 +120,7 @@ mode and bounded `maxAttempts`, `maxInvocations` or `maxWallSeconds`. The
 profile stores no provider, account, credential, secret or system-prompt
 authority.
 
-Example:
+Example profile using `agent-project-workflow-profile.v1`.
 
 ```json
 {

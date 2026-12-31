@@ -12,7 +12,7 @@ Draft не даёт execution authority. Frozen plan связывает reviewed
 
 ## Чтение по этапу
 
-Полный hash-bound role contract, последнее user instruction и active packet обязательны дословно. Пути разрешаются от installed skill root; static resources поставляет package. Для recipe roles читайте начало cookbook, общий маршрут, таблицу выбора, safety rules, выбранный recipe и обязательные follow-ups. Меняйте recipe при смене этапа. Compilation и intake используют полные contracts без посторонних recipes; orchestrator выбирает фактический этап. См. [сценарии](lifecycle-cookbook.md).
+Полный контракт роли, последнее user instruction и active packet обязательны дословно. Пути разрешаются от installed skill root; static resources поставляет package. Для recipe roles читайте начало cookbook, общий маршрут, таблицу выбора, safety rules, выбранный recipe и обязательные follow-ups. Меняйте recipe при смене этапа. Compilation и intake используют полные contracts без посторонних recipes; orchestrator выбирает фактический этап. См. [сценарии](lifecycle-cookbook.md).
 
 | Задача | Role | Recipe |
 | --- | --- | --- |
@@ -31,6 +31,8 @@ Draft не даёт execution authority. Frozen plan связывает reviewed
 
 ## Измерение и review
 
+В отчёте по исходникам записывается SHA-256 каждого навыка и контракта роли. Для сравнения файлов сборки с исходниками укажите `--package` и `--archive`.
+
 Parity guards проверяют hashes, package bytes и bounded clauses, но не произвольный смысл, поведение модели или общее STE compliance. Считайте UTF-8 intervals и whitespace words (`len(text.split())`), включая Markdown/code: это не tokens, model calls или cost. Сохраняйте exact before/after bytes/hashes и тот же stage. Учитывайте полные role/shared contracts и все обязательные transitive links. Объединяйте пересечения внутри document/case; повторно учитывайте reuse в другом case. Missing sources означают `INCOMPLETE`. Сообщайте увеличения. Нельзя исключать обязанности или предполагать reuse после compact ради красивого числа. User/system/packet/host input вне этой projection. Равные S0/S2 authoring bytes не означают равную workflow cost. Независимый semantic review проверяет actor, condition, action, refusal, MUST/MAY, UNKNOWN, commands и schemas. Token savings и model behavior остаются UNAVAILABLE без сопоставимых измерений.
 
 
@@ -40,7 +42,7 @@ Parity guards проверяют hashes, package bytes и bounded clauses, но 
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src \
-python3 tools/release/validate_skill_parity.py --root . \
+python3 tools/release/validate_skills.py --root . \
   --evidence work/skill-parity.json
 ```
 

@@ -102,7 +102,7 @@ python tools/release/validate_support_matrix.py \
   --profile profiles/release/ci-matrix-profile.v2.json \
   --evidence <support-matrix-evidence.json>
 
-python tools/release/validate_docs_compat.py \
+python tools/release/validate_manuals.py \
   --evidence <docs-compat-evidence.json>
 
 python tools/release/validate_host_env_hygiene.py \

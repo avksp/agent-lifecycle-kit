@@ -121,6 +121,23 @@ task-start --risk-profile <path>` проверяет и записывает э�
 началом попытки. Затем `workflow task-result` требует подтверждённые хостом
 данные расхода, включая `usage.invocations`.
 
+```bash
+agent-lifecycle start \
+  --adapter codex \
+  --mode implement \
+  --risk auto \
+  --file tasks/my-release/plan.manifest.json \
+  --state work/my-release/run.state.json \
+  --lock tasks/my-release/plan.lock.json \
+  --task WS-01 \
+  --operation-id start-WS-01-attempt-1 \
+  --expected-revision 3 \
+  --source-revision "$(git rev-parse HEAD)" \
+  --host-model-profile profiles/hosts/codex-live-profile.v1.json \
+  --risk-profile-out work/my-release/WS-01/risk-profile.json \
+  --out work/my-release/WS-01/start.json
+```
+
 Обычный текст и Markdown остаются черновыми: для них `--risk` носит только
 рекомендательный характер и не разрешает выполнение или проверку расхода.
 Полная последовательность команд и причины блокировки описаны в разделе

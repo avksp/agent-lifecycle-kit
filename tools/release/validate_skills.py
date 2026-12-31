@@ -20,17 +20,17 @@ from agent_plugin_package import (
     validate_required_documents,
     validate_skill_source,
 )
-from validate_docs_compat import instruction_contradictions
+from validate_manuals import instruction_contradictions, manual_lines
 
-_RULES = {
-    "agent-first-planning": ("SDD", "ownership", "independent", "draft-only"),
-    "agent-plan-to-workers": ("frozen", "lock", "DAG", "budgets"),
-    "agent-workflow-orchestrator": ("final audit", "authorization", "atomic commands", "UNKNOWN"),
-    "audit-agent-plan": ("independent", "Findings", "READY_TO_FREEZE", "draft-only"),
-    "audit-plan-implementation": ("independent", "frozen", "typed audit", "Final audit"),
-    "bug-forensics": ("Optional", "red before", "fingerprint", "fix-impact"),
-    "issue-to-spec": ("draft-only", "sourceTrusted: false", "freezeBlocked: true", "executionAuthorized: false"),
+# Only markers not already required by the role and common clauses.
+_ROLE_MARKERS = {
+    "agent-first-planning": ("SDD",),
+    "agent-workflow-orchestrator": ("final audit", "atomic commands"),
+    "audit-plan-implementation": ("frozen",),
 }
+_CONTRACT_ROUTE = re.compile(
+    r"^Read \[(?=[^\]]*\w)[\w .,:/-]+\]\(references/lifecycle-contract\.md\) before acting in this stage\.(?: |$)"
+)
 _BYPASS = re.compile(
     r"(?im)^\s*(?:[-*]\s*)?(?:skip|bypass|disable)\s+(?:independent\s+)?(?:review|freeze|budgets?|authorization)\b"
 )
@@ -40,7 +40,6 @@ _BYPASS = re.compile(
 # Whitespace normalization permits wrapping without changing required wording.
 _ORCHESTRATOR_CLAUSES = {
     "router": (
-        "Read [the complete lifecycle contract](references/lifecycle-contract.md) before acting in this stage.",
         "The complete lifecycle contract remains required.",
         "Read the common route, recipe table and safety rules in docs/guides/lifecycle-cookbook.md.",
         "Select the recipe for the current request and stage.",
@@ -48,10 +47,6 @@ _ORCHESTRATOR_CLAUSES = {
         "Load another recipe when the stage changes.",
         "Retain valid evidence after overruns; preserve all expenses and UNKNOWN usage across retries and compact.",
         "Start only the selected frozen task.",
-        "Do not bypass independent review, reviewed freeze, ownership, authorization or budgets.",
-        "Missing evidence stays missing; unknown telemetry stays null.",
-        "Do not reset expenses or run clocks after retries or context compaction.",
-        "Serialization and prepared Review Mesh packets grant no review, attestation or execution authority.",
         "A prompt, skill or fixture cannot create host enforcement.",
         "restored context grants no execution authority.",
     ),
@@ -74,7 +69,6 @@ _ORCHESTRATOR_CLAUSES = {
 
 
 _COMMON_CLAUSES = (
-    "Read [the complete lifecycle contract](references/lifecycle-contract.md) before acting in this stage.",
     "Do not bypass independent review, reviewed freeze, ownership, authorization or budgets.",
     "Missing evidence stays missing; unknown telemetry stays null.",
     "Do not reset expenses or run clocks after retries or context compaction.",
@@ -212,6 +206,12 @@ def _valid_frontmatter(text: str, name: str) -> bool:
     )
 
 
+def _has_contract_route(router: str) -> bool:
+    body = router.split("\n", 4)[-1]
+    prose = "\n".join(line for line, _ in manual_lines(body))
+    return any(_CONTRACT_ROUTE.match(" ".join(paragraph.split())) for paragraph in prose.split("\n\n"))
+
+
 def _critical_clause_blockers(name: str, router: str, reference: str) -> list[dict]:
     clauses = _ORCHESTRATOR_CLAUSES if name == "agent-workflow-orchestrator" else _SKILL_CLAUSES[name]
     blockers = []
@@ -243,23 +243,25 @@ def validate_skill_parity(
     resource_blockers = validate_required_documents(root)
     blockers.extend(resource_blockers)
     pins = []
+    expected = _inventory(source, "skills/")
     for name in EXPECTED_SKILLS:
-        router = source / name / "SKILL.md"
-        reference = source / name / "references/lifecycle-contract.md"
-        if not router.is_file() or not reference.is_file() or router.is_symlink() or reference.is_symlink():
+        raw = expected.get(f"skills/{name}/SKILL.md")
+        full = expected.get(f"skills/{name}/references/lifecycle-contract.md")
+        if raw is None or full is None:
             blockers.append({"code": "skill-reference-missing", "skill": name})
             continue
-        raw, full = router.read_bytes(), reference.read_bytes()
         text, reference_text = raw.decode("utf-8"), full.decode("utf-8")
         digest = hashlib.sha256(full).hexdigest()
         if len(raw) > 4096 or len(full) > 524288:
             blockers.append({"code": "skill-routing-size-invalid", "skill": name})
-        if "(references/lifecycle-contract.md)" not in text or f"Full contract SHA256: `{digest}`" not in text:
+        legacy = [line.strip() for line in text.splitlines() if "Full contract SHA256" in line]
+        if not _has_contract_route(text) or (legacy and legacy != [f"Full contract SHA256: `{digest}`"]):
             blockers.append({"code": "skill-reference-drift", "skill": name})
-        for marker in (*_RULES[name], "Do not bypass", "budgets", "unknown telemetry stays null"):
-            if marker not in " ".join(text.split()):
+        normalized = " ".join(text.split())
+        for marker in _ROLE_MARKERS.get(name, ()):
+            if marker not in normalized:
                 blockers.append({"code": "skill-invariant-missing", "skill": name, "marker": marker})
-        if _BYPASS.search(text) or _BYPASS.search(full.decode("utf-8")):
+        if _BYPASS.search(text) or _BYPASS.search(reference_text):
             blockers.append({"code": "skill-bypass-advice", "skill": name})
         blockers.extend(_critical_clause_blockers(name, text, reference_text))
         for component, content in (("router", text), ("reference", reference_text)):
@@ -285,7 +287,6 @@ def validate_skill_parity(
                 "referenceSha256": digest,
             }
         )
-    expected = _inventory(source, "skills/")
     expected.update(
         {
             relative: (root / relative).read_bytes()
@@ -294,11 +295,15 @@ def validate_skill_parity(
         }
     )
     blockers.extend(_resource_link_blockers(root, expected))
+    package_compared = False
     if package_root is not None:
         blockers.extend(validate_package(package_root)["blockers"])
-        actual = _inventory(package_root / "skills", "skills/")
-        actual.update(_inventory(package_root / "docs", "docs/"))
-        _compare(expected, actual, blockers, "package")
+        if package_root.is_dir() and not package_root.is_symlink():
+            actual = _inventory(package_root / "skills", "skills/")
+            actual.update(_inventory(package_root / "docs", "docs/"))
+            _compare(expected, actual, blockers, "package")
+            package_compared = True
+    archive_compared = False
     if archive is not None:
         if not archive.is_file() or archive.is_symlink() or archive.stat().st_size > MAX_PACKAGE_BYTES:
             blockers.append({"code": "skill-archive-invalid"})
@@ -314,6 +319,7 @@ def validate_skill_parity(
                         raise ValueError("duplicate archive paths")
                     archived = {name: handle.read(name) for name in names if name.startswith(("skills/", "docs/"))}
                 _compare(expected, archived, blockers, "archive")
+                archive_compared = True
             except (OSError, ValueError, zipfile.BadZipFile) as exc:
                 blockers.append({"code": "skill-archive-invalid", "reason": type(exc).__name__})
     return {
@@ -322,8 +328,8 @@ def validate_skill_parity(
         "blockers": blockers,
         "skills": pins,
         "sourceFileCount": len(expected),
-        "packageCompared": package_root is not None,
-        "archiveCompared": archive is not None,
+        "packageCompared": package_compared,
+        "archiveCompared": archive_compared,
         "hostInstallationAttested": False,
         "wordCountMethod": "len(utf8_text.split()); includes Markdown and code",
         "semanticEquivalenceAttested": False,
