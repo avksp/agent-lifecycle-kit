@@ -33,6 +33,29 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
         for guide in ("lifecycle-cookbook", "review-mesh-workflow", "issue-to-spec"):
             self.assertEqual(dict(MANUAL_PAIRS)[f"docs/guides/{guide}.md"], (f"docs/ru/guides/{guide}.md",))
 
+    def test_legacy_russian_cookbook_bookmarks_keep_consolidated_targets(self) -> None:
+        scenarios = {
+            "Как выбрать сценарий": "Выбор сценария",
+            "Исследование и планирование": "Только исследование и планирование",
+            "Проверка одного Markdown-файла": "Проверка одной задачи Markdown",
+            "Проверка папки с Markdown-планом": "Проверка папки плана Markdown",  # noqa: RUF001
+            "Проверка изменений кода": "Проверка изменений кода",
+            "Запуск с учётом риска": "Задача с учётом риска",  # noqa: RUF001
+            "Аудит подтверждений реализации": "Аудит подтверждений реализации",
+            "Цель и прогресс": "Цель и прогресс",
+            "Расследование ошибок": "Исправление с Bug Forensics",  # noqa: RUF001
+            "Согласованная перепроверка": "Групповая проверка",
+            "Правила безопасности": "Правила безопасности",
+        }
+        legacy = (ROOT / "docs/ru/lifecycle-cookbook.md").read_text(encoding="utf-8")
+        guide = (ROOT / "docs/ru/guides/lifecycle-cookbook.md").read_text(encoding="utf-8")
+        for legacy_heading, guide_heading in scenarios.items():
+            with self.subTest(heading=legacy_heading):
+                section = _section(legacy, f"## {legacy_heading}")
+                fragment = guide_heading.casefold().replace(" ", "-")
+                self.assertIn(f"## {guide_heading}", guide.splitlines())
+                self.assertIn(f"](guides/lifecycle-cookbook.md#{fragment})", section)
+
     def test_usage_normalizer_manual_tables_match_descriptor_facts(self) -> None:
         facts = {}
         for path in sorted((ROOT / "adapters").glob("*/adapter.descriptor.json")):
@@ -171,6 +194,7 @@ class ReleaseDocumentationGateTests(unittest.TestCase):
             "docs/ru/code-review-workflows.md",
             "docs/ru/guides/bug-forensics-workflows.md",
             "docs/ru/guides/production-resource-security.md",
+            "docs/ru/lifecycle-cookbook.md",
             "docs/ru/quickstart.md",
             "docs/ru/reference/episode-retrieval.md",
             "docs/ru/security/release-security.md",
