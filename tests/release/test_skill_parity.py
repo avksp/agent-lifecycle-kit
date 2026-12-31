@@ -30,8 +30,8 @@ class SkillParityTests(unittest.TestCase):
     def test_procedure_commands_parse_with_current_cli(self):
         routes = {
             "alk-spec": ["plan package-profiles", "plan scaffold", "plan check", "plan freeze-prepare"],
-            "alk-run": ["workflow status", "plan check", "workflow continue"],
-            "alk-verify": ["workflow status", "plan check", "audit implementation"],
+            "alk-run": ["workflow status", "plan check", "plan verify", "workflow continue"],
+            "alk-verify": ["workflow status", "plan check", "plan verify", "audit implementation"],
         }
         for name, expected in routes.items():
             text = (ROOT / "skills" / name / "SKILL.md").read_text(encoding="utf-8")

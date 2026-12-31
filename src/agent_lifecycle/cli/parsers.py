@@ -300,7 +300,9 @@ def _add_audit_parser(audit: argparse.ArgumentParser) -> None:
     implementation.add_argument("--task", required=True)
     implementation.add_argument("--result", required=True)
     implementation.add_argument("--review", required=True)
-    implementation.add_argument("--evidence", action="append", default=[])
+    implementation.add_argument(
+        "--evidence", action="append", default=[], help="repository-relative evidence path, repeat for each file"
+    )
     implementation.add_argument("--sandbox-receipt", action="append", default=[])
     implementation.add_argument("--review-mesh-quorum", action="append", default=[])
     implementation.add_argument("--path", action="append", default=[])

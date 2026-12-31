@@ -8,6 +8,10 @@ description: Resume an authorized ALK workflow from durable state, project its n
    Keep S0 independent review. Plan-only mode grants no execution rights.
    Never push, merge or publish without separate approval.
 2. `agent-lifecycle plan check --manifest "$MANIFEST" --lock "$LOCK"`
+   This checks the lock envelope. For package integrity on disk, run
+   `agent-lifecycle plan verify --manifest "$MANIFEST" --lock "$LOCK"`
+   from the repository root. Require a passing report and
+   `checks.lock.result.filesystemVerified=true` before claiming file verification.
    Require matching frozen inputs. Set REV to the current state revision,
    SOURCE_SHA to the matching source commit and OPERATION_ID to a unique
    identifier for this action. Keep it across retries of that action.

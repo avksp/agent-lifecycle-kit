@@ -6,15 +6,21 @@ description: Independently review an ALK task attempt, validate its evidence and
    Bind STATE, MANIFEST and LOCK to its canonical files. Confirm the task ID,
    attempt, source revision and result match the TASK_AUDIT packet.
 2. `agent-lifecycle plan check --manifest "$MANIFEST" --lock "$LOCK"`
+   This checks the lock envelope. For package integrity on disk, run
+   `agent-lifecycle plan verify --manifest "$MANIFEST" --lock "$LOCK"`
+   from the repository root. Require a passing report and
+   `checks.lock.result.filesystemVerified=true` before claiming file verification.
    Check the diff, ownership, tests and evidence against every frozen criterion.
    Reuse evidence only for identical inputs and scope. Require full review for
    uncertain locality, architecture or trust changes. Record missing proof.
 3. Require independent semantic review before typed audit. Reject self-review.
    Bind TASK, RESULT and REVIEW to the task ID and original artifacts.
-   Choose a fresh AUDIT output path. Include required evidence and sandbox
-   receipts with --evidence and --sandbox-receipt. Add --review-mesh-quorum
+   Set REV to identity.stateRevision from status. Choose a fresh AUDIT path.
+   Append `--evidence "$PATH_TO_EVIDENCE"` once per required file, using its
+   repository-relative path for this attempt. Repeat --sandbox-receipt
+   for required sandbox receipts. Add --review-mesh-quorum
    when required by the frozen plan. Missing required proof blocks acceptance.
-4. `agent-lifecycle audit implementation --manifest "$MANIFEST" --state "$STATE" --task "$TASK" --result "$RESULT" --review "$REVIEW" --out "$AUDIT"`
+4. `agent-lifecycle audit implementation --manifest "$MANIFEST" --state "$STATE" --task "$TASK" --result "$RESULT" --review "$REVIEW" --expected-revision "$REV" --out "$AUDIT"`
    Inspect status, verdict and findings. Preserve failed attempts. Return
    mandatory findings for authorized remediation with their IDs and evidence.
 5. A typed PASS alone cannot accept a task. Verify native acceptance separately.
