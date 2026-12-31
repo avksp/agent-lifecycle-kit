@@ -516,14 +516,23 @@ def _require_authority_read_cap(max_bytes: int) -> None:
 
 
 def _read_authority_stream(handle: BinaryIO, max_bytes: int) -> bytes:
-    if os.fstat(handle.fileno()).st_size > max_bytes:
-        raise LifecycleError("authority-input-too-large", "authority input exceeds its byte limit")
+    observed = os.fstat(handle.fileno()).st_size
+    if observed > max_bytes:
+        raise LifecycleError(
+            "authority-input-too-large",
+            "authority input exceeds its byte limit",
+            {"observedBytes": observed, "limitBytes": max_bytes},
+        )
     return handle.read(max_bytes + 1)
 
 
 def _require_authority_read_size(data: bytes, max_bytes: int) -> bytes:
     if len(data) > max_bytes:
-        raise LifecycleError("authority-input-too-large", "authority input exceeds its byte limit")
+        raise LifecycleError(
+            "authority-input-too-large",
+            "authority input exceeds its byte limit",
+            {"observedBytes": len(data), "limitBytes": max_bytes},
+        )
     return data
 
 

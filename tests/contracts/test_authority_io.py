@@ -154,6 +154,7 @@ class AuthorityReadTests(unittest.TestCase):
             with self.assertRaises(LifecycleError) as raised:
                 authority_io.read_authority_bytes(path, root=root, max_bytes=2)
             self.assertEqual(raised.exception.code, "authority-input-too-large")
+            self.assertEqual(raised.exception.details, {"observedBytes": 12, "limitBytes": 2})
 
     def test_missing_file_is_distinct_from_unsafe_read(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -341,6 +342,7 @@ class AuthorityReadTests(unittest.TestCase):
                 with self.assertRaises(LifecycleError) as raised:
                     authority_io.read_authority_bytes(path, root=root, max_bytes=2)
             self.assertEqual(raised.exception.code, "authority-input-too-large")
+            self.assertEqual(raised.exception.details, {"observedBytes": 3, "limitBytes": 2})
             self.assertEqual(path.read_bytes(), b"four")
 
 

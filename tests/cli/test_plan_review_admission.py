@@ -186,6 +186,51 @@ class PlanReviewAdmissionTests(unittest.TestCase):
         self.assertEqual(before, f.inventory())
         return actual
 
+    def test_full_packet_size_and_exact_binding(self) -> None:
+        f = self.fixture
+        for size in (584_274, 849_910, 1_048_576):
+            with self.subTest(size=size):
+                data = b"p" * (size - 1) + b"\xff"
+                f.packet.write_bytes(data)
+                digest = sha256_hex(data)
+                f.request["packetSha256"] = f.snapshot["coldCacheBound"]["packetSha256"] = digest
+                write_json(f.root / "request.json", f.request)
+                f.write_budget(f.snapshot)
+                out = "work/preflight.json" if size == 1_048_576 else f"work/preflight-{size}.json"
+                code, receipt = f.preflight(out)
+                self.assertEqual((code, receipt.get("status")), (0, "READY"), receipt)
+                self.assertEqual(receipt["bindings"]["packet"], {"path": "packet.txt", "bytes": size, "sha256": digest})
+                self.assertFalse(receipt["modelCallsStarted"])
+        f.packet.write_bytes(data[:-1] + b"x")
+        code, refusal = f.lock(strict=True, packet_hash=digest)
+        self.assertEqual((code, refusal["code"]), (2, "review-preflight-subject-mismatch"))
+        self.assertFalse((f.root / f.manifest).with_name("plan.lock.json").exists())
+        f.packet.write_bytes(data)
+        code, lock = f.lock(strict=True, packet_hash=digest)
+        self.assertEqual(code, 0, lock)
+        self.assertTrue(lock["filesystemVerified"])
+        self.assertFalse((f.root / "unexpected-launch").exists())
+
+    def test_over_limit_packet_reports_bound_before_request_without_writes(self) -> None:
+        f = self.fixture
+        (f.root / "request.json").unlink()
+        for size in (1_048_577, 1_100_000):
+            with self.subTest(size=size):
+                f.packet.write_bytes(b"x" * size)
+                before = f.inventory()
+                code, refusal = f.preflight()
+                self.assertEqual((code, refusal["code"]), (2, "repository-input-too-large"))
+                self.assertEqual(
+                    refusal["details"],
+                    {
+                        "inputClass": "reviewPacket",
+                        "observedBytes": size,
+                        "limitBytes": 1_048_576,
+                        "boundSource": "plan.review-preflight.packet",
+                    },
+                )
+                self.assertEqual(before, f.inventory())
+
     def test_exact_fit_keeps_external_reference_and_binds_lock(self) -> None:
         f = self.fixture
         status, receipt = f.preflight()
@@ -300,7 +345,8 @@ class PlanReviewAdmissionTests(unittest.TestCase):
         f = self.fixture
         raw = (f.root / "reference.md").read_bytes()
         exact = {"path": "reference.md", "bytes": len(raw), "sha256": sha256_hex(raw)}
-        for inputs in (None, [exact, exact], [{**exact, "bytes": 262145}], [{**exact, "path": chr(0xD800)}]):
+        over = [{**exact, "bytes": 262144}, {**exact, "path": "another.md", "bytes": 1}]
+        for inputs in (None, [exact, exact], over, [{**exact, "bytes": 262145}], [{**exact, "path": chr(0xD800)}]):
             with self.subTest(inputs=inputs):
                 f.request["requiredInputs"] = inputs
                 (f.root / "request.json").write_text(json.dumps(f.request, ensure_ascii=True), encoding="utf-8")
