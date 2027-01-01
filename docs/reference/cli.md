@@ -889,8 +889,14 @@ atomic interface for scripts and advanced operators.
 - `agent-lifecycle adapter launch-profile --adapter codex|claude|opencode
   --repository-root <ALK checkout> --out .alk/host-launch/<adapter>.json`:
   create a version-bound local profile without executing the host. Follow with
-  `host-launch preflight`; see [Frozen-task launch through a verified
-  profile](qualified-host-launch.md).
+  `agent-lifecycle host-launch preflight --profile .alk/host-launch/codex.json`
+  for Codex. For other adapters, use the profile you just created.
+  Require exit code `0` and top-level JSON `status`
+  equal to `PASS`. If `probeReceipt.status` is `PASS` but `status` is `FAIL`,
+  check `blockers`. For `qualified-launch-version-mismatch`, compare
+  `expectedVersion` and `actualVersion` before choosing a qualified CLI and
+  profile pair. See the repository guide to [frozen-task launch through a
+  verified profile](qualified-host-launch.md).
   The same file contains a planning candidate section, but version preflight
   alone does not change `PLANNING_ONLY_UNSUPPORTED` to qualified.
 - `agent-lifecycle adapter event-check`: validate neutral adapter event

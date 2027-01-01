@@ -910,9 +910,15 @@ agent-lifecycle project preset render \
 - `agent-lifecycle adapter launch-profile --adapter codex|claude|opencode
   --repository-root <каталог ALK> --out .alk/host-launch/<adapter>.json`:
   создаёт локальный профиль с точной привязкой к версии, не запуская внешний
-  инструмент. Затем выполните `host-launch preflight`; см.
-  [запуск зафиксированной задачи через проверенный
-  профиль](qualified-host-launch.md).
+  инструмент. Затем для Codex выполните
+  `agent-lifecycle host-launch preflight --profile .alk/host-launch/codex.json`.
+  Для других адаптеров укажите созданный профиль. Для успеха нужны код
+  завершения `0` и значение `PASS` в поле `status` верхнего уровня JSON.
+  Если `probeReceipt.status` равен `PASS`, а итоговый `status` равен `FAIL`,
+  проверьте `blockers`. При `qualified-launch-version-mismatch` сравните
+  `expectedVersion` и `actualVersion` и подберите проверенное сочетание CLI
+  и профиля. В репозитории описан [запуск зафиксированной задачи через
+  проверенный профиль](qualified-host-launch.md).
   В том же файле есть раздел кандидата для планирования, но проверка версии
   сама по себе не подтверждает готовность маршрута планирования.
 - `agent-lifecycle adapter session start --launch`: проверяет запрошенный
