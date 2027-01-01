@@ -33,8 +33,8 @@ class AgentPluginDocumentationTests(unittest.TestCase):
             "agent-plugins.org/specification",
             "plugin.json",
             "skills/",
-            "agent-lifecycle-kit-agent-plugin-v1.70.0.zip",
-            "1.70.0",
+            "https://github.com/avksp/agent-lifecycle-kit/releases)",
+            "agent-lifecycle-kit-agent-plugin-v<version>.zip",
         )
         for relative_path in (
             "docs/reference/agent-plugins.md",
@@ -43,6 +43,18 @@ class AgentPluginDocumentationTests(unittest.TestCase):
             content = (ROOT / relative_path).read_text(encoding="utf-8")
             for marker in required:
                 self.assertIn(marker, content, f"{marker}: {relative_path}")
+
+    def test_portable_build_and_validation_share_the_checkout_version(self) -> None:
+        examples = []
+        for manual in ("docs/reference/agent-plugins.md", "docs/ru/reference/agent-plugins.md"):
+            text = (ROOT / manual).read_text(encoding="utf-8")
+            example = text.split("```bash\n", 1)[1].split("```", 1)[0]
+            self.assertIn("pyproject.toml", example)
+            self.assertIn('agent-lifecycle-kit-agent-plugin-v${VERSION}.zip', example)
+            self.assertEqual(example.count('--version "$VERSION"'), 2)
+            self.assertEqual(example.count('--archive "$ARCHIVE"'), 2)
+            examples.append(example)
+        self.assertEqual(*examples)
 
     def test_publication_pages_explain_portable_projection(self) -> None:
         for relative_path in (
