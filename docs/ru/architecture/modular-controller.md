@@ -151,7 +151,7 @@ DRY не должен объединять различные trust domains в g
 
 YAGNI обязателен для adapter/plugin scope:
 
-- поставлять только семь canonical lifecycle skills;
+- поставлять семь основных навыков и три процедуры ALK.
 - держать optional live adapter promotion вне release prerequisite;
 - не добавлять MCP servers, apps, hooks или marketplaces без требования target host;
 - не реализовывать provider-specific model routing в core;

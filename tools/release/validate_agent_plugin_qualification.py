@@ -11,11 +11,11 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - package import when used as a test module
     from tools.release.agent_plugin_package import validate_package
 from agent_lifecycle.contracts import read_json_object
+from agent_lifecycle.contracts.agent_plugin_qualification_schemas import validate_qualification_profile
 from agent_lifecycle.host_protocol.agent_plugin_qualification import (
     build_offline_qualification_receipt,
     validate_offline_receipt,
 )
-from agent_lifecycle.contracts.agent_plugin_qualification_schemas import validate_qualification_profile
 
 
 def main() -> int:
@@ -29,7 +29,13 @@ def main() -> int:
     package = Path(args.package)
     profile = read_json_object(Path(args.profile), label="Agent Plugins qualification profile")
     profile_validation = validate_qualification_profile(profile)
-    package_result = validate_package(package, expected_version=args.version)
+    package_profile = profile.get("package")
+    legacy_skill_set = (
+        profile_validation.get("status") == "PASS"
+        and isinstance(package_profile, dict)
+        and "skillSet" not in package_profile
+    )
+    package_result = validate_package(package, expected_version=args.version, legacy_skill_set=legacy_skill_set)
     receipt = build_offline_qualification_receipt(
         package_root=package,
         profile=profile,

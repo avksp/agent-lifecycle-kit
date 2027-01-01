@@ -24,6 +24,8 @@ CANONICAL_SKILLS = (
     "issue-to-spec",
 )
 
+PROCEDURE_SKILLS = tuple(sorted((*CANONICAL_SKILLS, "alk-spec", "alk-run", "alk-verify")))
+
 _DIGEST = {"type": "string", "minLength": 64, "maxLength": 64}
 _BLOCKERS = {"type": "array", "items": {"type": "object"}}
 
@@ -136,8 +138,14 @@ def _profile_package(profile: dict[str, Any], blockers: list[dict[str, Any]]) ->
         if package.get("manifestPath") != "plugin.json" or package.get("skillsPath") != "skills":
             blockers.append(_issue("profile-package-paths"))
         skills = package.get("requiredSkills")
-        if skills != list(CANONICAL_SKILLS):
-            blockers.append(_issue("profile-required-skills", expected=list(CANONICAL_SKILLS), actual=skills))
+        expected: tuple[str, ...] = CANONICAL_SKILLS
+        if "skillSet" in package:
+            if package["skillSet"] != "procedures-v1":
+                blockers.append(_issue("profile-skill-set", actual=package["skillSet"]))
+                return
+            expected = PROCEDURE_SKILLS
+        if skills != list(expected):
+            blockers.append(_issue("profile-required-skills", expected=list(expected), actual=skills))
 
 
 def _profile_discovery(profile: dict[str, Any], blockers: list[dict[str, Any]]) -> None:
@@ -288,7 +296,7 @@ def build_qualification_receipt(
         "packageVersion": package_version,
         "packageDigest": package_digest,
         "packageSkillCount": package_skill_count,
-        "requiredSkillCount": len(CANONICAL_SKILLS),
+        "requiredSkillCount": len(profile["package"]["requiredSkills"]),
         "clientVersion": client_version,
         "checks": deepcopy(checks),
         "processCalls": process_calls,

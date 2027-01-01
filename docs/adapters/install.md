@@ -211,11 +211,12 @@ Files:
 
 - `opencode.json`
 - `adapters/opencode/plugins/agent-lifecycle-kit.js`
-- `skills/`
+- `adapters/opencode/adapter.descriptor.json`
+- `skills/` and `docs/`
 
-Operator flow depends on whether the user wants project-level or user-level
-configuration. The dry-run install plan shows the exact source files to copy or
-link. OpenCode is host-specific `VERIFIED` only for the tested range in the
+The preview shows the skill copy step. Follow the [OpenCode layout](opencode.md)
+for the plugin, its descriptor and the documentation used by skills.
+OpenCode is host-specific `VERIFIED` only for the tested range in the
 support matrix.
 
 Progress bridge: OpenCode integrations should render ALK progress from

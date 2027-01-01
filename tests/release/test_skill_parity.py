@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/release"))
 
-from agent_plugin_package import REQUIRED_DOCUMENTS, build_package  # noqa: E402
+from agent_plugin_package import PROCEDURES, REQUIRED_DOCUMENTS, ROUTER_SKILLS, build_package  # noqa: E402
 from validate_skills import validate_skill_parity  # noqa: E402
 
 from agent_lifecycle.cli.parsers import build_parser  # noqa: E402
@@ -27,6 +27,63 @@ def _copy_source(root: Path) -> None:
 
 
 class SkillParityTests(unittest.TestCase):
+    def test_procedure_commands_parse_with_current_cli(self):
+        routes = {
+            "alk-spec": ["plan package-profiles", "plan scaffold", "plan check", "plan freeze-prepare"],
+            "alk-run": ["workflow status", "plan check", "plan verify", "workflow continue"],
+            "alk-verify": ["workflow status", "plan check", "plan verify", "audit implementation"],
+        }
+        for name, expected in routes.items():
+            text = (ROOT / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
+            commands = re.findall(r"`agent-lifecycle ([^`]+)`", text)
+            self.assertEqual([" ".join(command.split()[:2]) for command in commands], expected)
+            if name == "alk-run":
+                flags = re.findall(r"`(--apply [^`]+)`", text)
+                self.assertEqual(len(flags), 1)
+                commands.append(commands[-1] + " " + flags[0])
+            for command in commands:
+                argv = shlex.split(command.replace("$REV", "3").replace("$PROJECTED_REV", "3"))
+                build_parser(argv).parse_args(argv)
+
+    def test_planning_handoff_requires_post_freeze_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _copy_source(root)
+            path = root / "skills/alk-spec/SKILL.md"
+            text = path.read_text(encoding="utf-8")
+            self.assertEqual(text.count("PLANNING_HANDOFF"), 1)
+            self.assertLess(text.index("READY_TO_FREEZE"), text.index("PLANNING_HANDOFF"))
+            path.write_text(text.replace("only after freeze", "before freeze"), encoding="utf-8")
+            self.assertIn("skill-critical-clause-missing", {b["code"] for b in validate_skill_parity(root)["blockers"]})
+
+    def test_procedure_constraints_and_stale_projections(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "source"
+            _copy_source(root)
+            output, archive = Path(tmp) / "plugin", Path(tmp) / "plugin.zip"
+            build_package(root=root, version="2.55.0", output=output, archive=archive)
+            relative = "skills/alk-run/SKILL.md"
+            path = root / relative
+            text = path.read_text(encoding="utf-8")
+            for altered, code in (
+                (text.replace("1. ", "> 1. ", 1), "skill-procedure-invalid"),
+                (text.replace("3. ", "<!-- 3. --> ", 1), "skill-procedure-invalid"),
+                (text + "Read docs/example.md", "skill-procedure-invalid"),
+                (text + "\n" * 81, "skill-procedure-invalid"),
+                (text.replace("action.route task-start", "any transition"), "skill-critical-clause-missing"),
+                (text.replace("Projection is read-only.", ""), "skill-critical-clause-missing"),
+                (text.replace("Never raise limits without approval.", ""), "skill-critical-clause-missing"),
+            ):
+                path.write_text(altered, encoding="utf-8")
+                self.assertIn(code, {b["code"] for b in validate_skill_parity(root)["blockers"]})
+            path.write_text(text + "\nAdditional guidance.\n", encoding="utf-8")
+            report = validate_skill_parity(root, package_root=output, archive=archive)
+            for projection in ("package", "archive"):
+                self.assertIn(
+                    {"code": "skill-projection-mismatch", "projection": projection, "path": relative},
+                    report["blockers"],
+                )
+
     def test_actual_built_plugin_and_zip_keep_every_source_and_reference_byte(self):
         with tempfile.TemporaryDirectory() as tmp:
             output, archive = Path(tmp) / "plugin", Path(tmp) / "plugin.zip"
@@ -99,11 +156,12 @@ class SkillParityTests(unittest.TestCase):
         self.assertEqual(count, 1, router)
         return text
 
-    def test_contract_route_is_visible_for_every_skill(self):
+    def test_contract_route_is_visible_for_every_router(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _copy_source(root)
-            for router in (root / "skills").glob("*/SKILL.md"):
+            for name in ROUTER_SKILLS:
+                router = root / "skills" / name / "SKILL.md"
                 route = "Read [Договор\n2.1](references/lifecycle-contract.md) before acting in this stage."
                 router.write_text(self._with_test_route(router, route), encoding="utf-8", newline="\n")
             self.assertEqual(validate_skill_parity(root)["status"], "PASS")
@@ -253,6 +311,10 @@ class SkillParityTests(unittest.TestCase):
             self.assertIn("includes Markdown and code", result["wordCountMethod"])
             for item in result["skills"]:
                 for prefix, relative in (("router", "SKILL.md"), ("reference", "references/lifecycle-contract.md")):
+                    if prefix == "reference" and item["skill"] in PROCEDURES:
+                        self.assertIsNone(item["referenceSha256"])
+                        self.assertEqual(item["referenceBytes"], 0)
+                        continue
                     raw = (root / "skills" / item["skill"] / relative).read_bytes()
                     self.assertEqual(item[prefix + "Bytes"], len(raw))
                     self.assertEqual(item[prefix + "Words"], len(re.findall(r"\S+", raw.decode("utf-8"))))
@@ -356,7 +418,8 @@ class SkillParityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _copy_source(root)
-            for skill in (root / "skills").iterdir():
+            for name in ROUTER_SKILLS:
+                skill = root / "skills" / name
                 router, reference = skill / "SKILL.md", skill / "references/lifecycle-contract.md"
                 head, body = reference.read_text(encoding="utf-8").split("---\n", 2)[1:]
                 reference.write_text("---\n" + head + "---\n" + body.replace(" ", "  "), encoding="utf-8", newline="\n")

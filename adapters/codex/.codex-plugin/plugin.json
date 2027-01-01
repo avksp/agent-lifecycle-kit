@@ -25,9 +25,9 @@
       "Write"
     ],
     "defaultPrompt": [
-      "Use agent-workflow-orchestrator for this task.",
-      "Create and review an SDD plan before implementation.",
-      "Audit the implementation against the frozen plan."
+      "Do a read-only investigation. Report the evidence and remaining uncertainty without changing files or workflow state.",
+      "Assess scope and risk. For a small fix, use the lightest authorized route, run focused tests and check the diff.",
+      "Resume the existing ALK workflow. Check the plan, lock and state, then continue only authorized steps."
     ],
     "brandColor": "#2563EB"
   }

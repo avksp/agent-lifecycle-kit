@@ -240,7 +240,7 @@ domains need different signatures, schemas, or failure semantics.
 
 YAGNI is required for adapter and plugin scope:
 
-- ship only the seven canonical lifecycle skills;
+- ship seven lifecycle skills and three standalone ALK procedures.
 - keep optional live adapter promotion outside the release prerequisite;
 - do not add MCP servers, apps, hooks, or marketplaces unless the target host
   actually requires them;

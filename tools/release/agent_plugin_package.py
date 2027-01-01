@@ -15,7 +15,7 @@ SPEC_VERSION = "1.0.0"
 SCHEMA_ID = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
 SCHEMA_PATH = Path("schemas/agent-plugins/1.0.0/plugin.schema.json")
 PROVENANCE_PATH = Path("schemas/agent-plugins/1.0.0/provenance.json")
-EXPECTED_SKILLS = (
+ROUTER_SKILLS = (
     "agent-first-planning",
     "agent-plan-to-workers",
     "agent-workflow-orchestrator",
@@ -24,6 +24,8 @@ EXPECTED_SKILLS = (
     "bug-forensics",
     "issue-to-spec",
 )
+PROCEDURES = ("alk-run", "alk-spec", "alk-verify")
+EXPECTED_SKILLS = tuple(sorted((*ROUTER_SKILLS, *PROCEDURES)))
 REQUIRED_DOCUMENTS = (
     "docs/guides/lifecycle-cookbook.md",
     "docs/guides/controlled-technical-english.md",
@@ -181,7 +183,12 @@ def validate_skill_source(source_root: Path) -> dict[str, Any]:
     return _validation("agent-plugin-skills-validation.v1", blockers, skills=names)
 
 
-def validate_package(package_root: Path, *, expected_version: str | None = None) -> dict[str, Any]:
+def validate_package(
+    package_root: Path,
+    *,
+    expected_version: str | None = None,
+    legacy_skill_set: bool = False,
+) -> dict[str, Any]:
     """Validate a generated package using only local deterministic rules."""
     blockers: list[dict[str, Any]] = []
     if not _is_directory(package_root):
@@ -223,14 +230,15 @@ def validate_package(package_root: Path, *, expected_version: str | None = None)
 
     skills_root = package_root / "skills"
     skill_names: list[str] = []
+    expected_skills = ROUTER_SKILLS if legacy_skill_set else EXPECTED_SKILLS
     if not _is_directory(skills_root):
         blockers.append(_issue("skills-root-invalid", "skills"))
     else:
         children = sorted(skills_root.iterdir(), key=lambda item: item.name)
         skill_names = [child.name for child in children]
-        if skill_names != list(EXPECTED_SKILLS):
+        if skill_names != list(expected_skills):
             blockers.append(
-                _issue("portable-skill-set-mismatch", "skills", expected=list(EXPECTED_SKILLS), actual=skill_names)
+                _issue("portable-skill-set-mismatch", "skills", expected=list(expected_skills), actual=skill_names)
             )
         if len(children) > MAX_SKILL_COUNT:
             blockers.append(_issue("skill-count-limit", "skills", limit=MAX_SKILL_COUNT))

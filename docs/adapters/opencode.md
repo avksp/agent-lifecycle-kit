@@ -7,10 +7,14 @@ manifest at `adapters/opencode/capabilities.manifest.json`.
 OpenCode-specific code projects lifecycle planning, freeze, workflow, review and
 final-audit commands while ALK core remains the source of their semantics.
 
-OpenCode loads plugins and skills separately. Copy `skills/*` into
-`.opencode/skills/` or `~/.config/opencode/skills/`, and copy
-`adapters/opencode/plugins/agent-lifecycle-kit.js` into the matching
-`.opencode/plugins/` location.
+OpenCode loads plugins and skills separately. For a new project installation,
+follow `INSTALL_FOR_AGENTS.md` at the root of the ALK checkout. The
+`adapter install-plan` copy preview covers only the skills. Put `skills/`
+and `docs/` side by side under `.opencode/` so relative skill links resolve.
+Place `adapters/opencode/plugins/agent-lifecycle-kit.js` in `.opencode/plugins/`
+and its descriptor in `.opencode/adapter.descriptor.json`. For user-level
+installation, preserve the same layout under `~/.config/opencode/`. Review
+existing files before merging an update.
 
 Validate the source projection before any live run:
 

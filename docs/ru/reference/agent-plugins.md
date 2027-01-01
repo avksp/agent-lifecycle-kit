@@ -10,7 +10,7 @@ ALK публикует поддерживаемые навыки в перено
 Архив релиза содержит один корневой манифест и канонический набор навыков ALK:
 
 ```text
-agent-lifecycle-kit-agent-plugin-v2.29.0.zip
+agent-lifecycle-kit-agent-plugin-v<version>.zip
 ├── plugin.json
 ├── docs/
 │   ├── guides/
@@ -20,11 +20,17 @@ agent-lifecycle-kit-agent-plugin-v2.29.0.zip
     ├── agent-first-planning/SKILL.md
     ├── agent-plan-to-workers/SKILL.md
     ├── agent-workflow-orchestrator/SKILL.md
+    ├── alk-run/SKILL.md
+    ├── alk-spec/SKILL.md
+    ├── alk-verify/SKILL.md
     ├── audit-agent-plan/SKILL.md
     ├── audit-plan-implementation/SKILL.md
     ├── bug-forensics/SKILL.md
     └── issue-to-spec/SKILL.md
 ```
+
+В исходниках 2.55 к семи навыкам с полными договорами добавлены три самостоятельные процедуры.
+План готовит `alk-spec`, продолжение ведёт `alk-run`, проверку результата описывает `alk-verify`.
 
 Корневой манифест соответствует договору Agent Plugins 1.0.0 и содержит версию
 релиза. Каталог `skills/` создаётся из единственного источника — каталога

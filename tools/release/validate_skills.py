@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlsplit
 from agent_plugin_package import (
     EXPECTED_SKILLS,
     MAX_PACKAGE_BYTES,
+    PROCEDURES,
     REQUIRED_DOCUMENTS,
     validate_archive,
     validate_package,
@@ -231,6 +232,51 @@ def _critical_clause_blockers(name: str, router: str, reference: str) -> list[di
     return blockers
 
 
+_PROCEDURE_RULES = {
+    "alk-spec": (
+        "Keep S0 review mandatory.",
+        "independently approved inputs under separate authority.",
+        "Require READY_TO_FREEZE before creating a reviewed lock.",
+        "Use PLANNING_HANDOFF only after freeze with a verified lock and snapshot.",
+    ),
+    "alk-run": (
+        "Projection is read-only.",
+        "Dispatch only after APPLIED for action.route task-start and its action.taskId.",
+        "Start only the selected frozen task.",
+        "independent reviewer.",
+    ),
+    "alk-verify": ("Require independent semantic review before typed audit.", "Verify native acceptance separately."),
+}
+
+
+def _procedure_blockers(name: str, text: str) -> list[dict]:
+    body = text.split("\n", 4)[-1]
+    visible = "\n".join(line for line, _ in manual_lines(body, keep_inline=True))
+    blockers = []
+    steps = re.findall(r"(?m)^([0-9]+)\. ", visible)
+    if (
+        len(text.splitlines()) > 80
+        or not visible.startswith("1. `agent-lifecycle ")
+        or steps != [str(i) for i in range(1, len(steps) + 1)]
+        or re.search(r"docs/|\]\(|https?://", unquote(text), re.I)
+    ):
+        blockers.append({"code": "skill-procedure-invalid", "skill": name})
+    normalized = " ".join(visible.split())
+    for clause in (
+        *_PROCEDURE_RULES[name],
+        "Continue authorized steps without routine confirmation.",
+        "Stop for a decision when authority or budget runs out, two review rounds leave mandatory findings open, "
+        "criteria or contract must change, or the same command fails twice for the same reason.",
+        "Warn on estimate overruns and retain valid results.",
+        "Never raise limits without approval.",
+    ):
+        if clause not in normalized:
+            blockers.append(
+                {"code": "skill-critical-clause-missing", "skill": name, "component": "router", "clause": clause}
+            )
+    return blockers
+
+
 def validate_skill_parity(
     root: Path,
     *,
@@ -247,15 +293,19 @@ def validate_skill_parity(
     for name in EXPECTED_SKILLS:
         raw = expected.get(f"skills/{name}/SKILL.md")
         full = expected.get(f"skills/{name}/references/lifecycle-contract.md")
-        if raw is None or full is None:
+        procedure = name in PROCEDURES
+        if raw is None or (full is None) != procedure:
             blockers.append({"code": "skill-reference-missing", "skill": name})
             continue
+        full = full or b""
         text, reference_text = raw.decode("utf-8"), full.decode("utf-8")
-        digest = hashlib.sha256(full).hexdigest()
+        digest = None if procedure else hashlib.sha256(full).hexdigest()
         if len(raw) > 4096 or len(full) > 524288:
             blockers.append({"code": "skill-routing-size-invalid", "skill": name})
         legacy = [line.strip() for line in text.splitlines() if "Full contract SHA256" in line]
-        if not _has_contract_route(text) or (legacy and legacy != [f"Full contract SHA256: `{digest}`"]):
+        if procedure:
+            blockers.extend(_procedure_blockers(name, text))
+        elif not _has_contract_route(text) or (legacy and legacy != [f"Full contract SHA256: `{digest}`"]):
             blockers.append({"code": "skill-reference-drift", "skill": name})
         normalized = " ".join(text.split())
         for marker in _ROLE_MARKERS.get(name, ()):
@@ -263,8 +313,11 @@ def validate_skill_parity(
                 blockers.append({"code": "skill-invariant-missing", "skill": name, "marker": marker})
         if _BYPASS.search(text) or _BYPASS.search(reference_text):
             blockers.append({"code": "skill-bypass-advice", "skill": name})
-        blockers.extend(_critical_clause_blockers(name, text, reference_text))
+        if not procedure:
+            blockers.extend(_critical_clause_blockers(name, text, reference_text))
         for component, content in (("router", text), ("reference", reference_text)):
+            if procedure and component == "reference":
+                continue
             if not _valid_frontmatter(content, name):
                 blockers.append({"code": "skill-frontmatter-invalid", "skill": name, "component": component})
             for clause in instruction_contradictions(content):
