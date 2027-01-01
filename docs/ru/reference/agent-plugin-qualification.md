@@ -22,21 +22,29 @@
 
 ## Офлайн-проверка
 
-Соберите и проверьте пакет без запуска клиента:
+Из корня чистой рабочей копии нужного тега выполните команды в Bash с Python 3.11 или новее. Для следующих проверок сохраните эту сессию и значение `ALK_QUALIFICATION_DIR`. Повторная сборка создаст новый каталог.
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 tools/release/build_agent_plugin.py \
-  --root . \
-  --version 1.70.0 \
-  --out work/release-1-70/agent-plugin \
-  --archive work/release-1-70/agent-lifecycle-kit-agent-plugin-v1.70.0.zip
+qualify_alk_package() {
+  local VERSION
+  unset ALK_QUALIFICATION_DIR
+  VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])') || return 1
+  mkdir -p work && ALK_QUALIFICATION_DIR=$(mktemp -d work/qualification.XXXXXXXX) || return 1
+  mkdir "$ALK_QUALIFICATION_DIR/evidence" || return 1
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 tools/release/build_agent_plugin.py \
+    --root . \
+    --version "$VERSION" \
+    --out "$ALK_QUALIFICATION_DIR/agent-plugin" \
+    --archive "$ALK_QUALIFICATION_DIR/agent-lifecycle-kit-agent-plugin-v${VERSION}.zip" || return 1
 
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 \
-  tools/release/validate_agent_plugin_qualification.py \
-  --package work/release-1-70/agent-plugin \
-  --profile adapters/codex/agent_plugin_profile.json \
-  --version 1.70.0 \
-  --evidence work/release-1-70/evidence/offline.json
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 \
+    tools/release/validate_agent_plugin_qualification.py \
+    --package "$ALK_QUALIFICATION_DIR/agent-plugin" \
+    --profile adapters/codex/agent_plugin_profile.json \
+    --version "$VERSION" \
+    --evidence "${ALK_QUALIFICATION_DIR:?}/evidence/offline.json"
+}
+qualify_alk_package
 ```
 
 В этом режиме не запускаются процессы клиента и не выполняются вызовы модели
@@ -52,9 +60,9 @@ ALK с профилем этого клиента:
 agent-lifecycle adapter plugin-qualify \
   --adapter codex \
   --profile adapters/codex/agent_plugin_profile.json \
-  --package work/release-1-70/agent-plugin \
+  --package "$ALK_QUALIFICATION_DIR/agent-plugin" \
   --project-root . \
-  --out work/release-1-70/evidence/codex-qualification.json
+  --out "${ALK_QUALIFICATION_DIR:?}/evidence/codex-qualification.json"
 ```
 
 Проверка выполняет только команды версии и справки, указанные в профиле. Для
@@ -88,7 +96,7 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 \
   --profiles adapters/codex/agent_plugin_profile.json \
              adapters/claude/agent_plugin_profile.json \
              adapters/cursor/agent_plugin_profile.json \
-  --evidence work/release-1-70/evidence/profiles.json
+  --evidence "${ALK_QUALIFICATION_DIR:?}/evidence/profiles.json"
 ```
 
 Профили не могут изменять уровень зрелости адаптера или значение

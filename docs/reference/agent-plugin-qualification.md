@@ -21,21 +21,29 @@ caches. ALK does not install a plugin or change client configuration.
 
 ## Offline verification
 
-Build and inspect the package without starting a client:
+Run these commands in Bash from a clean checkout of the selected tag with Python 3.11 or later. Keep the same shell and `ALK_QUALIFICATION_DIR` for the following checks. Each build creates a fresh directory.
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 tools/release/build_agent_plugin.py \
-  --root . \
-  --version 1.70.0 \
-  --out work/release-1-70/agent-plugin \
-  --archive work/release-1-70/agent-lifecycle-kit-agent-plugin-v1.70.0.zip
+qualify_alk_package() {
+  local VERSION
+  unset ALK_QUALIFICATION_DIR
+  VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])') || return 1
+  mkdir -p work && ALK_QUALIFICATION_DIR=$(mktemp -d work/qualification.XXXXXXXX) || return 1
+  mkdir "$ALK_QUALIFICATION_DIR/evidence" || return 1
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 tools/release/build_agent_plugin.py \
+    --root . \
+    --version "$VERSION" \
+    --out "$ALK_QUALIFICATION_DIR/agent-plugin" \
+    --archive "$ALK_QUALIFICATION_DIR/agent-lifecycle-kit-agent-plugin-v${VERSION}.zip" || return 1
 
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 \
-  tools/release/validate_agent_plugin_qualification.py \
-  --package work/release-1-70/agent-plugin \
-  --profile adapters/codex/agent_plugin_profile.json \
-  --version 1.70.0 \
-  --evidence work/release-1-70/evidence/offline.json
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 \
+    tools/release/validate_agent_plugin_qualification.py \
+    --package "$ALK_QUALIFICATION_DIR/agent-plugin" \
+    --profile adapters/codex/agent_plugin_profile.json \
+    --version "$VERSION" \
+    --evidence "${ALK_QUALIFICATION_DIR:?}/evidence/offline.json"
+}
+qualify_alk_package
 ```
 
 This mode starts zero host processes and makes zero model or network calls.
@@ -50,9 +58,9 @@ ALK probe with the profile for that client:
 agent-lifecycle adapter plugin-qualify \
   --adapter codex \
   --profile adapters/codex/agent_plugin_profile.json \
-  --package work/release-1-70/agent-plugin \
+  --package "$ALK_QUALIFICATION_DIR/agent-plugin" \
   --project-root . \
-  --out work/release-1-70/evidence/codex-qualification.json
+  --out "${ALK_QUALIFICATION_DIR:?}/evidence/codex-qualification.json"
 ```
 
 The probe executes only the profile's version and help commands, with
@@ -90,7 +98,7 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 \
   --profiles adapters/codex/agent_plugin_profile.json \
              adapters/claude/agent_plugin_profile.json \
              adapters/cursor/agent_plugin_profile.json \
-  --evidence work/release-1-70/evidence/profiles.json
+  --evidence "${ALK_QUALIFICATION_DIR:?}/evidence/profiles.json"
 ```
 
 The profiles cannot change adapter maturity or `managedLaunch.status`.
