@@ -108,6 +108,9 @@ from agent_lifecycle.review_mesh.validation_helpers import (
 from agent_lifecycle.review_mesh.validation_helpers import (
     _validate_resource_cap as _validate_resource_cap,
 )
+from agent_lifecycle.review_mesh.validation_helpers import (
+    field_reference_blockers,
+)
 
 REVIEW_MESH_PROFILE_SCHEMA = "agent-review-mesh-profile.v1"
 REVIEW_MESH_ASSIGNMENT_SCHEMA = "agent-review-mesh-assignment.v1"
@@ -360,6 +363,8 @@ def build_review_mesh_result(
     )
     usage_blockers: list[dict[str, Any]] = []
     _validate_budget_usage(budget_usage, usage_blockers, prefix="review-mesh-result", allow_unknown=True)
+    if errors := field_reference_blockers(findings):
+        raise LifecycleError(errors[0]["code"], "Invalid Review Mesh field reference", {"path": errors[0]["path"]})
     if usage_blockers or set(budget_usage) != USAGE_KEYS:
         raise LifecycleError("invalid-review-mesh-result", "budget usage must contain every supported resource")
     unavailable = any(value is None for value in budget_usage.values())
@@ -499,6 +504,7 @@ def validate_review_mesh_result(
     if result.get("mode") not in REVIEW_MESH_MODE_IDS:
         blockers.append({"code": "review-mesh-result-mode-invalid"})
     _check_object_list(result.get("findings"), "review-mesh-result-findings-invalid", blockers)
+    blockers.extend(field_reference_blockers(result.get("findings")))
     blockers.extend(_result_cross_validation(result, profile))
     if "commandOutcomes" in result:
         commands = result["commandOutcomes"]

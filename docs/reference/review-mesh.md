@@ -125,6 +125,25 @@ agent-lifecycle review-mesh quorum --profile rm-profile.json \
   --synthesis rm-synthesis.json --min-reviewers 2 --out rm-quorum.json
 ```
 
+Use `review-mesh import-result --check-only` with the same inputs and omit
+`--out` to validate offline. Success returns only `{"projectionValid":true}`.
+This checks importability and grants no vote or approval. Free text still
+screens absolute paths. In a finding, express JSON Pointer references as
+segments of a declared result schema (v1 or v2). The supported leaves are
+`budgetUsage` with `invocations`, `inputTokens`, `outputTokens` or `wallSeconds`,
+and `roundParticipation` with `eligible`. Supply each once in a nonempty list.
+References name schema fields and do not attest to observed values.
+
+```json
+{
+  "verification": "Compare usage and eligibility",
+  "verificationFieldRefs": {
+    "schemaVersion": "agent-review-mesh-result.v1",
+    "fields": [["budgetUsage", "invocations"], ["roundParticipation", "eligible"]]
+  }
+}
+```
+
 Assignments are compact packets for host-owned reviewer execution. Imported
 results redact secret-like markers and reject local absolute paths unless the
 plan explicitly allows local evidence references. Synthesis records agreement,

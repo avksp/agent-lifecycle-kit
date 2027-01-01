@@ -233,3 +233,35 @@ def _check_string_list(value: Any, code: str, blockers: list[dict[str, Any]], *,
 def _check_object_list(value: Any, code: str, blockers: list[dict[str, Any]]) -> None:
     if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
         blockers.append({"code": code})
+
+
+# Common scalar leaves of the v1 and v2 result contracts. No arbitrary
+# property traversal or path parsing in reviewer-controlled text.
+_RESULT_FIELDS = [["budgetUsage", key] for key in sorted(USAGE_KEYS)] + [["roundParticipation", "eligible"]]
+
+
+def field_reference_blockers(findings: Any) -> list[dict[str, Any]]:
+    if not isinstance(findings, list):
+        return []
+    for index, finding in enumerate(findings):
+        if not isinstance(finding, dict) or "verificationFieldRefs" not in finding:
+            continue
+        refs = finding["verificationFieldRefs"]
+        if not _valid_field_refs(refs):
+            return [
+                {"code": "review-mesh-field-reference-invalid", "path": f"$.findings[{index}].verificationFieldRefs"}
+            ]
+    return []
+
+
+def _valid_field_refs(refs: Any) -> bool:
+    if not isinstance(refs, dict) or set(refs) != {"schemaVersion", "fields"}:
+        return False
+    if refs["schemaVersion"] not in ("agent-review-mesh-result.v1", "agent-review-mesh-result.v2"):
+        return False
+    fields = refs["fields"]
+    return (
+        isinstance(fields, list)
+        and 0 < len(fields) <= len(_RESULT_FIELDS)
+        and all(field in _RESULT_FIELDS and fields.count(field) == 1 for field in fields)
+    )

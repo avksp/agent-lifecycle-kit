@@ -129,6 +129,25 @@ agent-lifecycle review-mesh quorum --profile rm-profile.json \
   --synthesis rm-synthesis.json --min-reviewers 2 --out rm-quorum.json
 ```
 
+Для локальной проверки укажите `review-mesh import-result --check-only`
+с теми же входными файлами, опустив `--out`. Ответ `{"projectionValid":true}`
+подтверждает возможность импорта. Проверка не даёт голоса или допуска.
+В свободном тексте сохраняется проверка абсолютных путей. В замечании
+передавайте JSON Pointer по сегментам с указанием схемы результата v1 или v2.
+Поддерживаются поля `invocations`, `inputTokens`, `outputTokens`, `wallSeconds`
+в `budgetUsage` и поле `eligible` в `roundParticipation`. Список должен быть
+непустым и без повторов. Ссылка на поле схемы не подтверждает его значение.
+
+```json
+{
+  "verification": "Compare usage and eligibility",
+  "verificationFieldRefs": {
+    "schemaVersion": "agent-review-mesh-result.v1",
+    "fields": [["budgetUsage", "invocations"], ["roundParticipation", "eligible"]]
+  }
+}
+```
+
 Назначения являются компактными пакетами для выполнения на стороне хоста.
 Импорт результатов маскирует признаки секретов и отклоняет локальные абсолютные
 пути, если план явно не разрешил ссылки на локальные подтверждения. Объединение
