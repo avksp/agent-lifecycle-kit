@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 import tempfile
 import unittest
 from copy import deepcopy
@@ -151,8 +153,29 @@ def negative_case(container, kind, case, *, operation_id=None, subject=None):
     return selected, signed
 
 
+def _raise_walk_error(error):
+    raise error
+
+
 def inventory(root):
-    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    """Read regular files without losing deep entries to path-based traversal limits."""
+    found = {}
+    if not hasattr(os, "fwalk") or not {os.open, os.stat}.issubset(os.supports_dir_fd):
+        for directory, _, files in os.walk(root, onerror=_raise_walk_error):
+            for name in files:
+                path = Path(directory) / name
+                if stat.S_ISREG(path.lstat().st_mode):
+                    found[path.relative_to(root).as_posix()] = path.read_bytes()
+        return found
+
+    for directory, _, files, fd in os.fwalk(root, onerror=_raise_walk_error):
+        for name in files:
+            if not stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                continue
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
+                found[(Path(directory) / name).relative_to(root).as_posix()] = stream.read()
+    return found
 
 
 class OperatorSignatureContractsTests(unittest.TestCase):
@@ -195,6 +218,20 @@ class OperatorSignatureContractsTests(unittest.TestCase):
             for path in ("directory", "../signature.json", str(target.absolute())):
                 with self.subTest(path=path), self.assertRaises(LifecycleError):
                     verify_operator_subject(m, "freeze", root=root, signature_path=path, observed_at=NOW)
+
+    def test_inventory_observes_deep_result_creation_and_changes(self):
+        from agent_lifecycle.contracts.authority_io import create_authority_bytes, replace_authority_bytes
+
+        if not hasattr(os, "fwalk") or not {os.open, os.stat}.issubset(os.supports_dir_fd):
+            self.skipTest("descriptor-relative traversal is unsupported")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            relative = ("d" * 100 + "/") * 11 + "result.bin"
+            self.assertNotIn(relative, inventory(root))
+            create_authority_bytes(root / relative, b"first", root=root)
+            self.assertEqual(inventory(root)[relative], b"first")
+            replace_authority_bytes(root / relative, b"changed", root=root)
+            self.assertEqual(inventory(root)[relative], b"changed")
 
     def test_three_decisions_bind_exact_public_subject_and_no_native_permission(self):
         for kind in ("freeze", "authorize", "accept"):
