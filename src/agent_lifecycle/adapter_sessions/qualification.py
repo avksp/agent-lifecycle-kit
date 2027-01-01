@@ -37,6 +37,7 @@ def provider_preflight(
     configuration or model qualification remains explicitly unavailable.
     """
     from .local_launch_profile import (
+        MAX_EXECUTABLE_IDENTITY_BYTES,
         build_executable_identity,
         load_local_launch_profile,
     )
@@ -53,7 +54,7 @@ def provider_preflight(
             profile,
             profile_digest=profile_digest,
             strict=False,
-            max_executable_bytes=64 * 1024 * 1024,
+            max_executable_bytes=MAX_EXECUTABLE_IDENTITY_BYTES,
         )
         checks["executable"] = identity["status"]
         executable_digest = identity["executableContentSha256"]
