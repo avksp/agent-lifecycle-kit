@@ -77,19 +77,27 @@ def evaluate_preparation_budget(
 
     if lower > ceiling:
         return _decision("INSUFFICIENT", "BUDGET_LOWER_BOUND_EXCEEDS_CEILING", lower=lower)
-    bound = snapshot.get("coldCacheBound")
-    if not _bound_matches(bound, packet_sha256, command_digest):
+    cold_tokens = qualified_cold_cache_tokens(snapshot, packet_sha256, command_digest)
+    if cold_tokens is None:
         return _decision("DEFERRED", "BUDGET_UPPER_BOUND_UNQUALIFIED", lower=lower)
-    try:
-        projected = lower + _tokens(bound["tokens"])
-    except (KeyError, TypeError, ValueError):
-        return _decision("DEFERRED", "BUDGET_UPPER_BOUND_UNQUALIFIED", lower=lower)
+    projected = lower + cold_tokens
     upper = None if missing_gross or unknown else projected
     if projected > ceiling:
         return _decision("DEFERRED", "BUDGET_UPPER_BOUND_EXCEEDS_CEILING", lower=lower, upper=upper)
     if upper is None:
         return _decision("READY", "BUDGET_USAGE_UNAVAILABLE", lower=lower)
     return _decision("READY", "BUDGET_FITS_WITH_COLD_CACHE", lower=lower, upper=upper)
+
+
+def qualified_cold_cache_tokens(snapshot: dict[str, Any], packet_sha256: str, command_digest: str) -> int | None:
+    """Check the estimate independently of any decision about the current ceiling."""
+    bound = snapshot.get("coldCacheBound")
+    if not _bound_matches(bound, packet_sha256, command_digest):
+        return None
+    try:
+        return _tokens(bound["tokens"])
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def _bound_matches(bound: object, packet_sha256: str, command_digest: str) -> TypeGuard[dict[str, Any]]:

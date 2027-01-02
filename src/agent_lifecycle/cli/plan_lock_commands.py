@@ -32,7 +32,7 @@ from agent_lifecycle.freeze.package_integrity import (
     verify_plan_package_integrity,
 )
 from agent_lifecycle.planning.manifest_contract import plan_artifact_root_diagnostics, require_plan_manifest_path_lists
-from agent_lifecycle.planning.preparation_budget import evaluate_preparation_budget
+from agent_lifecycle.planning.preparation_budget import evaluate_preparation_budget, qualified_cold_cache_tokens
 from agent_lifecycle.planning.verification import build_plan_verification, require_manifest_package_location
 
 PLAN_LOCK_CREATION_RECEIPT = "agent-plan-lock-creation-receipt.v1"
@@ -490,9 +490,12 @@ def _check_review_required_inputs(root: Path, request: dict[str, Any]) -> None:
             )
 
 
+_BudgetObservation = tuple[dict[str, Any], datetime]
+
+
 def _budget_input(
     root: Path, path: object, *, packet_sha256: str, command_digest: str
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, Any], dict[str, Any], _BudgetObservation | None]:
     binding: dict[str, Any] = {"path": path if isinstance(path, str) else None, "sha256": None, "bytes": None}
     try:
         if not isinstance(path, str):
@@ -500,21 +503,27 @@ def _budget_input(
         binding, raw = _review_input(root, path, _BUDGET_LIMIT)
         snapshot = load_json_object(raw, label="review budget snapshot")
     except LifecycleError as error:
-        return binding, {
-            "status": "DEFERRED",
-            "reasonCode": "BUDGET_SNAPSHOT_UNAVAILABLE",
-            "inputError": error.code,
-            "lowerBoundTokens": None,
-            "upperBoundTokens": None,
-        }
-    return binding, evaluate_preparation_budget(
-        snapshot, now=datetime.now(UTC), packet_sha256=packet_sha256, command_digest=command_digest
+        return (
+            binding,
+            {
+                "status": "DEFERRED",
+                "reasonCode": "BUDGET_SNAPSHOT_UNAVAILABLE",
+                "inputError": error.code,
+                "lowerBoundTokens": None,
+                "upperBoundTokens": None,
+            },
+            None,
+        )
+    now = datetime.now(UTC)
+    decision = evaluate_preparation_budget(
+        snapshot, now=now, packet_sha256=packet_sha256, command_digest=command_digest
     )
+    return binding, decision, (snapshot, now)
 
 
 def _build_review_preflight(
     root: Path, manifest_path: str, preparation_path: str, packet_path: str, request_path: str
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, Any], dict[str, Any], _BudgetObservation | None]:
     manifest_binding, raw = _review_input(root, manifest_path, MAX_JSON_INPUT_BYTES)
     manifest = load_json_object(raw, label="prepared manifest")
     require_plan_manifest_path_lists(manifest)
@@ -544,7 +553,7 @@ def _build_review_preflight(
             ) != canonical_bytes([ref]):
                 raise LifecycleError("review-preflight-script-drift", "Expected a matching script input")
     _check_review_required_inputs(root, request)
-    bound, decision = _budget_input(
+    bound, decision, observation = _budget_input(
         root, request.get("budgetSnapshot"), packet_sha256=packet["sha256"], command_digest=canonical_digest(command)
     )
     body = {
@@ -565,7 +574,7 @@ def _build_review_preflight(
         "modelCallsStarted": False,
         "authorityClaimed": False,
     }
-    return manifest, {**body, "receiptDigest": canonical_digest(body)}
+    return manifest, {**body, "receiptDigest": canonical_digest(body)}, observation
 
 
 def prepare_review_preflight(
@@ -579,7 +588,7 @@ def prepare_review_preflight(
 ) -> dict[str, Any]:
     """Inspect and bind the prepared candidate, packet, request, and local budget."""
     root = repository_root.resolve(strict=True)
-    manifest, receipt = _build_review_preflight(root, manifest_path, preparation_path, packet_path, request_path)
+    manifest, receipt, _ = _build_review_preflight(root, manifest_path, preparation_path, packet_path, request_path)
     if receipt["status"] == "READY":
         output = normalize_repo_path(output_path, label="review preflight output")
         restricted = [".git", *manifest.get("forbiddenWrites", []), *manifest.get("readOnly", [])]
@@ -609,7 +618,7 @@ def _require_review_preflight(root: Path, manifest_path: str, review: dict[str, 
         raise LifecycleError("review-preflight-receipt-invalid", "Expected a canonical READY local preflight")
     try:
         bindings = receipt["bindings"]
-        _, current = _build_review_preflight(
+        _, current, _ = _build_review_preflight(
             root,
             manifest_path,
             bindings["preparation"]["path"],
@@ -621,3 +630,62 @@ def _require_review_preflight(root: Path, manifest_path: str, review: dict[str, 
         raise LifecycleError("review-preflight-receipt-invalid", "Preflight bindings are malformed") from error
     if current != receipt or review.get("reviewedPacketSha256") != packet_digest:
         raise LifecycleError("review-preflight-report-mismatch", "Current preflight and independent report must match")
+
+
+def inspect_review_budget_amendment(
+    *,
+    repository_root: Path,
+    manifest_path: str,
+    preparation_path: str,
+    packet_path: str,
+    request_path: str,
+    expected_preflight_digest: str,
+    proposed_ceiling: int,
+) -> dict[str, Any]:
+    """Compare a proposed ceiling against one pinned observation, without issuing a preflight receipt."""
+    root = repository_root.resolve(strict=True)
+    manifest, current, observation = _build_review_preflight(
+        root, manifest_path, preparation_path, packet_path, request_path
+    )
+    if observation is None or current["receiptDigest"] != expected_preflight_digest:
+        raise LifecycleError("review-budget-basis-invalid", "Expected the current preflight with a readable snapshot")
+    _require_pending_review(root, manifest)
+    lock = (root / current["bindings"]["manifest"]["path"]).with_name("plan.lock.json")
+    try:
+        lock.lstat()
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        raise LifecycleError("review-budget-lock-unavailable", "Cannot check plan lock") from error
+    else:
+        raise LifecycleError("review-budget-lock-exists", "Expected a candidate without a plan lock")
+
+    snapshot, now = observation
+    previous = current["budgetDecision"]
+    if previous["lowerBoundTokens"] is None or proposed_ceiling == snapshot["ceilingTokens"]:
+        raise LifecycleError("review-budget-comparison-invalid", "Expected valid observations and a changed ceiling")
+    packet_sha256 = current["bindings"]["packet"]["sha256"]
+    if qualified_cold_cache_tokens(snapshot, packet_sha256, current["commandDigest"]) is None:
+        raise LifecycleError("review-budget-comparison-invalid", "Expected a bound estimate")
+    proposed = evaluate_preparation_budget(
+        {**snapshot, "ceilingTokens": proposed_ceiling},
+        now=now,
+        packet_sha256=packet_sha256,
+        command_digest=current["commandDigest"],
+    )
+    if proposed["lowerBoundTokens"] is None:
+        raise LifecycleError("review-budget-comparison-invalid", "Expected a valid ceiling")
+    return {
+        "status": "DATA_CANDIDATE",
+        "stage": "PLAN_REVIEW",
+        "planDigest": current["planDigest"],
+        "preflightDigest": current["receiptDigest"],
+        "previousCeilingTokens": snapshot["ceilingTokens"],
+        "proposedCeilingTokens": proposed_ceiling,
+        "previousDecision": previous,
+        "proposedDecision": proposed,
+        "modelCallsStarted": False,
+        "authorityClaimed": False,
+        "nativePermissionGranted": False,
+        "financialAdmission": False,
+    }

@@ -42,7 +42,13 @@ def _pairs(
         else:
             raise LifecycleError(_INVALID, "Incomplete attempt budget history")
     if running:
-        if pending is not None or not pairs:
+        # The caller verified the ledger and acknowledged event bundle. A first
+        # observation still needs the exact start and no trace of a decision.
+        if not pairs and (
+            events.get(start["operationId"]) != start or "budgetDecision" in task or "budgetDecisionApplied" in task
+        ):
+            raise LifecycleError(_INVALID, "Missing native start or prior budget decisions")
+        if pending is not None:
             raise LifecycleError(_INVALID, "Incomplete attempt budget history")
     elif pending is None or pending is not next(reversed(events.values())):
         raise LifecycleError(_INVALID, "Missing current budget pause")

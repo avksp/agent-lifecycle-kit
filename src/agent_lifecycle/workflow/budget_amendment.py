@@ -13,7 +13,12 @@ from agent_lifecycle.contracts.deadline_schemas import utc_microseconds
 from agent_lifecycle.contracts.operator_signature import operator_observed_at, verify_operator_subject
 from agent_lifecycle.contracts.paths import normalize_repo_path
 from agent_lifecycle.contracts.workflow_state_schemas import WORKFLOW_STATE_V7
-from agent_lifecycle.workflow.artifacts import package_root, require_artifact_identity, task_attempt_limit
+from agent_lifecycle.workflow.artifacts import (
+    artifact_path,
+    package_root,
+    require_artifact_identity,
+    task_attempt_limit,
+)
 from agent_lifecycle.workflow.attempt_budget_limits import (
     CAP_FIELDS,
     AttemptLimits,
@@ -29,6 +34,7 @@ from agent_lifecycle.workflow.budget_projection import require_budget_projection
 from agent_lifecycle.workflow.events import current_task_starts, event_log_path, read_events
 from agent_lifecycle.workflow.model_usage import validate_task_model_usage_receipt
 from agent_lifecycle.workflow.plan_ownership import _verified_inventory
+from agent_lifecycle.workflow.reviews import validate_task_result
 from agent_lifecycle.workflow.risk_execution_gate import validate_attempt_risk_usage, validate_task_risk_profile
 from agent_lifecycle.workflow.selectors import find_task
 from agent_lifecycle.workflow.state import effective_deadline, load_state
@@ -146,8 +152,10 @@ def inspect_running_budget(
     task_id: str,
     operation_id: str,
     usage_identity: dict | None = None,
+    expected_basis_digest: str | None = None,
+    proposed_limits: dict | None = None,
 ) -> dict:
-    """Compare cumulative or last signed usage on a resumed attempt without granting authority."""
+    """Compare absolute attempt limits on one observation without changing any allowance."""
     root = artifact_root.resolve(strict=True)
     context = store.read_budget_amendment_context(task_id)
     accounting = context["accounting"]
@@ -155,7 +163,7 @@ def inspect_running_budget(
     state, task = bound.state, bound.task
     if (
         state["phase"] != "RUNNING"
-        or task["status"] != "RUNNING"
+        or task["status"] not in ("RUNNING", "VERIFYING")
         or state.get("closingWindow") is not None
         or state.get("blocker") is not None
         or task.get("blocker") is not None
@@ -172,16 +180,7 @@ def inspect_running_budget(
     limits, lineage, receipt, bounds = previous_limits(
         bound, store, start, base, wall, _rework_ceiling(state), accounting, deadline
     )
-    if usage_identity is not None:
-        if type(usage_identity) is not dict:
-            raise LifecycleError(_INVALID, "Expected a receipt identity")
-        receipt = require_artifact_identity(root, usage_identity, label="running usage")
-    if (
-        not receipt
-        or receipt.get("schemaVersion") != "agent-lifecycle-model-usage-receipt.v1"
-        or not _matches_fields(receipt, {"attempt": task["attempt"]})
-    ):
-        raise LifecycleError(_INVALID, "Expected a bound v1 attempt receipt")
+    receipt = _current_usage(state_path, bound, start, observed, receipt, usage_identity)
     view = _comparison_task(task, limits)
     route = validate_task_model_usage_receipt(state, view, receipt, fail_on_invalid=False)
     if any(item["status"] == "FAIL" and item["id"] != "route-max-billable-tokens" for item in route["checks"]):
@@ -196,8 +195,24 @@ def inspect_running_budget(
     if not utc_microseconds(observed) <= now < datetime.fromisoformat(deadline):
         raise LifecycleError(_INVALID, "Running budget inspection requires an open native clock")
     elapsed = ceil((now - datetime.fromisoformat(task["attemptStartedAt"])).total_seconds())
-    return {
+
+    def evaluate(caps: AttemptLimits) -> dict:
+        return evaluate_attempt_limits(
+            caps._asdict(),
+            receipt["usage"],
+            rework_rounds=rounds,
+            elapsed_wall_seconds=max(elapsed, bounds.get("wallSeconds", elapsed)),
+            local_invocations=bounds.get("invocations"),
+            local_tokens=bounds.get("billableTokens"),
+        )
+
+    report = {
+        "taskId": task_id,
+        "attempt": task["attempt"],
+        "deadlineAt": deadline,
         "status": "DATA_CANDIDATE",
+        "stage": task["status"],
+        "resultDigest": task["result"]["sha256"] if task["status"] == "VERIFYING" else None,
         "nativePermissionGranted": False,
         "financialAdmission": False,
         "stateDigest": context["stateDigest"],
@@ -208,15 +223,99 @@ def inspect_running_budget(
         "routeBudgetExceeded": _has_budget_failure(route)
         or ("billableTokens" in bounds and bounds["billableTokens"] > limits.maxBillableTokens),
         "knownUsageBounds": bounds,
-        "limitValidation": evaluate_attempt_limits(
-            limits._asdict(),
-            receipt["usage"],
-            rework_rounds=rounds,
-            elapsed_wall_seconds=max(elapsed, bounds.get("wallSeconds", elapsed)),
-            local_invocations=bounds.get("invocations"),
-            local_tokens=bounds.get("billableTokens"),
-        ),
     }
+    # Bind stable evidence including the acknowledged projection, reservations
+    # and counters. Elapsed time is measured afresh from the original start.
+    basis = canonical_digest({"context": context, "attempt": report, "reworkRounds": rounds})
+    report.update(basisDigest=basis, limitValidation=evaluate(limits))
+    if proposed_limits is not None or expected_basis_digest is not None:
+        if proposed_limits is None or expected_basis_digest != basis:
+            raise LifecycleError(_INVALID, "Expected changed limits and the current attempt budget basis")
+        proposed = limits.amended(proposed_limits, wall_ceiling=wall, rework_ceiling=_rework_ceiling(state))
+        report.update(proposedLimits=proposed._asdict(), proposedLimitValidation=evaluate(proposed))
+    return report
+
+
+def _current_usage(
+    state_path: Path,
+    bound: _AmendmentAuthority,
+    start: dict,
+    observed: str,
+    receipt: dict | None,
+    usage_identity: dict | None,
+) -> dict:
+    submission = _submission_event(bound, start, observed)
+    if submission is not None:
+        if usage_identity is not None:
+            raise LifecycleError(_INVALID, "Submitted usage cannot be replaced")
+        receipt = _submitted_usage(state_path, bound)
+    elif usage_identity is not None:
+        if type(usage_identity) is not dict:
+            raise LifecycleError(_INVALID, "Expected a receipt identity")
+        receipt = require_artifact_identity(bound.root, usage_identity, label="running usage")
+    if (
+        not receipt
+        or receipt.get("schemaVersion") != "agent-lifecycle-model-usage-receipt.v1"
+        or not _matches_fields(receipt, {"attempt": bound.task["attempt"]})
+    ):
+        raise LifecycleError(_INVALID, "Expected a bound v1 attempt receipt")
+    return receipt
+
+
+def _submission_event(bound: _AmendmentAuthority, start: dict, observed: str) -> dict | None:
+    """Reconcile the task stage with the native submission event."""
+    task = bound.task
+    commits = [
+        event
+        for event in bound.events.values()
+        if event["stateRevision"] > start["stateRevision"]
+        and event["eventType"] == "task-result-committed"
+        and event["payload"].get("taskId") == task["id"]
+    ]
+    result, usage = task.get("result"), task.get("modelUsageReceipt")
+    if task["status"] == "RUNNING":
+        if commits or result is not None or usage is not None:
+            raise LifecycleError(_INVALID, "Running attempt already contains a submission")
+        return None
+    if len(commits) != 1 or not isinstance(result, dict) or not isinstance(usage, dict):
+        raise LifecycleError(_INVALID, "Expected a single submitted result and usage receipt")
+    event = commits[0]
+    expected = {"attempt": task["attempt"], "result": result, "modelUsageReceipt": _resource_identity(usage)}
+    if (
+        not _matches_fields(event["payload"], expected)
+        or result.get("path") != artifact_path(task, "result", task["attempt"])
+        or not utc_microseconds(start["recordedAt"])
+        <= utc_microseconds(event["recordedAt"])
+        <= utc_microseconds(observed)
+    ):
+        raise LifecycleError(_INVALID, "Submitted evidence differs from the current attempt")
+    return event
+
+
+def _submitted_usage(state_path: Path, bound: _AmendmentAuthority) -> dict:
+    task = bound.task
+    result, usage = task["result"], task["modelUsageReceipt"]
+    value = require_artifact_identity(bound.root, result, label="submitted result")
+    validate_task_result(
+        bound.state,
+        task,
+        value,
+        result,
+        repository_root=bound.root,
+        snapshot_path=state_path,
+        require_freshness=True,
+        allow_non_accepting_outcome=True,
+    )
+    receipt = require_artifact_identity(bound.root, usage, label="submitted usage")
+    summary = {key: receipt.get(key) for key in ("usage", "operationId", "host", "modelClass")}
+    validation = usage.get("validation")
+    if (
+        not _matches_fields(usage, summary)
+        or not isinstance(validation, dict)
+        or validation.get("receiptDigest") != usage["sha256"]
+    ):
+        raise LifecycleError(_INVALID, "Submitted usage differs from its recorded summary")
+    return receipt
 
 
 @workflow_transaction
