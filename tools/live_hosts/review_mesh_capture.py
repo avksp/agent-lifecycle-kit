@@ -68,6 +68,24 @@ def _object(value: Any) -> dict[str, Any]:
     return value
 
 
+def validate_session_source(
+    route: Route, session_hash: str | None, read_session: opencode_review.SessionReader | None
+) -> None:
+    """Require exactly the session evidence shape supported by this host."""
+    if read_session is not None:
+        _require(session_hash is None and callable(read_session))
+    else:
+        _require(
+            route.host == "devin"
+            and type(session_hash) is str
+            and re.fullmatch("[0-9a-f]{64}", session_hash) is not None
+        )
+
+
+def validate_fresh_session_store(evidence: dict[str, Any]) -> None:
+    _require(evidence.get("freshSessionStore") is True)
+
+
 def _completed_process(raw: bytes, pin: Receipt) -> None:
     """Require a successful, single native process, not just a well-formed receipt."""
     receipt = load_json_object(raw, label="private process receipt")
@@ -341,14 +359,7 @@ def capture_job(
     _require(
         route == model.route and route.host in TEMPLATES and type(argv) is ReviewCommand and argv.selector == model.uid
     )
-    if read_session is not None:
-        _require(session_hash is None and callable(read_session))
-    else:
-        _require(
-            route.host == "devin"
-            and type(session_hash) is str
-            and re.fullmatch("[0-9a-f]{64}", session_hash) is not None
-        )
+    validate_session_source(route, session_hash, read_session)
     _require(callable(isolated_runner) and type(model.label) is str and bool(model.label.strip()))
     command = argv.arguments(route)
     cmd_hash = command_identity_hash(command)
@@ -401,7 +412,7 @@ def capture_job(
         initial = False
         evidence = dict(qualification())
         if read_session is not None:
-            _require(evidence.get("freshSessionStore") is True)
+            validate_fresh_session_store(evidence)
         return evidence
 
     def invoke(actual: list[str], **options: Any) -> dict[str, Any]:

@@ -519,6 +519,69 @@ class CaptureTests(unittest.TestCase):
         launch.assert_not_called()
         reader.assert_not_called()
 
+    def test_invalid_opencode_session_source_does_not_consume_assignment(self):
+        from tools.live_hosts.review_mesh_host import HostRunner, Launch
+
+        self.opencode_case()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        private = root / "owner"
+        private.mkdir(mode=0o700)
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        request = self.job_request()
+        command = ReviewCommand(root / "opencode", "2.7.0", self.model.uid)
+        stub_args = self.stub_command(False)
+        row = dict(id="ses_synthetic1", title="alk-review", directory=str(scratch))
+        reader = Mock(side_effect=[b"[]", canonical_bytes([row]), canonical_bytes(self.document)])
+        env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}
+        self.enterContext(patch.object(ReviewCommand, "arguments", return_value=stub_args))
+        args = self.approved(
+            root,
+            request,
+            command,
+            observedVersion=command.version,
+            effectiveAgent="alk-reviewer",
+            freshSessionStore=True,
+        )
+        host = HostRunner(
+            root=private,
+            access=lambda: True,
+            approved_digest=self.key.packet,
+            model=self.model,
+            command=command,
+            request=args["request"],
+            job_root=args["job_root"],
+            preparation=args["preparation"],
+        )
+        calls = []
+
+        def isolated(*pos, **kwargs):
+            calls.append(pos[0])
+            return run_process(*pos, env=env, **kwargs)
+
+        invalid = Launch(
+            repository_root=root,
+            scratch=scratch,
+            source_pins=self.sources,
+            admit=lambda: True,
+            qualification=args["qualification"],
+            isolated_runner=isolated,
+        )
+        files = dict(packet=args["packet"], profile=args["profile"])
+        valid = replace(invalid, read_session=reader)
+        for bad in (
+            invalid,
+            replace(valid, qualification=lambda: dict(valid.qualification(), freshSessionStore=False)),
+        ):
+            with self.assertRaises(LifecycleError):
+                host.run(**files, launch=bad)
+            self.assertFalse(list(private.iterdir()))
+            reader.assert_not_called()
+            self.assertFalse(calls)
+        result = host.run(**files, launch=valid)
+        self.assertEqual(host.run(**files), result)
+        self.assertEqual(calls, [stub_args])
+        self.assertEqual(reader.call_count, 3)
+
     def test_opencode_rechecks_after_listing(self):
         self.opencode_case()
         for mode in ("grant", "source", "occupied"):

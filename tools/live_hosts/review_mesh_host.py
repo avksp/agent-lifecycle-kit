@@ -10,7 +10,13 @@ from pathlib import Path
 from typing import Any
 
 from tools.live_hosts.opencode_review import SessionReader
-from tools.live_hosts.review_mesh_capture import Model, capture_job, restore_capture
+from tools.live_hosts.review_mesh_capture import (
+    Model,
+    capture_job,
+    restore_capture,
+    validate_fresh_session_store,
+    validate_session_source,
+)
 from tools.live_hosts.review_mesh_hosts import ReviewCommand
 from tools.live_hosts.review_mesh_owner import Capture, FileOwner
 from tools.live_hosts.review_mesh_runner import Key, Observation, Route, review_job_request, run_bound_assignment
@@ -94,10 +100,18 @@ class HostRunner:
             def admit() -> bool:
                 if launch is None or launch.admit() is not True:
                     return False
+                validate_session_source(route, launch.session_hash, launch.read_session)
+                current = None
                 if implementation:
-                    launch.qualified_runner(route, profile, digest)
+                    _, current = launch.qualified_runner(route, profile, digest)
                 elif launch.engines is not None:
                     raise LifecycleError("review-policy-invalid", "Expected ordinary implementation auditor")
+                if launch.read_session is not None:
+                    if current is None:
+                        current = launch.qualification()
+                        if canonical_digest(current) != digest:
+                            raise LifecycleError("review-policy-invalid", "Expected approved review selection")
+                    validate_fresh_session_store(current)
                 return True
 
             def dispatch(payload: bytes) -> Capture:
