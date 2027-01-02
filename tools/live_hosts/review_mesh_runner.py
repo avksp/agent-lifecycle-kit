@@ -48,9 +48,11 @@ class Route(NamedTuple):
         return canonical_digest(self._asdict())
 
 
-def _require_portable(value: dict[str, Any], route: Route) -> None:
+def _require_portable(value: dict[str, Any], route: Route, aliases: tuple[str, ...]) -> None:
     """Keep literal route identifiers out of portable JSON, including labels and findings."""
-    names = "|".join(re.escape(name.casefold()) for name in (route.host, route.model))
+    if any(type(name) is not str or not name.strip() for name in aliases):
+        raise LifecycleError("review-host-route-invalid", "Missing model alias")
+    names = "|".join(re.escape(name.casefold()) for name in (route.host, route.model, *aliases))
     pattern = re.compile(rf"(?<![^\W_])(?:{names})(?![^\W_])")
     pending: list[Any] = [value]
     while pending:
@@ -128,7 +130,7 @@ class Owner(Protocol):
 
 
 def _approved(
-    *, packet: bytes, profile: bytes, approved_digest: str, route: Route
+    *, packet: bytes, profile: bytes, approved_digest: str, route: Route, aliases: tuple[str, ...] = ()
 ) -> tuple[Key, bytes, dict[str, Any], dict[str, Any]]:
     document = load_json_object(packet, label="reviewer packet")
     policy = load_json_object(profile, label="review profile")
@@ -152,7 +154,7 @@ def _approved(
         assignment["reviewer"].get(field) != value for field, value in route.identities().items()
     ):
         raise LifecycleError("review-host-route-invalid", "Approved route differs from assignment or policy")
-    _require_portable(document, route)
+    _require_portable(document, route, aliases)
     return key, wire, policy, document
 
 
@@ -279,11 +281,17 @@ def run_assignment(
 
 
 def run_bound_assignment(
-    bind: Callable[[Key, bytes], Owner], *, packet: bytes, profile: bytes, approved_digest: str, route: Route
+    bind: Callable[[Key, bytes], Owner],
+    *,
+    aliases: tuple[str, ...] = (),
+    packet: bytes,
+    profile: bytes,
+    approved_digest: str,
+    route: Route,
 ) -> dict[str, Any]:
     """Bind custody only after approval, using the exact bytes to dispatch."""
     key, wire, policy, document = _approved(
-        packet=packet, profile=profile, approved_digest=approved_digest, route=route
+        packet=packet, profile=profile, approved_digest=approved_digest, route=route, aliases=aliases
     )
     assignment = document["assignment"]
     owner = bind(key, wire)
@@ -308,7 +316,7 @@ def run_bound_assignment(
         reviewer_output=output,
         existing_results=existing,
     )
-    _require_portable(result, route)
+    _require_portable(result, route, aliases)
     if previous is None:
         owner.publish(key, observation, prepare_json_object(result))
     elif result is not existing[0]:

@@ -160,5 +160,10 @@ class HostRunner:
             )
 
         return run_bound_assignment(
-            bind, packet=packet, profile=profile, approved_digest=self.approved_digest, route=route
+            bind,
+            aliases=(self.model.label, self.model.uid),
+            packet=packet,
+            profile=profile,
+            approved_digest=self.approved_digest,
+            route=route,
         )

@@ -333,3 +333,23 @@ class RunnerTests(unittest.TestCase):
                 self.execute()
             self.host = self.open_owner()
             self.assertEqual(self.counts(), (1, 1, 1, 1, 0))
+
+    def test_private_model_aliases_stay_out_of_packet_and_import(self):
+        def run(alias):
+            return runner.run_bound_assignment(
+                lambda *_: self.host,
+                aliases=(alias,),
+                packet=canonical_bytes(self.packet),
+                profile=canonical_bytes(self.profile),
+                approved_digest=self.pin,
+                route=self.route,
+            )
+
+        with self.assertRaisesRegex(LifecycleError, "Private route"):
+            run("WS-01")
+        self.assertEqual(self.counts(), (0, 0, 0, 0, 0))
+        self.host.output["findings"][0]["message"] = "Reviewed by Fixture High via fixture/model#high."
+        for alias in ("Fixture High", "fixture/model#high"):
+            with self.assertRaisesRegex(LifecycleError, "Private route"):
+                run(alias)
+            self.assertEqual(self.counts(), (1, 1, 1, 1, 0))
