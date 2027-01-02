@@ -31,7 +31,14 @@ not start reviewers.
 
 ## Choosing the implementation reviewer
 
-For automated review, use a trusted ALK checkout outside the project under
+The optional host transports one approved packet and preserves its response.
+An ordinary `review-mesh assign` packet identifies the subject but omits
+the diff, acceptance criteria and test evidence. Local source checks do
+not send those files to the model. A tool-free reviewer cannot run
+`alk-verify` against the project using that packet alone. Use a separate
+review with approved materials before accepting implementation work.
+
+For the transport, use a trusted ALK checkout outside the project under
 review. Match it to the revision used to build the installed package. The
 wheel and sdist contain the core CLI. The checkout supplies
 `tools/live_hosts/review_mesh_host.py`, its command catalog
@@ -92,6 +99,12 @@ denies tools globally and for that agent. It supplies no provider or model.
 Keep configuration out of the packet, logs and repository. Check the actual
 transport separately. Session export alone cannot prove which system
 instructions reached the provider.
+
+For OpenCode, provide a bounded local `Launch.read_session` callback,
+leave `session_hash` unset and attest `freshSessionStore = true` in both
+qualifications. Run the supplied session listing command in the same
+isolated scratch directory and store. Expect no sessions before launch
+and one matching `alk-review` session afterwards.
 
 For a bound OpenCode 2.7.0 exit 1, the host recognizes a single
 `provider.no-route` event as setup failure. A matching `step_start` followed
