@@ -67,7 +67,14 @@ class HostRunner:
     preparation: JournalPreparationAdmission
     devin_approval: tuple[ProcedureFiles, bytes] | None = None
 
-    def run(self, *, packet: bytes, profile: bytes, launch: Launch | None = None) -> dict[str, Any]:
+    def run(
+        self,
+        *,
+        packet: bytes,
+        profile: bytes,
+        launch: Launch | None = None,
+        usage_by_attempt: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         """Accept CLI file bytes. Only the validated canonical packet reaches stdin."""
         route = self.model.route
 
@@ -176,6 +183,7 @@ class HostRunner:
         return run_bound_assignment(
             bind,
             aliases=(self.model.label, self.model.uid),
+            usage_by_attempt=usage_by_attempt,
             packet=packet,
             profile=profile,
             approved_digest=self.approved_digest,

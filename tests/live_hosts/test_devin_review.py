@@ -1240,8 +1240,21 @@ class CaptureTests(unittest.TestCase):
             altered = selected.files._replace(skill=b"changed")
             with self.assertRaisesRegex(LifecycleError, "Changed original"):
                 replace(host, devin_approval=(altered, host.devin_approval[1])).run(**files)
-        result = host.run(**files)
-        self.assertEqual(result, execute())
+        reports = {}
+        result = host.run(**files, usage_by_attempt=reports)
+        self.assertEqual(result, host.run(**files, launch=launch, usage_by_attempt=reports))
+        self.assertEqual(len(reports), 1)
+        report = reports[f"{self.key.assignment}-attempt-1"]
+        self.assertTrue(report["replayed"])
+        self.assertEqual(report["attemptId"], f"{self.key.assignment}-attempt-1")
+        self.assertEqual(report["usage"]["inputTokens"], 15000)
+        self.assertEqual(report["usage"]["cachedInputTokens"], 12000)
+        self.assertEqual(report["usage"]["outputTokens"], 50)
+        self.assertEqual(report["usage"]["invocations"], 1)
+        self.assertIn(
+            dict(code="cross-check-budget-cap-exceeded", field="inputTokens", limit=12000, actual=15000, excess=3000),
+            report["warnings"],
+        )
         self.assertEqual(reader.call_count, 2 if engine else 0)
         from tests.cli.helpers import _run_cli
 

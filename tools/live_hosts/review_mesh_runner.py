@@ -19,6 +19,7 @@ from agent_lifecycle.adapter_sessions.process_admission import JournalPreparatio
 from agent_lifecycle.contracts import LifecycleError, canonical_bytes, canonical_digest
 from agent_lifecycle.contracts.canonical import MAX_JSON_INPUT_BYTES, load_json_object, prepare_json_object
 from agent_lifecycle.contracts.process_execution_schemas import command_identity_hash
+from agent_lifecycle.quality.cross_check import review_budget_warnings
 from agent_lifecycle.review_mesh.assignments import reviewer_packet_from_assignment
 from agent_lifecycle.review_mesh.contracts import require_review_mesh_assignment_pass, validate_review_mesh_assignment
 from agent_lifecycle.review_mesh.preflight import reviewer_preflight
@@ -271,12 +272,45 @@ def run_review_job(
     return view, DispatchPin(key, preparation.operation.binding_digest, view["viewDigest"])
 
 
+def _usage_report(
+    key: Key, observation: Observation, cap: dict[str, Any], *, live: bool, replay: bool
+) -> dict[str, Any]:
+    """One private observation per attempt. A replay reads the same counters."""
+    try:
+        record = load_json_object(observation.usage)
+    except LifecycleError:
+        record = {}
+    usage: dict[str, int | None] = {"invocations": int(live), "wallSeconds": None}
+    for name in ("inputTokens", "outputTokens", "cachedInputTokens", "cacheWriteTokens", "reasoningTokens"):
+        value = record.get(name)
+        usage[name] = value if type(value) is int and value >= 0 else None
+    conflicts = record.get("conflicts")
+    return {
+        "attemptId": f"{key.assignment}-attempt-1",
+        "replayed": replay,
+        "usage": usage,
+        "conflicts": conflicts if isinstance(conflicts, list) else [],
+        "warnings": review_budget_warnings(usage, cap),
+    }
+
+
 def run_assignment(
-    owner: Owner, *, packet: bytes, profile: bytes, approved_digest: str, route: Route
+    owner: Owner,
+    *,
+    packet: bytes,
+    profile: bytes,
+    approved_digest: str,
+    route: Route,
+    usage_by_attempt: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Import one response. Caller supplies independent approval, not a packet self-claim."""
     return run_bound_assignment(
-        lambda _key, _wire: owner, packet=packet, profile=profile, approved_digest=approved_digest, route=route
+        lambda _key, _wire: owner,
+        usage_by_attempt=usage_by_attempt,
+        packet=packet,
+        profile=profile,
+        approved_digest=approved_digest,
+        route=route,
     )
 
 
@@ -284,6 +318,7 @@ def run_bound_assignment(
     bind: Callable[[Key, bytes], Owner],
     *,
     aliases: tuple[str, ...] = (),
+    usage_by_attempt: dict[str, dict[str, Any]] | None = None,
     packet: bytes,
     profile: bytes,
     approved_digest: str,
@@ -306,6 +341,11 @@ def run_bound_assignment(
         previous = attempt.result
     if type(observation.observed_route) is not str or observation.observed_route != key.route:
         raise LifecycleError("review-host-route-unconfirmed", "Observed route missing or different")
+    if usage_by_attempt is not None:
+        report = _usage_report(
+            key, observation, assignment["budgetCap"], live=route.live, replay=isinstance(attempt, Saved)
+        )
+        usage_by_attempt[report["attemptId"]] = report
     output = load_json_object(observation.response, label="private reviewer response")
     if output.get("liveCallsStarted") is not route.live:
         raise LifecycleError("review-host-live-unconfirmed", "Response does not match observed live status")

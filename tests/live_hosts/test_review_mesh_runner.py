@@ -306,7 +306,20 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.counts(), (1, 1, 1, 1, 0))
 
     def test_unmeasured_usage_and_no_concrete_names_in_import(self):
-        result = self.execute()
+        reports = {}
+        result = runner.run_assignment(
+            self.host,
+            packet=canonical_bytes(self.packet),
+            profile=canonical_bytes(self.profile),
+            approved_digest=self.pin,
+            route=self.route,
+            usage_by_attempt=reports,
+        )
+        report = reports[f"{self.key.assignment}-attempt-1"]
+        self.assertFalse(report["replayed"])
+        self.assertIsNone(report["usage"]["inputTokens"])
+        self.assertEqual(report["warnings"][0]["code"], "cross-check-budget-usage-unavailable")
+        self.assertEqual(result, self.execute())
         for name in (LOCAL.host, LOCAL.model):
             self.assertNotIn(name.encode(), canonical_bytes(self.packet))
             self.assertNotIn(name.encode(), canonical_bytes(result))

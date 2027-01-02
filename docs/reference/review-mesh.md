@@ -121,6 +121,12 @@ single-response event limit, ALK reports `OPENCODE_RETRY_OBSERVED`.
 Preserve the attempt, reconcile available usage and leave missing counts
 unknown. Do not relaunch or import the export alone.
 
+For measured usage, pass a private dictionary as `usage_by_attempt` to
+`HostRunner.run`. Use one dictionary per journal. Each observed response
+updates its attempt entry, including on replay. Do not add replay counts
+or cached input to the total again. Check `warnings` for excess and unknown
+counters. This report leaves the imported reviewer response and verdict intact.
+
 The host provides canonical author and reviewer routes and isolated runners
 with the procedures installed. Before approving the journal operation,
 call `ReviewEngines.select` with the repository root, reviewer route and
