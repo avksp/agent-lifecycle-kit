@@ -52,7 +52,16 @@ Choose the `v<version>` tag in [ALK releases](https://github.com/avksp/agent-lif
 If you use the CLI, match the version printed by `agent-lifecycle version`.
 Download `agent-lifecycle-kit-agent-plugin-v<version>.zip` from that release.
 Unpack it and check the name and version in `plugin.json` against the release.
-Follow the [client installation guide](../adapters/install.md).
+If your client supports local Agent Plugins directories, use its local plugin
+loader to select the directory containing `plugin.json` and `skills/`.
+Reload the client and check the active plugin name and version in its plugin
+list or loaded manifest. If you cannot verify the active version, stop before
+using it for managed work.
+
+**Marketplace installation is a separate option.** Use the client's marketplace
+installer instead of loading the ZIP. Check the [release and update rules](plugin-publication.md)
+and verify the active version after installation. A marketplace may select a
+different release.
 
 Some links in the bundled guides point outside the archive. Open those pages
 in the ALK checkout at the same tag. For offline use, keep the full docs tree

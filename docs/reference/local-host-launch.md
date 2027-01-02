@@ -96,6 +96,11 @@ For a shipped verified profile, ALK records the qualification result in
 `agent-host-launch-qualification-receipt.v1` after the probe. Managed launch
 requires a passing receipt matching the profile digest and CLI version.
 
+If ALK reports `qualified-launch-receipt-already-exists`, preserve the
+original receipt. Use a fresh profile with a distinct `receiptFile` before
+running preflight again. Changing only the profile filename reuses the same
+receipt if the configured `receiptFile` stays unchanged.
+
 ## Launch a frozen run
 
 First produce a complete `agent-adapter-task-run-request.v1` whose `state`,
