@@ -13,6 +13,7 @@ from agent_lifecycle.context.checkpoints import (
     validate_context_checkpoint,
 )
 from agent_lifecycle.contracts import LifecycleError, canonical_digest
+from agent_lifecycle.contracts.authority_io import resolve_authority_anchor
 from agent_lifecycle.contracts.canonical import prepare_json_object
 from agent_lifecycle.contracts.paths import normalize_repo_path
 from agent_lifecycle.host_protocol.context_events import build_context_checkpoint_event
@@ -145,7 +146,7 @@ def prepare_checkpoint_gate(
             checkpoint_id=checkpoint_id,
             target_tokens=policy["targetContinuationTokens"],
         )
-        root = _checkpoint_root(state_path, policy["checkpointRoot"])
+        root = _checkpoint_root(state_path, policy["checkpointRoot"], state.get("packageRoot", "."))
         require_context_checkpoint_pass(validate_context_checkpoint(checkpoint))
         prepare_json_object(checkpoint, label="prospective context checkpoint")
         path = checkpoint_path(checkpoint_id, root=root)
@@ -232,15 +233,28 @@ def invoke_checkpoint_gate(
     )
 
 
-def _checkpoint_root(state_path: Path, relative_root: str) -> Path:
-    resolved_state = state_path.resolve()
-    project_root = None
-    for candidate in (resolved_state.parent, *resolved_state.parents):
-        if candidate.name == "work":
-            project_root = candidate.parent
+def _checkpoint_root(state_path: Path, relative_root: str, package_root: str = ".") -> Path:
+    parent = state_path.resolve().parent
+    project_root = parent
+    # Only work/, work/<run>/ and work/<run>/workflow/ identify a run layout.
+    candidates = [parent, parent.parent]
+    if parent.name == "workflow":
+        candidates.append(parent.parent.parent)
+    for candidate in candidates:
+        try:
+            (candidate / ".git").lstat()
+        except FileNotFoundError:
+            pass
+        else:
             break
-    if project_root is None:
-        project_root = resolved_state.parent
+        if candidate.name == "work":
+            # Custom state names need an explicit binding to the enclosing project.
+            if (
+                state_path.name == "run.state.json"
+                or resolve_authority_anchor(state_path, package_root) == candidate.parent
+            ):
+                project_root = candidate.parent
+            break
     root = (project_root / relative_root).resolve()
     if not root.is_relative_to(project_root / ".alk"):
         raise LifecycleError("context-checkpoint-root-escape", "checkpoint root escapes the project .alk directory")

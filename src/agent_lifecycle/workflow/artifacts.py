@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+import sys
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from agent_lifecycle.contracts import LifecycleError, canonical_digest
@@ -13,6 +14,7 @@ from agent_lifecycle.contracts.finding_check_schemas import (
     validate_finding_check_evidence,
 )
 from agent_lifecycle.contracts.implementation_audit_validation import IMPLEMENTATION_AUDIT_SCHEMA
+from agent_lifecycle.contracts.ownership_paths import output_path_exists
 from agent_lifecycle.contracts.paths import normalize_repo_path, read_stable_repository_file
 from agent_lifecycle.contracts.workflow_state_authority import workflow_package_root as package_root
 
@@ -314,6 +316,38 @@ def next_available_attempt(
     )
 
 
+def _long_paths_enabled() -> bool | None:
+    """Query the current process. A machine-wide setting alone cannot establish support."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+
+    try:
+        enabled = ctypes.WinDLL("ntdll").RtlAreLongPathsEnabled
+    except (AttributeError, OSError):
+        return None
+    enabled.argtypes = []
+    enabled.restype = ctypes.c_ubyte
+    return bool(enabled())
+
+
+def _check_windows_output(path: PureWindowsPath, role: str) -> None:
+    name = str(path)
+    if name.startswith("\\\\?\\") or len(name.encode("utf-16-le")) // 2 < 260:
+        return
+    enabled = _long_paths_enabled()
+    if enabled is None:
+        raise LifecycleError(
+            "task-output-path-limit-unknown",
+            f"Cannot confirm Windows long path support for {role}. Use a shorter root or artifact template.",
+        )
+    if not enabled:
+        raise LifecycleError(
+            "task-output-path-too-long",
+            f"The {role} path exceeds this Windows process's limit. Use a shorter project root or artifact template.",
+        )
+
+
 def attempt_artifacts_exist(
     state_path: Path,
     state: dict[str, Any],
@@ -324,11 +358,14 @@ def attempt_artifacts_exist(
     if not isinstance(artifacts, dict):
         return False
     root = package_root(state_path, state)
-    for template in artifacts.values():
+    info = root.stat()
+    for role, template in artifacts.items():
         if not isinstance(template, str):
             continue
         rendered = normalize_repo_path(template.replace("{attempt}", str(attempt)))
-        if (root / rendered).exists():
+        if sys.platform == "win32":
+            _check_windows_output(root / rendered, role)
+        if output_path_exists(root, rendered, (info.st_dev, info.st_ino)):
             return True
     return False
 
