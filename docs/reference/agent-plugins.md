@@ -48,27 +48,44 @@ and 4 MiB total package/archive bounds remain unchanged.
 
 ## Install through a compatible client
 
-This resource layout starts with 2.29.0. The examples below name that release.
-Until it is published, build from the candidate source instead of downloading
-an older archive: 2.28.0 contains skills but not this required documentation.
+Choose the `v<version>` tag in [ALK releases](https://github.com/avksp/agent-lifecycle-kit/releases).
+If you use the CLI, match the version printed by `agent-lifecycle version`.
+Download `agent-lifecycle-kit-agent-plugin-v<version>.zip` from that release.
+Unpack it and check the name and version in `plugin.json` against the release.
+If your client supports local Agent Plugins directories, use its local plugin
+loader to select the directory containing `plugin.json` and `skills/`.
+Reload the client and check the active plugin name and version in its plugin
+list or loaded manifest. If you cannot verify the active version, stop before
+using it for managed work.
 
-Download the archive from the [GitHub release](https://github.com/avksp/agent-lifecycle-kit/releases/tag/v2.29.0), unpack it and follow the installation procedure of the selected client. The specification defines the package and component layout; the client defines the installation command, trust prompt, permissions, updates and local cache.
+**Marketplace installation is a separate option.** Use the client's marketplace
+installer instead of loading the ZIP. Check the [release and update rules](plugin-publication.md)
+and verify the active version after installation. A marketplace may select a
+different release.
 
-For client-specific commands, use the [adapter installation guide](../adapters/install.md) and the page for the selected adapter. The package can also be inspected locally before installation:
+Some links in the bundled guides point outside the archive. Open those pages
+in the ALK checkout at the same tag. For offline use, keep the full docs tree
+from that tag separate from the consumer project.
+
+To reproduce a release, use a clean checkout of its exact tag. A development
+branch can produce a different archive with the same version in `pyproject.toml`.
+Keep such builds local. Run these commands in Bash at the checkout root with
+Python 3.11 or later. They create a fresh directory under `work/`.
 
 ```bash
-python tools/release/build_agent_plugin.py \
-  --root . \
-  --version 2.29.0 \
-  --out work/agent-plugin \
-  --archive work/agent-lifecycle-kit-agent-plugin-v2.29.0.zip
-
-python tools/release/validate_agent_plugin.py \
-  --package work/agent-plugin \
-  --archive work/agent-lifecycle-kit-agent-plugin-v2.29.0.zip \
-  --root . \
-  --version 2.29.0 \
-  --evidence work/agent-plugin-validation.json
+(
+  set -eu
+  VERSION=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+  mkdir -p work
+  OUT=$(mktemp -d work/agent-plugin.XXXXXXXX)
+  ARCHIVE="$OUT/agent-lifecycle-kit-agent-plugin-v${VERSION}.zip"
+  python tools/release/build_agent_plugin.py \
+    --root . --version "$VERSION" --out "$OUT/package" --archive "$ARCHIVE"
+  python tools/release/validate_agent_plugin.py \
+    --root . --version "$VERSION" --package "$OUT/package" --archive "$ARCHIVE" \
+    --evidence "$OUT/validation.json"
+  echo "$ARCHIVE"
+)
 ```
 
 The validator checks the local schema digest, manifest identity, skill
@@ -109,7 +126,3 @@ versioned release surfaces and update rules.
   and marketplace projections remain separate publication surfaces.
 
 Русская версия: [Переносимый пакет Agent Plugins](../ru/reference/agent-plugins.md).
-
-Historical documentation used the example filename
-`agent-lifecycle-kit-agent-plugin-v1.70.0.zip` for version 1.70.0.
-Use the current release instructions above for the required resource layout.

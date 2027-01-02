@@ -73,22 +73,33 @@ agent-lifecycle host-launch inspect \
   --profile .alk/host-launch/codex.json
 ```
 
-Preflight explicitly starts the configured executable once with only
-`versionProbeArgs`. The probe is capped at 10 seconds even when the launch
-timeout is larger:
+Preflight checks the executable identity before starting a version probe.
+If that check fails, ALK reports `processCalls: 0`. Otherwise it runs the
+executable once with `versionProbeArgs` and a timeout of at most 10 seconds.
 
 ```bash
 agent-lifecycle host-launch preflight \
   --profile .alk/host-launch/codex.json
 ```
 
-The receipt records `processCalls: 1`, the profile digest, exit status and
-redacted output. Missing executables, non-zero exits and timeouts return a
-structured failure.
+After a probe, the receipt includes `processCalls: 1`, the profile digest,
+exit status and redacted output. A timeout or nonzero probe exit fails preflight.
 
-For a shipped verified profile, preflight also writes
-`agent-host-launch-qualification-receipt.v1`. A later managed launch requires
-that receipt to match the exact profile digest and CLI version.
+Check the CLI exit code and the top-level JSON `status`. Require exit code
+`0` and `status` equal to `PASS` before treating preflight as successful.
+The CLI can exit with `0` and report `FAIL` even when `probeReceipt.status`
+is `PASS`. Read `blockers`. For `qualified-launch-version-mismatch`, compare
+`actualVersion` and `expectedVersion`. Use a qualified CLI and profile pair
+before retrying. A successful probe alone grants no permission to launch.
+
+For a shipped verified profile, ALK records the qualification result in
+`agent-host-launch-qualification-receipt.v1` after the probe. Managed launch
+requires a passing receipt matching the profile digest and CLI version.
+
+If ALK reports `qualified-launch-receipt-already-exists`, preserve the original
+receipt. Run preflight in a separate clean checkout with the unchanged shipped
+profile and the matching CLI. Editing `receiptFile` changes the profile digest.
+Keep the new receipt in that checkout. It does not qualify the original one.
 
 ## Launch a frozen run
 

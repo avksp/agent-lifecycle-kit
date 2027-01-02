@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import unittest
 from pathlib import Path
 
@@ -11,9 +12,14 @@ class AgentPluginQualificationDocumentationTests(unittest.TestCase):
     def test_bilingual_pages_describe_the_same_outcomes(self) -> None:
         english = (ROOT / "docs/reference/agent-plugin-qualification.md").read_text(encoding="utf-8")
         russian = (ROOT / "docs/ru/reference/agent-plugin-qualification.md").read_text(encoding="utf-8")
-        for marker in ("OFFLINE_VALIDATED", "QUALIFIED", "BLOCKED", "UNAVAILABLE", "plugin-qualify", "1.70.0"):
+        for marker in ("OFFLINE_VALIDATED", "QUALIFIED", "BLOCKED", "UNAVAILABLE", "plugin-qualify"):
             self.assertIn(marker, english)
             self.assertIn(marker, russian)
+        commands = re.findall(r"```bash\n(.*?)```", english, re.S)
+        self.assertEqual(commands, re.findall(r"```bash\n(.*?)```", russian, re.S))
+        self.assertIn('["project"]["version"]', commands[0])
+        self.assertEqual(commands[0].count('--version "$VERSION"'), 2)
+        self.assertNotRegex("".join(commands), r"work/release-\d|--version \d")
         self.assertIn("agent-plugin-qualification.md", english)
         self.assertIn("docs/reference/agent-plugin-qualification.md", russian)
 

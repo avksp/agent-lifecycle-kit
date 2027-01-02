@@ -48,29 +48,44 @@ agent-lifecycle-kit-agent-plugin-v<version>.zip
 
 ## Установка через совместимый клиент
 
-Эта структура ресурсов вводится в 2.29.0. Примеры ниже указывают этот релиз.
-До его публикации собирайте пакет из исходников кандидата, а не скачивайте
-старый архив: 2.28.0 содержит навыки, но не эти обязательные документы.
+Выберите тег `v<version>` в [релизах ALK](https://github.com/avksp/agent-lifecycle-kit/releases).
+Если используете CLI, сверьте версию с выводом `agent-lifecycle version`.
+Скачайте `agent-lifecycle-kit-agent-plugin-v<version>.zip` из этого релиза.
+Распакуйте архив и сверьте имя и версию в `plugin.json` с выбранным релизом.
+Если клиент поддерживает локальные каталоги Agent Plugins, выберите в нём
+загрузку локального плагина и укажите каталог с `plugin.json` и `skills/`.
+Перезапустите клиент. Сверьте имя и версию активного плагина в списке плагинов
+или в загруженном клиентом манифесте. Если версию подтвердить не удалось,
+отложите управляемый запуск.
 
-Скачайте архив из [релиза на GitHub](https://github.com/avksp/agent-lifecycle-kit/releases/tag/v2.29.0), распакуйте его и выполните процедуру установки выбранного клиента. Спецификация задаёт состав пакета и структуру компонентов, а клиент определяет команду установки, запрос доверия, полномочия, обновление и локальный кэш.
+**Установка из маркетплейса — отдельный вариант.** Вместо загрузки ZIP
+используйте установщик маркетплейса в клиенте. Сверьтесь с [правилами выпуска
+и обновления](plugin-publication.md) и проверьте активную версию после
+установки. Маркетплейс может выбрать другой релиз.
 
-Команды для конкретного клиента приведены в [руководстве по установке
-адаптеров](../adapters/install.md) и на странице выбранного адаптера. Перед
-установкой пакет можно проверить локально:
+Некоторые ссылки в руководствах ведут за пределы архива. Открывайте такие
+страницы в исходниках ALK того же тега. Для автономной работы заранее
+сохраните полное дерево документации этого тега отдельно от проекта.
+
+Для воспроизведения релиза нужна чистая копия ALK на выбранном теге.
+В ветке разработки содержимое архива может отличаться при той же версии
+в `pyproject.toml`. Такие сборки оставляйте локально. Запустите команды
+в Bash из корня копии с Python 3.11 или новее. Пример создаёт новый каталог в `work/`.
 
 ```bash
-python tools/release/build_agent_plugin.py \
-  --root . \
-  --version 2.29.0 \
-  --out work/agent-plugin \
-  --archive work/agent-lifecycle-kit-agent-plugin-v2.29.0.zip
-
-python tools/release/validate_agent_plugin.py \
-  --package work/agent-plugin \
-  --archive work/agent-lifecycle-kit-agent-plugin-v2.29.0.zip \
-  --root . \
-  --version 2.29.0 \
-  --evidence work/agent-plugin-validation.json
+(
+  set -eu
+  VERSION=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+  mkdir -p work
+  OUT=$(mktemp -d work/agent-plugin.XXXXXXXX)
+  ARCHIVE="$OUT/agent-lifecycle-kit-agent-plugin-v${VERSION}.zip"
+  python tools/release/build_agent_plugin.py \
+    --root . --version "$VERSION" --out "$OUT/package" --archive "$ARCHIVE"
+  python tools/release/validate_agent_plugin.py \
+    --root . --version "$VERSION" --package "$OUT/package" --archive "$ARCHIVE" \
+    --evidence "$OUT/validation.json"
+  echo "$ARCHIVE"
+)
 ```
 
 Проверка сверяет локальный отпечаток схемы, манифест, обнаружение навыков,
@@ -113,7 +128,3 @@ Agent Plugins в клиентах](agent-plugin-qualification.md), чтобы в
   поверхностями публикации.
 
 English version: [Portable Agent Plugins package](https://github.com/avksp/agent-lifecycle-kit/blob/main/docs/reference/agent-plugins.md).
-
-В исторической документации использовалось примерное имя
-`agent-lifecycle-kit-agent-plugin-v1.70.0.zip` для версии 1.70.0.
-Для обязательных ресурсов используйте инструкции текущего релиза выше.
