@@ -24,7 +24,11 @@ class LaunchQualificationTests(unittest.TestCase):
             path = root / ".alk/host-launch/codex.json"
             path.parent.mkdir(parents=True)
             path.write_text(json.dumps(profile), encoding="utf-8")
-            unavailable = provider_preflight(path, project_root=root, now=100)
+            from agent_lifecycle.adapter_sessions import local_launch_profile as launch
+
+            with patch.object(launch, "build_executable_identity", wraps=launch.build_executable_identity) as identity:
+                unavailable = provider_preflight(path, project_root=root, now=100)
+            self.assertEqual(identity.call_args.kwargs["max_executable_bytes"], launch.MAX_EXECUTABLE_IDENTITY_BYTES)
             self.assertEqual(unavailable["status"], "UNAVAILABLE")
             self.assertEqual(unavailable["checks"]["executable"], "PASS")
             observations = {
