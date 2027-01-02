@@ -1,0 +1,12 @@
+# Review Mesh only. These are candidate transports, never launch permissions.
+# Models and fallback policy remain with the trusted host and dispatch_routes.toml.
+[devin]
+version = "3000.18.13"
+mode = "in-process"
+permission = "normal"
+export = "review.atif.json"
+
+[opencode]
+version = "2.7.0"
+agent = "alk-reviewer"
+format = "json"

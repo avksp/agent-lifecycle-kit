@@ -29,6 +29,113 @@ turns a task intake receipt, plan manifest or handoff into a local profile,
 assignment packets and `agent-review-mesh-prepare-receipt.v1`. It still does
 not start reviewers.
 
+## Choosing the implementation reviewer
+
+The optional host transports one approved packet and preserves its response.
+An ordinary `review-mesh assign` packet identifies the subject but omits
+the diff, acceptance criteria and test evidence. Local source checks do
+not send those files to the model. A tool-free reviewer cannot run
+`alk-verify` against the project using that packet alone. Use a separate
+review with approved materials before accepting implementation work.
+
+For the transport, use a trusted ALK checkout outside the project under
+review. Match it to the revision used to build the installed package. The
+wheel and sdist contain the core CLI. The checkout supplies
+`tools/live_hosts/review_mesh_host.py`, its command catalog
+`adapters/hosts.toml` and the built-in procedure `skills/alk-verify/SKILL.md`.
+Keep their relative paths intact.
+
+The optional Python HostRunner reads `.alk/config.toml` for the
+`implementation-auditor` role in the `implementation-audit-panel` template's
+`implementation-audit` phase. Provide this file for new launches.
+
+```toml
+[review]
+engine = "auto"
+cross_review = "different_model"
+```
+
+These defaults select a qualified `ars-review-implementation` runner when
+available and otherwise select `alk-verify`. Use `"ars"` to require ARS or
+`"builtin"` to require the built-in procedure. A failed invocation never
+triggers another engine. A different model is required even on another
+host. Set `cross_review = "different_host"` to require both. Stricter
+Mesh profile requirements always apply.
+
+Use `ReviewProcedure.load(plugin_root, name, runner)` for each qualified
+procedure. The trusted host supplies a package outside the reviewed project.
+The isolated runner receives immutable `procedure` data by keyword. Use
+`procedure.skill` and the ARS `procedure.boundary` as private instructions.
+Keep the approved packet on stdin unchanged. The qualification pins the
+content of both files. A changed or incomplete bound procedure stops the
+launch. Only omit the ARS binding when no qualified ARS runner is available.
+
+For Devin 3000.18.13, use a fresh private Git root with an empty scratch
+subdirectory. Write `procedure.devin_rule()` under the private root's
+`.windsurf/rules/` as a Markdown file. From scratch, the host must confirm
+via `devin rules list` and `devin rules show` that this is the sole active
+rule, always on, with the exact approved body. Reject extra rules or uncertain
+discovery. Only then attest the SHA-256 of the rule file as
+`devinSoleRuleDigest` in the original and refreshed qualification.
+Retain `HostRunner.devin_approval=(procedure, original_qualification_bytes)`
+privately with the journal. Supply exactly one independent session source. Either provide the original
+host-pinned `session_hash`, or pass a bounded local `read_session` callback
+and attest `freshSessionStore = true` in the qualification. Use the same
+private store and scratch directory for both reads. With the callback,
+`devin list --format json --process-model in-process` must return an empty
+list before launch and one entry for that exact directory after completion.
+Its ID must match the ATIF export. A failed final read preserves the export
+and prevents import. Replay never queries the live store.
+On first import and replay ALK checks for the procedure once in ATIF system
+text before the user packet. A mismatch retains the capture and blocks import.
+This check cannot establish model compliance or isolation on its own.
+
+For OpenCode 2.7.0, merge the result of
+`tools.live_hosts.opencode_review.procedure_profile(procedure)` into the
+trusted host's private configuration before encoding `OPENCODE_CONFIG_CONTENT`.
+Use a fresh isolated environment with no inherited agents, plugins or project
+configuration. The overlay selects the instructions for `alk-reviewer` and
+denies tools globally and for that agent. It supplies no provider or model.
+Keep configuration out of the packet, logs and repository. Check the actual
+transport separately. Session export alone cannot prove which system
+instructions reached the provider.
+
+For OpenCode, provide a bounded local `Launch.read_session` callback,
+leave `session_hash` unset and attest `freshSessionStore = true` in both
+qualifications. Run the supplied session listing command in the same
+isolated scratch directory and store. Expect no sessions before launch
+and one matching `alk-review` session afterwards.
+
+For a bound OpenCode 2.7.0 exit 1, the host recognizes a single
+`provider.no-route` event as setup failure. A matching `step_start` followed
+by `provider.auth` with status 401 or 403 signals provider refusal. The same
+applies to `provider.free-limit` with status 429 and a nonnegative integer
+`retryAfterMs`. The delay does not trigger an automatic retry. The host
+uses complete JSONL events up to 64 KiB and ignores message text. Other errors
+keep their original diagnostics. Neither signal produces a review verdict.
+
+A single OpenCode process may repeat a provider request after HTTP 429.
+The session export can omit the retry even on success. Keep the original
+JSONL stream. If a matching `retry` follows `step_start` and exceeds the
+single-response event limit, ALK reports `OPENCODE_RETRY_OBSERVED`.
+Preserve the attempt, reconcile available usage and leave missing counts
+unknown. Do not relaunch or import the export alone.
+
+For measured usage, pass a private dictionary as `usage_by_attempt` to
+`HostRunner.run`. Use one dictionary per journal. Each observed response
+updates its attempt entry, including on replay. Do not add replay counts
+or cached input to the total again. Check `warnings` for excess and unknown
+counters. This report leaves the imported reviewer response and verdict intact.
+
+The host provides canonical author and reviewer routes and isolated runners
+with the procedures installed. Before approving the journal operation,
+call `ReviewEngines.select` with the repository root, reviewer route and
+profile's `crossCheckProfile.independencePolicy`. Include the returned pin
+as `reviewPolicy` in the qualification and pass the same engines to `Launch`.
+Reimporting a saved response needs no launch or current project config.
+CLI assignment alone starts no provider. Release and security reviews
+retain their separate procedures and quorum requirements.
+
 ## Stable schemas
 
 - `agent-review-mesh-profile.v1`

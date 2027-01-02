@@ -15,6 +15,10 @@ from agent_lifecycle.contracts.launch_qualification import (
 
 
 def opencode_family(version_output: str) -> tuple[str, int]:
+    # OpenCode 2.7 reports "opencode v2.7.0". Keep the generic parser strict
+    # and include all prefixed candidates when checking ambiguity.
+    if len(version_output) <= 4096:
+        version_output = re.sub(r"\bopencode v(?=[0-9])", "opencode ", version_output)
     version = observed_version(version_output)
     if version is None or stable_version(version)[0] not in (1, 2):
         raise LifecycleError(

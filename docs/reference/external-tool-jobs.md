@@ -92,6 +92,20 @@ The state sequence is `QUEUED`, `RUNNING`, then exactly one of `SUCCEEDED`,
 failed cleanup, a live or missing declared child, a post-terminal write, stale
 lineage or any exceeded limit cannot be acceptance evidence.
 
+A trusted Python `process_runner` may set `reviewFailure` on its returned
+process dictionary when it has an explicit adapter signal. Use
+`PROVIDER_REFUSED` or `ADAPTER_SETUP_FAILED`. ALK records
+`adapter-provider-refused` or `adapter-setup-failed` in `result.blockers`.
+Any other supplied value yields `adapter-review-failure-invalid`. These
+attempts retain usage and produce `NO_FINAL_VERDICT` even on exit zero.
+They cannot qualify for a preparation retry on exit 75. A completed
+negative review still has verdict `FAIL`.
+
+The standalone CLI does not infer provider refusal from text or exit codes.
+A missing executable retains `adapter-process-start-failed`. A process
+timeout normally produces `EXPIRED`. Cancellation takes precedence.
+An initial preflight refusal happens before the job attempt is created.
+
 Omit `--cost-micros` or `--reported-tokens` when the provider gives no
 measurement. ALK stores `null` in the corresponding usage field and lists
 missing metrics in the `external-job-usage-unavailable` warning. Supply
